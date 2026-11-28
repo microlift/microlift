@@ -196,7 +196,7 @@ impl<'a> Lifter<'a> {
             self.builder.ins().isub(twelve, e)
         };
         let shift = self.builder.ins().select(subnormal, shift_sub, c11);
-        // Shifts of 64+ round to zero.
+        // Clamp the machine shift; the full-width rounding case is handled below.
         let too_small = self
             .builder
             .ins()
@@ -227,7 +227,12 @@ impl<'a> Lifter<'a> {
         let inc = self.builder.ins().uextend(types::I64, round_up);
         let keep_r = self.builder.ins().iadd(keep, inc);
         let zero64 = self.builder.ins().iconst(types::I64, 0);
-        let keep_final = self.builder.ins().select(too_small, zero64, keep_r);
+        // At a shift of 64, exactly half ties to zero, and a larger mantissa rounds to one.
+        let full_width = self.builder.ins().icmp_imm_s(IntCC::Equal, shift, 64);
+        let above_half = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, mant, i64::MIN);
+        let round_min = self.builder.ins().band(full_width, above_half);
+        let round_min = self.builder.ins().uextend(types::I64, round_min);
+        let keep_final = self.builder.ins().select(too_small, round_min, keep_r);
 
         // combined = (base_exp << 52) + significand; a rounding carry bumps the exponent, as IEEE requires (0x7FE rounds to infinity).
         let e_minus_1 = self.builder.ins().iadd_imm_s(e, -1);

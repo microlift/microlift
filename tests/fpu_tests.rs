@@ -499,6 +499,24 @@ fn test_tag_word_push_marks_valid() {
 }
 
 #[test]
+fn fst_rounds_above_half_the_smallest_f64_subnormal() {
+    for (mant, se, want) in [
+        (1u64 << 63, 0x3bcc, 0),
+        ((1u64 << 63) + 1, 0x3bcc, 1),
+        ((1u64 << 63) + 1, 0xbbcc, (1u64 << 63) | 1),
+        (u64::MAX, 0x3bcb, 0),
+    ] {
+        let mut bits = u64::MAX;
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_tag = 1;
+        ctx.fpr[0] = [mant, se];
+        ctx.rdi = &mut bits as *mut u64 as u64;
+        run_test(&[0xdd, 0x1f, 0xc3], ctx); // fstp qword [rdi]
+        assert_eq!(bits, want, "mantissa {mant:x}, sign/exponent {se:x}");
+    }
+}
+
+#[test]
 fn fst_to_empty_register_sets_the_destination_tag() {
     // fld1; fst[p] st(1): ST(1) is physical slot zero after the push.
     for (opcode, expected_tags) in [(0xd1, 0x81), (0xd9, 0x01)] {
