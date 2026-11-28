@@ -1809,7 +1809,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let Some(following) = self.decode_cached(decoded, bytes, next) else {
                 return (next, count);
             };
-            let joins = !self.runs_off_region(next, following)
+            let joins = !self.runs_off_region(next, Some(following))
                 && !A::is_invalid(following)
                 && A::interprets(self, following);
             if !joins {
@@ -2099,14 +2099,16 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     ///
     /// Never true at a range's first address, so the exit terminates rather than repeats.
     /// "The end" is the range's end, so a block abutting a hole is cut like one at the slice end.
-    fn runs_off_region(&self, addr: u64, inst: &A::Instr) -> bool {
+    fn runs_off_region(&self, addr: u64, inst: Option<&A::Instr>) -> bool {
         let Some(range) = self.covering(addr) else {
             return false;
         };
         self.config.region_tail_exit
             && addr != range.start
-            && (A::instr_next_ip(inst) > range.end
-                || (A::is_invalid(inst) && range.end - addr < A::MAX_INSTRUCTION_LEN))
+            && inst.is_none_or(|inst| {
+                A::instr_next_ip(inst) > range.end
+                    || (A::is_invalid(inst) && range.end - addr < A::MAX_INSTRUCTION_LEN)
+            })
     }
 
     /// The covered range holding `va`.
@@ -2965,21 +2967,13 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 continue;
             }
             // Overlap targets aren't in the linear prime; decode on demand.
-            if !decoded.contains_key(&addr) {
-                let off = (addr - self.lift_base) as usize;
-                match A::decode_one(&bytes[off..], addr) {
-                    Some(inst) => {
-                        decoded.insert(addr, inst);
-                    }
-                    None => continue,
-                }
-            }
-            let inst = &decoded[&addr];
+            let inst = self.decode_cached(&mut decoded, bytes, addr);
             // Truncated encodings give guessed control flow: stop here; phase 2 makes a resumable exit.
             if self.runs_off_region(addr, inst) {
                 leaders.insert(addr);
                 continue;
             }
+            let Some(inst) = inst else { continue };
             let cf = A::control_flow(inst);
             let next = A::instr_next_ip(inst);
             match cf.kind {
@@ -3116,27 +3110,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
                 first = false;
 
-                if !decoded.contains_key(&cur) {
-                    let off = (cur - self.lift_base) as usize;
-                    match A::decode_one(&bytes[off..], cur) {
-                        Some(inst) => {
-                            decoded.insert(cur, inst);
-                        }
-                        None => {
-                            self.current_ip = cur;
-                            self.set_source_loc(cur);
-                            A::sync_to_context(self, None, ExitReason::None)?;
-                            self.emit_static_exit(
-                                cur,
-                                None,
-                                crate::core::link::LinkSiteKind::StaticEdge,
-                            );
-                            self.block_terminated = true;
-                            break;
-                        }
-                    }
-                }
-                let inst = &decoded[&cur];
+                let inst = self.decode_cached(&mut decoded, bytes, cur);
 
                 // Begins here, ends past the bytes given: a transfer *to* `cur`; the host resumes with a
                 // region holding all of it. See [`LifterConfig::region_tail_exit`].
@@ -3151,15 +3125,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     break;
                 }
 
-                if A::is_invalid(inst) {
-                    // PC points AT the invalid instruction. Not linkable: a fault with no translation.
-                    self.current_ip = A::instr_ip(inst);
+                let Some(inst) = inst.filter(|i| !A::is_invalid(i)) else {
+                    // PC points AT the invalid or incomplete instruction.
+                    self.current_ip = cur;
                     self.set_source_loc(self.current_ip);
                     A::sync_to_context(self, None, ExitReason::InvalidInstruction)?;
                     self.emit_host_return();
                     self.block_terminated = true;
                     break;
-                }
+                };
 
                 if A::interprets(self, inst) {
                     let (end, count) = self.interpreted_run(&mut decoded, bytes, cur);
@@ -3217,9 +3191,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     // instruction cut by [`LifterConfig::region_tail_exit`] leave the PC unchanged, so a
                     // host would spin on them.
                     let in_region = self.in_region(offset);
-                    let tail = decoded
-                        .get(&offset)
-                        .is_some_and(|inst| self.runs_off_region(offset, inst));
+                    let tail = self.runs_off_region(offset, decoded.get(&offset));
                     if in_region && !tail {
                         self.emitted_resume_points.push(offset);
                     }

@@ -671,3 +671,28 @@ fn reserved_scalar_shifts_fault_and_their_boundary_encodings_decode() {
         assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
     }
 }
+
+#[test]
+fn truncated_a64_word_obeys_region_tail_policy() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::core::{exit::TransferKind, lift_to_code};
+
+    let mut bytes = MOVZ_X0_42.to_vec();
+    bytes.extend_from_slice(&RET[..2]);
+    let config = LifterConfig {
+        region_tail_exit: true,
+        resume_points: vec![BASE + 4],
+        ..LifterConfig::default()
+    };
+    let code = lift_to_code::<Aarch64>(&bytes, BASE, config.clone()).unwrap();
+    assert_eq!(code.resume_points, vec![BASE]);
+    let ctx = run_with_config(&bytes, Aarch64RegisterContext::default(), config.clone());
+    assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    assert_eq!(ctx.exit_reason, ExitReason::UnknownJump as u32);
+    assert_eq!(ctx.exit_code, TransferKind::RegionTail as u32);
+
+    let ctx = run(&bytes, Aarch64RegisterContext::default());
+    assert_eq!((ctx.pc, ctx.exit_reason), (BASE + 4, ExitReason::InvalidInstruction as u32));
+    let ctx = run_with_config(&RET[..2], Aarch64RegisterContext::default(), config);
+    assert_eq!((ctx.pc, ctx.exit_reason), (BASE, ExitReason::InvalidInstruction as u32));
+}
