@@ -479,6 +479,14 @@ impl<'a> Lifter<'a> {
 
     /// The effective offset, before adding a segment base.
     pub(super) fn effective_address(&mut self, instruction: &Instruction) -> crate::Result<Value> {
+        self.effective_address_with_offset(instruction, None)
+    }
+
+    pub(super) fn effective_address_with_offset(
+        &mut self,
+        instruction: &Instruction,
+        extra: Option<Value>,
+    ) -> crate::Result<Value> {
         let base_reg = instruction.memory_base();
         let index_reg = instruction.memory_index();
         let scale = instruction.memory_index_scale();
@@ -487,7 +495,10 @@ impl<'a> Lifter<'a> {
         // A `0x67` prefix gives 32-bit base/index: compute in I64 and truncate the sum to 32 bits.
         let addr32 =
             (base_reg != Register::None && base_reg != Register::RIP && base_reg.size() == 4)
-                || (index_reg != Register::None && index_reg.size() == 4);
+                || (index_reg != Register::None && index_reg.size() == 4)
+                || (base_reg == Register::None
+                    && index_reg == Register::None
+                    && instruction.memory_displ_size() == 4);
         let widen64 = |lifter: &mut Self, v: Value| {
             if lifter.builder.func.dfg.value_type(v) == types::I64 {
                 v
@@ -521,6 +532,10 @@ impl<'a> Lifter<'a> {
         // An IP-relative displacement is already included in `ptr`.
         if !ip_relative && disp != 0 {
             ptr = self.builder.ins().iadd_imm_s(ptr, disp as i64);
+        }
+
+        if let Some(extra) = extra {
+            ptr = self.builder.ins().iadd(ptr, extra);
         }
 
         // 32-bit addressing truncates the effective address before any segment base.

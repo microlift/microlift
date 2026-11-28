@@ -703,3 +703,41 @@ fn cmpxchg8b_success_preserves_full_accumulator_pair() {
     assert_eq!((ctx.rax, ctx.rdx), (0xabcd_0000_0001, 0x1234_0000_0002));
     assert_eq!(memory, 0x4_0000_0003);
 }
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn bit_string_indices_wrap_before_adding_the_segment_base() {
+    // Reserve two observable words 4 GiB apart. Only their two pages are touched.
+    let gap = 1usize << 32;
+    let size = gap + 4096;
+    let mem = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(mem, libc::MAP_FAILED);
+    let low = mem.cast::<u64>();
+    let high = unsafe { mem.cast::<u8>().add(gap).cast::<u64>() };
+    unsafe { low.write(1) };
+    let code = [
+        0x65, 0x67, 0x48, 0x0f, 0xa3, 0x08,       // btq rcx, gs:[eax]
+        0x0f, 0x92, 0xc2,                         // setc dl
+        0xf0, 0x65, 0x67, 0x48, 0x0f, 0xbb, 0x08, // lock btcq rcx, gs:[eax]
+        0xc3,
+    ];
+    let out = LiftTest::new(&code)
+        .no_unicorn()
+        .reg(|c| {
+            c.gs_base = mem as u64;
+            c.rcx = 1 << 35;
+        })
+        .run();
+    let words = unsafe { (low.read(), high.read()) };
+    unsafe { libc::munmap(mem, size) };
+    assert_eq!((out.ctx.rdx, out.ctx.cf, words), (1, 1, (0, 0)));
+}

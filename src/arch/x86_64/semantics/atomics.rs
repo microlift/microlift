@@ -501,35 +501,9 @@ impl<'a> Lifter<'a> {
         let size = self.operand_size(instruction, 0)?;
         let ty = size_to_type(size);
         let bits = (size * 8) as i64;
-        let mut ptr = self.get_mem_ptr(instruction, 0)?;
-
-        // A register index selects a bit-string position: word at `EA + (signed_index div width) * size`, bit `index mod width`; an immediate is masked.
-        let shift = match instruction.op1_kind() {
-            OpKind::Register => {
-                let idx = self.get_reg_val(instruction.op1_register())?;
-                let idx64 = if size == 8 {
-                    idx
-                } else {
-                    self.builder.ins().sextend(types::I64, idx)
-                };
-                let word = self
-                    .builder
-                    .ins()
-                    .sshr_imm_u(idx64, bits.trailing_zeros() as i64);
-                let byte_off = self.builder.ins().imul_imm_s(word, size as i64);
-                ptr = self.builder.ins().iadd(ptr, byte_off);
-                self.builder.ins().band_imm_u(idx, bits - 1)
-            }
-            OpKind::Immediate8 => self
-                .builder
-                .ins()
-                .iconst(ty, (instruction.immediate8() as i64) & (bits - 1)),
-            other => {
-                return Err(MicroliftError::UnsupportedInstruction {
-                    mnemonic: format!("lock-bt-idx-{:?}", other),
-                });
-            }
-        };
+        let index = self.read_operand(instruction, 1, size)?;
+        let ptr = self.bt_word_ptr(instruction, index, size)?;
+        let shift = self.builder.ins().band_imm_u(index, bits - 1);
 
         let one = self.builder.ins().iconst(ty, 1);
         let mask = self.builder.ins().ishl(one, shift);
