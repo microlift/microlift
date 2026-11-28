@@ -1285,12 +1285,12 @@ impl<'a> Lifter<'a> {
             self.builder.ins().store(self.guest_flags, zero32, ptr, off + 10);
             self.builder.ins().store(self.guest_flags, zero16, ptr, off + 14);
         }
-        for i in 0..16 {
-            let off = std::mem::offset_of!(RegisterContext, xmm) as i32 + i * 16;
-            let lo = self.ctx_load(types::I64, ctx, off);
-            let hi = self.ctx_load(types::I64, ctx, off + 8);
-            self.builder.ins().store(self.guest_flags, lo, ptr, 160 + i * 16);
-            self.builder.ins().store(self.guest_flags, hi, ptr, 168 + i * 16);
+        for i in 0u8..16 {
+            let lo = self.get_xmm_lo(i);
+            let hi = self.get_xmm_hi(i);
+            let off = 160 + i as i32 * 16;
+            self.builder.ins().store(self.guest_flags, lo, ptr, off);
+            self.builder.ins().store(self.guest_flags, hi, ptr, off + 8);
         }
         // Bytes [416, 464) are reserved and zeroed. Bytes [464, 512) are software-owned
         // (Intel SDM: FXSAVE/FXSAVE64 do not modify them) and are preserved.
