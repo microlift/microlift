@@ -1,7 +1,8 @@
 //! VSA soundness: `LOOPE`/`LOOPNE`/`JRCXZ` must propagate their taken edge, and `SYSCALL` falls through with ABI-clobbered registers invalidated.
 
 use iced_x86::{Decoder, DecoderOptions, Register};
-use microlift::vsa::{ValueSet, ValueSetAnalyzer};
+use microlift::context::MemorySegment;
+use microlift::vsa::{ValueSet, ValueSetAnalyzer, resolved_indirect_targets};
 use std::collections::BTreeSet;
 
 fn decode_at(bytes: &[u8], ip: u64) -> Vec<iced_x86::Instruction> {
@@ -181,4 +182,30 @@ fn jrcxz_taken_edge_is_propagated() {
         multiple(&[7, 9]),
         "jrcxz taken edge (eax=7) must reach its target alongside the fallthrough"
     );
+}
+
+#[test]
+fn tls_indirect_jump_keeps_its_target_unknown() {
+    let table = MemorySegment::new(0x2000, 42u64.to_le_bytes().to_vec(), false);
+    for prefix in [0x64, 0x65] {
+        let bytes = [prefix, 0xff, 0x24, 0x25, 0x00, 0x20, 0x00, 0x00]; // jmp fs/gs:[0x2000]
+        let mut vsa = ValueSetAnalyzer::with_segments(vec![table.clone()]);
+        let insts = decode_at(&bytes, 0x1000);
+        vsa.analyze(&insts);
+        assert_eq!(vsa.indirect_targets(&insts[0]), None);
+    }
+}
+
+#[test]
+fn memory_address_wraps_at_address_width() {
+    let bytes = [
+        0xb8, 0xfc, 0xff, 0xff, 0xff, // mov eax, 0xfffffffc
+        0x67, 0xff, 0x60, 0x08, // jmp qword ptr [eax+8]
+    ];
+    let tables = [
+        MemorySegment::new(4, 42u64.to_le_bytes().to_vec(), false),
+        MemorySegment::new(0x1_0000_0004, 99u64.to_le_bytes().to_vec(), false),
+    ];
+    let targets = resolved_indirect_targets(&bytes, 0x1000, &tables);
+    assert_eq!(targets.jumps[&0x1005], vec![42]);
 }

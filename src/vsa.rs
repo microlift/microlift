@@ -627,32 +627,18 @@ impl ValueSetAnalyzer {
 
             // Memory: resolve if it points into a read-only segment.
             OpKind::Memory => {
-                let base_reg = inst.memory_base();
-                let index_reg = inst.memory_index();
-                let disp = inst.memory_displacement64();
-                let scale = inst.memory_index_scale();
-
-                let mut addr = disp;
-
-                if base_reg != Register::None {
-                    let base_vs = read_reg(state, base_reg);
-                    if let ValueSet::Constant(c) = base_vs {
-                        addr = addr.wrapping_add(c as u64);
-                    } else if base_reg == Register::RIP {
-                        // iced resolves RIP-relative displacements to absolute addresses.
-                    } else {
-                        return ValueSet::Top;
-                    }
-                }
-
-                if index_reg != Register::None {
-                    let index_vs = read_reg(state, index_reg);
-                    if let ValueSet::Constant(c) = index_vs {
-                        addr = addr.wrapping_add((c as u64).wrapping_mul(scale as u64));
-                    } else {
-                        return ValueSet::Top;
-                    }
-                }
+                let addr = inst.virtual_address(op_index, 0, |reg, _, _| match reg {
+                    Register::CS | Register::DS | Register::ES | Register::SS => Some(0),
+                    reg if reg.is_gpr() => match read_reg(state, reg) {
+                        ValueSet::Constant(c) => Some(c as u64),
+                        _ => None,
+                    },
+                    // FS and GS have runtime bases.
+                    _ => None,
+                });
+                let Some(addr) = addr else {
+                    return ValueSet::Top;
+                };
 
                 // Relocation slot: Top, never the pre-relocation value.
                 if self.relocation_addresses.contains(&addr) {
