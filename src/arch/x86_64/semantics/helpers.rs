@@ -465,12 +465,16 @@ impl<'a> Lifter<'a> {
         _op_index: u32,
     ) -> crate::Result<Value> {
         let offset = self.effective_address(instruction)?;
-        let base = match instruction.memory_segment() {
+        Ok(self.add_segment_base(offset, instruction.memory_segment()))
+    }
+
+    pub(super) fn add_segment_base(&mut self, offset: Value, segment: Register) -> Value {
+        let base = match segment {
             Register::FS => self.get_fs_base(),
             Register::GS => self.get_gs_base(),
-            _ => return Ok(offset),
+            _ => return offset,
         };
-        Ok(self.builder.ins().iadd(base, offset))
+        self.builder.ins().iadd(base, offset)
     }
 
     /// The effective offset, before adding a segment base.

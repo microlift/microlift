@@ -342,17 +342,17 @@ impl<'a> Lifter<'a> {
     ///            if count != 0 { goto body } else { goto done }
     ///   done:    ...
     /// ```
-    /// The count is tested before each iteration; the body receives `(element_size, addr_size)`.
+    /// The count is tested before each iteration.
     fn emit_string_op(
         &mut self,
         instruction: &Instruction,
         size: usize,
-        body: fn(&mut Self, usize, usize) -> crate::Result<()>,
+        body: fn(&mut Self, usize, usize, Register) -> crate::Result<()>,
         bulk: Option<BulkChunk>,
     ) -> crate::Result<()> {
         let addr_size = Self::string_addr_size(instruction);
         if !Self::has_rep_prefix(instruction) {
-            return body(self, size, addr_size);
+            return body(self, size, addr_size, instruction.segment_prefix());
         }
         let (count_reg, _, _) = Self::string_addr_regs(addr_size);
 
@@ -360,7 +360,7 @@ impl<'a> Lifter<'a> {
         let done_block = self.builder.create_block();
 
         if let (Some(bulk), 8) = (bulk, addr_size) {
-            self.emit_string_bulk(size, bulk)?;
+            self.emit_string_bulk(size, bulk, instruction.segment_prefix())?;
         }
 
         let count = self.get_reg_val(count_reg)?;
@@ -370,7 +370,7 @@ impl<'a> Lifter<'a> {
             .brif(is_zero, done_block, &[], body_block, &[]);
 
         self.builder.switch_to_block(body_block);
-        body(self, size, addr_size)?;
+        body(self, size, addr_size, instruction.segment_prefix())?;
         let cur = self.get_reg_val(count_reg)?;
         let dec = self.builder.ins().iadd_imm_s(cur, -1);
         self.set_reg_val(count_reg, dec)?;
@@ -392,7 +392,7 @@ impl<'a> Lifter<'a> {
     /// A move takes this path only when the destination does not start within 16 bytes
     /// after the source, the one overlap where a chunk would read bytes the element-wise
     /// copy writes first. Fast-string stores are unordered among themselves on x86 too.
-    fn emit_string_bulk(&mut self, size: usize, bulk: BulkChunk) -> crate::Result<()> {
+    fn emit_string_bulk(&mut self, size: usize, bulk: BulkChunk, segment: Register) -> crate::Result<()> {
         let per_chunk = (BULK_BYTES / size) as i64;
 
         let check_block = self.builder.create_block();
@@ -406,7 +406,8 @@ impl<'a> Lifter<'a> {
             BulkChunk::Move => {
                 let src = self.get_reg_val(Register::RSI)?;
                 let dst = self.get_reg_val(Register::RDI)?;
-                let gap = self.builder.ins().isub(dst, src);
+                let source = self.add_segment_base(src, segment);
+                let gap = self.builder.ins().isub(dst, source);
                 let apart = self.builder.ins().icmp_imm_u(
                     IntCC::UnsignedGreaterThanOrEqual,
                     gap,
@@ -434,10 +435,11 @@ impl<'a> Lifter<'a> {
         let chunk = match bulk {
             BulkChunk::Move => {
                 let src = self.get_reg_val(Register::RSI)?;
+                let source = self.add_segment_base(src, segment);
                 let chunk = self
                     .builder
                     .ins()
-                    .load(types::I8X16, self.guest_flags, src, 0);
+                    .load(types::I8X16, self.guest_flags, source, 0);
                 let src = self.builder.ins().iadd_imm_s(src, BULK_BYTES as i64);
                 self.set_reg_val(Register::RSI, src)?;
                 chunk
@@ -491,10 +493,11 @@ impl<'a> Lifter<'a> {
         self.emit_string_op(instruction, 8, Self::emit_movs, Some(BulkChunk::Move))
     }
 
-    fn emit_movs(&mut self, size: usize, addr_size: usize) -> crate::Result<()> {
+    fn emit_movs(&mut self, size: usize, addr_size: usize, segment: Register) -> crate::Result<()> {
         let ty = size_to_type(size);
         let (_, si, di) = Self::string_addr_regs(addr_size);
-        let sptr = self.string_ptr(si)?;
+        let offset = self.string_ptr(si)?;
+        let sptr = self.add_segment_base(offset, segment);
         let val = self.builder.ins().load(ty, self.guest_flags, sptr, 0);
         let dptr = self.string_ptr(di)?;
         self.builder.ins().store(self.guest_flags, val, dptr, 0);
@@ -533,7 +536,7 @@ impl<'a> Lifter<'a> {
         self.emit_string_op(instruction, 8, Self::emit_stos, Some(BulkChunk::Store))
     }
 
-    fn emit_stos(&mut self, size: usize, addr_size: usize) -> crate::Result<()> {
+    fn emit_stos(&mut self, size: usize, addr_size: usize, _segment: Register) -> crate::Result<()> {
         let (_, _, di) = Self::string_addr_regs(addr_size);
         let dptr = self.string_ptr(di)?;
         let val = self.get_reg_val(Self::string_acc_reg(size))?;
@@ -556,10 +559,11 @@ impl<'a> Lifter<'a> {
         self.emit_string_op(instruction, 8, Self::emit_lods, None)
     }
 
-    fn emit_lods(&mut self, size: usize, addr_size: usize) -> crate::Result<()> {
+    fn emit_lods(&mut self, size: usize, addr_size: usize, segment: Register) -> crate::Result<()> {
         let ty = size_to_type(size);
         let (_, si, _) = Self::string_addr_regs(addr_size);
-        let sptr = self.string_ptr(si)?;
+        let offset = self.string_ptr(si)?;
+        let sptr = self.add_segment_base(offset, segment);
         let val = self.builder.ins().load(ty, self.guest_flags, sptr, 0);
         self.set_reg_val(Self::string_acc_reg(size), val)?;
         self.string_advance(si, size)?;

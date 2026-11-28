@@ -79,6 +79,31 @@ fn element_wise(buf: &mut [u8], src: usize, dst: usize, bytes: usize) {
 }
 
 #[test]
+fn string_sources_use_fs_gs_without_changing_indices() {
+    let mut buf = pattern(160);
+    let base = buf.as_mut_ptr() as u64;
+    let mut ctx = RegisterContext::default();
+    ctx.fs_base = 5;
+    ctx.rsi = base;
+    let out = run(&[0x64, 0xac], ctx); // lodsb al, fs:[rsi]
+    assert_eq!(out.rax as u8, buf[5]);
+    assert_eq!(out.rsi, base + 1);
+
+    // Effective source at +16. The first destination propagates overlap, the second allows chunks.
+    for dst in [17usize, 96] {
+        let mut want = buf.clone();
+        element_wise(&mut want, 16, dst, 33);
+        ctx.gs_base = 16;
+        ctx.rcx = 33;
+        ctx.rdi = base + dst as u64;
+        let out = run(&[0x65, 0xf3, 0xa4], ctx); // rep movsb es:[rdi], gs:[rsi]
+        assert_eq!(buf, want, "destination {dst}");
+        assert_eq!(out.rsi, base + 33);
+        assert_eq!(out.rdi, base + dst as u64 + 33);
+    }
+}
+
+#[test]
 fn rep_movsb_long_copy_matches_element_wise() {
     for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 512, 1000] {
         let mut buf = pattern(4096);
