@@ -347,3 +347,12 @@ fn table_base_respects_partial_register_writes_and_dword_copies() {
     let tables = analyze_jump_tables(&copy, BASE, &[table]);
     assert_eq!(tables[&(BASE + 12)].table, RODATA);
 }
+
+#[test]
+fn segmented_dispatch_does_not_use_a_flat_table() {
+    let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
+    for prefix in [0x64, 0x65] {
+        let code = [prefix, 0xff, 0x24, 0xc5, 0, 0x20, 0, 0]; // jmp fs/gs:[rax*8 + 0x2000]
+        assert!(analyze_jump_tables(&code, BASE, std::slice::from_ref(&table)).is_empty());
+    }
+}

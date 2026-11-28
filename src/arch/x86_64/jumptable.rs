@@ -190,6 +190,9 @@ fn table_load(instrs: &[Instruction], idx: usize) -> Option<TableAccess> {
 
 /// Extracts base, entry width and index register from `inst`'s memory operand.
 fn table_access(instrs: &[Instruction], idx: usize, inst: &Instruction) -> Option<TableAccess> {
+    if matches!(inst.memory_segment(), Register::FS | Register::GS) {
+        return None; // The segment base is supplied at runtime.
+    }
     let index = inst.memory_index();
     // No index register: a single indirection (GOT slot), already resolved by `crate::vsa`.
     if index == Register::None {
