@@ -334,7 +334,7 @@ impl<'a> Lifter<'a> {
         (mant, se)
     }
 
-    /// Convert a raw 80-bit value to `i64`: `truncate` rounds toward zero (`FISTTP`), else nearest-even (`FIST`/`FISTP`).
+    /// Convert a raw 80-bit value to `i64`: `truncate` rounds toward zero (`FISTTP`), otherwise use the x87 rounding control.
     /// Out-of-range saturates to the integer indefinite (`0x8000_0000_0000_0000`).
     fn f80_to_i64(&mut self, mant: Value, se: Value, truncate: bool) -> Value {
         let sign_sh = self.builder.ins().ushr_imm_u(se, 15);
@@ -347,75 +347,59 @@ impl<'a> Lifter<'a> {
         let c63 = self.builder.ins().iconst(types::I64, 63);
         let shift = self.builder.ins().isub(c63, e);
 
-        let shift_clamped = {
-            // Cap at 63 so the shift is defined; shift >= 64 is selected away below.
-            let sixty3 = self.builder.ins().iconst(types::I64, 63);
-            let too_small = self
-                .builder
-                .ins()
-                .icmp(IntCC::SignedGreaterThan, shift, sixty3);
-            self.builder.ins().select(too_small, sixty3, shift)
-        };
-        let trunc_mag = self.builder.ins().ushr(mant, shift_clamped);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let below_one = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shift, 64);
+        let shifted = self.builder.ins().ushr(mant, shift);
+        let trunc_mag = self.builder.ins().select(below_one, zero, shifted);
+        let is_neg = self.builder.ins().icmp_imm_s(IntCC::NotEqual, sign, 0);
 
         let mag = if truncate {
             trunc_mag
         } else {
-            // Nearest-even from the shifted-out bits.
             let one = self.builder.ins().iconst(types::I64, 1);
-            let mask = {
-                let m = self.builder.ins().ishl(one, shift_clamped);
-                self.builder.ins().iadd_imm_s(m, -1)
-            };
+            let unit = self.builder.ins().ishl(one, shift);
+            let mask = self.builder.ins().iadd_imm_s(unit, -1);
             let rem = self.builder.ins().band(mant, mask);
-            let half = {
-                let sh = self.builder.ins().iadd_imm_s(shift_clamped, -1);
-                self.builder.ins().ishl(one, sh)
-            };
-            let gt = self
-                .builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, rem, half);
+            let rem = self.builder.ins().select(below_one, mant, rem);
+
+            let sh = self.builder.ins().iadd_imm_s(shift, -1);
+            let half = self.builder.ins().ishl(one, sh);
+            let gt = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rem, half);
             let eq = self.builder.ins().icmp(IntCC::Equal, rem, half);
             let odd = self.builder.ins().band_imm_u(trunc_mag, 1);
             let odd = self.builder.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
             let tie_up = self.builder.ins().band(eq, odd);
-            let round_up = self.builder.ins().bor(gt, tie_up);
+            let nearest = self.builder.ins().bor(gt, tie_up);
+            let can_round = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, shift, 64);
+            let nearest = self.builder.ins().band(can_round, nearest);
+
+            let ctx = self.fpu_ctx_ptr();
+            let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+            let rc = self.builder.ins().ushr_imm_u(cw, 10);
+            let rc = self.builder.ins().band_imm_u(rc, 3);
+            let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+            let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+            let away = self.builder.ins().select(is_neg, down, up);
+            let fractional = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
+            let directed = self.builder.ins().band(away, fractional);
+            let use_nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+            let round_up = self.builder.ins().select(use_nearest, nearest, directed);
             let inc = self.builder.ins().uextend(types::I64, round_up);
-            // No shift (shift==0) -> already integral, don't round.
-            let no_frac = self
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, shift_clamped, 0);
-            let inc = {
-                let zero = self.builder.ins().iconst(types::I64, 0);
-                self.builder.ins().select(no_frac, zero, inc)
-            };
             self.builder.ins().iadd(trunc_mag, inc)
         };
 
         let neg_mag = self.builder.ins().ineg(mag);
-        let is_neg = self.builder.ins().icmp_imm_s(IntCC::NotEqual, sign, 0);
         let signed = self.builder.ins().select(is_neg, neg_mag, mag);
-
-        // Out-of-range: value < 1 (shift >= 64) -> 0; magnitude too large
-        // (shift < 0, i.e. exponent >= 63) -> integer indefinite.
-        let value_lt_one =
-            self.builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shift, 64);
         let too_large = self
             .builder
             .ins()
             .icmp_imm_s(IntCC::SignedLessThan, shift, 0);
-        let zero = self.builder.ins().iconst(types::I64, 0);
         let indef = self.builder.ins().iconst(types::I64, i64::MIN);
-        let r = self.builder.ins().select(value_lt_one, zero, signed);
         // A magnitude with bit 63 set can only represent i64::MIN; its encoding
         // already equals the integer indefinite, for either sign.
         let high_bit = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, mag, 0);
         let overflow = self.builder.ins().bor(too_large, high_bit);
-        self.builder.ins().select(overflow, indef, r)
+        self.builder.ins().select(overflow, indef, signed)
     }
 
     /// Load a floating-point memory operand (`m32`/`m64`/`m80`) as a raw 80-bit pair; exact.

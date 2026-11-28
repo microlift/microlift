@@ -265,6 +265,30 @@ fn test_fistp_round_to_nearest() {
 }
 
 #[test]
+fn fist_uses_control_word_for_signed_fractions() {
+    for (value, expected) in [
+        (0.75f64, [1, 0, 1, 0]),
+        (-0.75, [-1, -1, 0, 0]),
+        (0.5, [0, 0, 1, 0]),
+        (1.5, [2, 1, 2, 1]),
+        (-2.5, [-2, -3, -2, -2]),
+        (f64::MIN_POSITIVE, [0, 0, 1, 0]),
+    ] {
+        for (rc, result) in expected.into_iter().enumerate() {
+            for (opcode, modrm, want) in [(0xdf, 0x39, result), (0xdd, 0x09, expected[3])] {
+                let mut out = 99i64;
+                let mut ctx = RegisterContext::default();
+                ctx.fpu_cw = (ctx.fpu_cw & !0xc00) | ((rc as u16) << 10);
+                ctx.rax = &value as *const f64 as u64;
+                ctx.rcx = &mut out as *mut i64 as u64;
+                run_test(&[0xdd, 0x00, opcode, modrm, 0xc3], ctx);
+                assert_eq!(out, want, "value {value}, RC {rc}, opcode {opcode:x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn fist_overflow_writes_width_specific_indefinite() {
     for (op, mant, exponent, expected) in [
         (0xdf, 0x8000_0000_0000_0000, 0x400f, 0x8000),     // 65536 -> i16
