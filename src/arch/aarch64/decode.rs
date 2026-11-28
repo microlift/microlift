@@ -27,7 +27,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
             Ok(inst) => out.push(A64Instr {
                 ip: cur_ip,
                 inst,
-                valid: true,
+                valid: !matches!(inst.opcode, Opcode::Invalid | Opcode::UDF),
             }),
             Err(_) => out.push(A64Instr {
                 ip: cur_ip,

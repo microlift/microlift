@@ -644,3 +644,13 @@ fn interpreter_fallback_handles_unsupported_ldr_operand_form() {
     assert_eq!((ctx.x[0], ctx.x[1]), (BASE, 1));
     assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
 }
+
+#[test]
+fn udf_exits_at_the_faulting_instruction() {
+    for word in [0u32, 0x1234, 0x3280_0001] { // UDF #0, UDF #0x1234, reserved move-wide opcode
+        let bytes = program(&[MOVZ_X0_42, word.to_le_bytes(), MOVZ_X0_0, RET]);
+        let ctx = run(&bytes, Aarch64RegisterContext::default());
+        assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+        assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    }
+}
