@@ -567,6 +567,14 @@ fn test_emms_marks_all_registers_empty() {
 }
 
 #[test]
+fn context_normalizes_binary64_subnormals() {
+    use microlift::context::f64_bits_to_f80;
+    assert_eq!(f64_bits_to_f80(1), (1 << 63, 0x3bcd)); // 2^-1074
+    assert_eq!(f64_bits_to_f80(0x8000_0000_0000_0003), (3 << 62, 0xbbce));
+    assert_eq!(f64_bits_to_f80((1 << 52) - 1), (u64::MAX << 12, 0x3c00));
+}
+
+#[test]
 fn test_f80_conversion_roundtrip() {
     use microlift::context::{f64_bits_to_f80, f80_to_f64_bits};
     for &v in &[0.0f64, -0.0, 1.0, -1.0, 2.5, 1234.5, -7.25, 1e300, 1e-300] {

@@ -252,8 +252,13 @@ pub fn f64_bits_to_f80(bits: u64) -> (u64, u16) {
     let sign = (bits >> 63) & 1;
     let exp64 = (bits >> 52) & 0x7FF;
     let frac = bits & 0x000F_FFFF_FFFF_FFFF;
-    if exp64 == 0 && frac == 0 {
-        return (0, (sign as u16) << 15);
+    if exp64 == 0 {
+        let sign = (sign as u16) << 15;
+        if frac == 0 {
+            return (0, sign);
+        }
+        let shift = frac.leading_zeros();
+        return (frac << shift, sign | (15372 - shift as u16));
     }
     // Explicit integer bit set + fraction shifted up by 11.
     let mantissa = (1u64 << 63) | (frac << 11);
