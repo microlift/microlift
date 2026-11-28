@@ -293,6 +293,14 @@ impl GuestArch for X86_64 {
         lifter.emit_return_exit(target)
     }
 
+    fn try_lift_run(
+        lifter: &mut LiftEngine<'_, Self>,
+        first: &Instruction,
+        decoded: &std::collections::HashMap<u64, Instruction>,
+    ) -> crate::Result<Option<u64>> {
+        lifter.try_stack_run(first, decoded)
+    }
+
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()> {
         lifter.handle_instruction(i)
     }

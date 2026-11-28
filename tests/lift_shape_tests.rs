@@ -190,3 +190,42 @@ fn a_zero_immediate_count_leaves_the_flags() {
     let out = LiftTest::new(&bytes).run();
     assert_eq!((out.ctx.cf, out.ctx.zf, out.ctx.sf), (1, 0, 1));
 }
+
+#[test]
+fn stack_runs_share_one_base_and_keep_each_memory_access_at_its_guest_pc() {
+    for (code, adds, slots) in [
+        // push rax; push rcx; push rdx; int3
+        (&[0x50, 0x51, 0x52, 0xcc][..], 1, vec![-8, -16, -24]),
+        // push rax; push rcx; pop rdx; pop rbx; int3
+        (
+            &[0x50, 0x51, 0x5a, 0x5b, 0xcc][..],
+            0,
+            vec![-8, -16, -16, -8],
+        ),
+    ] {
+        let base = DEFAULT_LIFT_BASE;
+        let lifted = lift_to_code::<X86_64>(code, base, LifterConfig::default()).unwrap();
+        let func = &lifted.func;
+        let mut accesses = Vec::new();
+        let mut adjustments = 0;
+        for i in insts(func) {
+            let Some(pc) = lifted.source_map.decode(func.srcloc(i)) else {
+                continue;
+            };
+            if !(base..base + slots.len() as u64).contains(&pc) {
+                continue;
+            }
+            let data = &func.dfg.insts[i];
+            if let Some(offset) = data.load_store_offset() {
+                let address = *func.dfg.inst_args(i).last().unwrap();
+                accesses.push((pc, offset, func.dfg.resolve_aliases(address)));
+            }
+            adjustments += usize::from(data.opcode() == Opcode::Iadd);
+        }
+        assert_eq!(accesses.len(), slots.len());
+        for (idx, &slot) in slots.iter().enumerate() {
+            assert_eq!(accesses[idx], (base + idx as u64, slot, accesses[0].2));
+        }
+        assert_eq!(adjustments, adds, "{}", func.display());
+    }
+}

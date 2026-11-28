@@ -3,7 +3,8 @@ use crate::arch::x86_64::semantics::helpers::size_to_type;
 use crate::context::ExitReason;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::prelude::*;
-use iced_x86::{Code, Instruction, OpKind, Register};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use std::collections::HashMap;
 
 /// Bytes a bulk string step moves at once.
 const BULK_BYTES: usize = 16;
@@ -46,6 +47,25 @@ fn segment_stack_slot_size(instruction: &Instruction) -> Option<usize> {
         Code::Pushw_FS | Code::Pushw_GS | Code::Popw_FS | Code::Popw_GS => Some(2),
         _ => Some(8),
     }
+}
+
+// These forms have no explicit use of RSP and no memory operand besides the stack slot.
+fn stack_step(inst: &Instruction) -> Option<i32> {
+    let eligible = match (inst.mnemonic(), inst.op0_kind()) {
+        (Mnemonic::Push | Mnemonic::Pop, OpKind::Register) => {
+            let reg = inst.op0_register();
+            reg.is_gpr() && reg.full_register() != Register::RSP
+        }
+        (
+            Mnemonic::Push,
+            OpKind::Immediate8to16
+            | OpKind::Immediate16
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64,
+        ) => true,
+        _ => false,
+    };
+    eligible.then(|| inst.stack_pointer_increment())
 }
 
 impl<'a> Lifter<'a> {
@@ -150,6 +170,62 @@ impl<'a> Lifter<'a> {
         };
         self.set_reg_val(reg, val)?;
         Ok(())
+    }
+
+    /// Address adjacent PUSH/POP slots from one base and commit their net RSP change once.
+    pub(crate) fn try_stack_run(
+        &mut self,
+        first: &Instruction,
+        decoded: &HashMap<u64, Instruction>,
+    ) -> crate::Result<Option<u64>> {
+        let Some(mut step) = stack_step(first) else {
+            return Ok(None);
+        };
+        let next_step = |lifter: &Self, ip| {
+            if lifter.blocks.contains_key(&ip) {
+                return None;
+            }
+            let inst = decoded.get(&ip)?;
+            Some((inst, stack_step(inst)?))
+        };
+        let mut following = next_step(self, first.next_ip());
+        if following.is_none() {
+            return Ok(None);
+        }
+
+        self.set_source_loc(first.ip());
+        let base = self.get_reg_val(Register::RSP)?;
+        let mut offset = 0i32;
+        let mut inst = first;
+        loop {
+            let Some(after) = offset.checked_add(step) else {
+                break;
+            };
+            self.current_ip = inst.next_ip();
+            self.set_source_loc(inst.ip());
+            let size = step.unsigned_abs() as usize;
+            if step < 0 {
+                let value = self.read_operand(inst, 0, size)?;
+                self.builder
+                    .ins()
+                    .store(self.guest_flags, value, base, after);
+            } else {
+                let value =
+                    self.builder
+                        .ins()
+                        .load(size_to_type(size), self.guest_flags, base, offset);
+                self.set_reg_val(inst.op0_register(), value)?;
+            }
+            offset = after;
+            let Some(next) = following else { break };
+            (inst, step) = next;
+            following = next_step(self, inst.next_ip());
+        }
+        if offset != 0 {
+            let rsp = self.builder.ins().iadd_imm_s(base, i64::from(offset));
+            self.set_reg_val(Register::RSP, rsp)?;
+        }
+        Ok(Some(self.current_ip))
     }
 
     pub(super) fn handle_push(&mut self, instruction: &Instruction) -> crate::Result<()> {

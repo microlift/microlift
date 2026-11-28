@@ -164,6 +164,17 @@ pub trait GuestArch: Sized {
         lifter.emit_indirect_jump_exit(target)
     }
 
+    /// Optionally emit a run of cached instructions starting at `first`. Return its exclusive
+    /// end, or `None` without emitting IR. A run must advance within this basic block,
+    /// consuming only valid, supported instructions and stopping before any other block leader.
+    fn try_lift_run(
+        _lifter: &mut LiftEngine<'_, Self>,
+        _first: &Self::Instr,
+        _decoded: &HashMap<u64, Self::Instr>,
+    ) -> crate::Result<Option<u64>> {
+        Ok(None)
+    }
+
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()>;
     fn load_state_from_context(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()>;
     fn sync_to_context(
@@ -3112,7 +3123,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
                 first = false;
 
-                let inst = self.decode_cached(&mut decoded, bytes, cur);
+                let (inst, cache) = match decoded.get(&cur) {
+                    Some(inst) => (Some(inst), Some(&decoded)),
+                    None => (self.decode_cached(&mut decoded, bytes, cur), None),
+                };
 
                 // Begins here, ends past the bytes given: a transfer *to* `cur`; the host resumes with a
                 // region holding all of it. See [`LifterConfig::region_tail_exit`].
@@ -3145,6 +3159,13 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     if self.block_terminated {
                         break;
                     }
+                    cur = end;
+                    continue;
+                }
+
+                if let Some(cache) = cache
+                    && let Some(end) = A::try_lift_run(self, inst, cache)?
+                {
                     cur = end;
                     continue;
                 }
