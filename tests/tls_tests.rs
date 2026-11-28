@@ -232,3 +232,39 @@ fn test_fs_gs_independent() {
     assert_eq!(ctx.rax, 0x1111_1111_1111_1111, "rax must hold fs_base");
     assert_eq!(ctx.rcx, 0x2222_2222_2222_2222, "rcx must hold gs_base");
 }
+
+#[test]
+fn read_segment_base_dword_zero_extends_the_result() {
+    let ctx = RegisterContext {
+        fs_base: 0x1234_aaaa_5555,
+        gs_base: 0x4567_bbbb_7777,
+        rax: u64::MAX,
+        rcx: u64::MAX,
+        ..Default::default()
+    };
+    let bytes = [
+        0xf3, 0x0f, 0xae, 0xc0, // rdfsbase eax
+        0xf3, 0x0f, 0xae, 0xc9, // rdgsbase ecx
+        0xc3,
+    ];
+    let ctx = run_test(&bytes, ctx);
+    assert_eq!((ctx.rax, ctx.rcx), (0xaaaa_5555, 0xbbbb_7777));
+}
+
+#[test]
+fn write_segment_base_dword_clears_the_high_base() {
+    let ctx = RegisterContext {
+        rax: 0x1234_aaaa_5555,
+        rcx: 0x4567_bbbb_7777,
+        fs_base: u64::MAX,
+        gs_base: u64::MAX,
+        ..Default::default()
+    };
+    let bytes = [
+        0xf3, 0x0f, 0xae, 0xd0, // wrfsbase eax
+        0xf3, 0x0f, 0xae, 0xd9, // wrgsbase ecx
+        0xc3,
+    ];
+    let ctx = run_test(&bytes, ctx);
+    assert_eq!((ctx.fs_base, ctx.gs_base), (0xaaaa_5555, 0xbbbb_7777));
+}

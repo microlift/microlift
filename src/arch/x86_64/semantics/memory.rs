@@ -681,32 +681,44 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// RDFSBASE r64 - read FS segment base into a GPR.
+    /// RDFSBASE r32/r64 - read FS segment base into a GPR.
     pub(super) fn handle_rdfsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst = instruction.op0_register();
         let val = self.get_fs_base();
+        let val = self.narrow_to(size_to_type(dst.size()), val);
         self.set_reg_val(dst, val)
     }
 
-    /// WRFSBASE r64 - write a GPR into the FS segment base.
+    /// WRFSBASE r32/r64 - write a GPR into the FS segment base.
     pub(super) fn handle_wrfsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let src = instruction.op0_register();
         let val = self.get_reg_val(src)?;
+        let val = if src.size() == 4 {
+            self.builder.ins().uextend(types::I64, val)
+        } else {
+            val
+        };
         self.set_fs_base(val);
         Ok(())
     }
 
-    /// RDGSBASE r64 - read GS segment base into a GPR.
+    /// RDGSBASE r32/r64 - read GS segment base into a GPR.
     pub(super) fn handle_rdgsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst = instruction.op0_register();
         let val = self.get_gs_base();
+        let val = self.narrow_to(size_to_type(dst.size()), val);
         self.set_reg_val(dst, val)
     }
 
-    /// WRGSBASE r64 - write a GPR into the GS segment base.
+    /// WRGSBASE r32/r64 - write a GPR into the GS segment base.
     pub(super) fn handle_wrgsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let src = instruction.op0_register();
         let val = self.get_reg_val(src)?;
+        let val = if src.size() == 4 {
+            self.builder.ins().uextend(types::I64, val)
+        } else {
+            val
+        };
         self.set_gs_base(val);
         Ok(())
     }
