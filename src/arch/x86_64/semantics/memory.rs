@@ -617,20 +617,22 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// PUSHFQ - push RFLAGS built from the tracked flags; untracked bits read 0 except bit 1 (always set).
-    pub(super) fn handle_pushfq(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    /// PUSHF/PUSHFQ - push RFLAGS built from the tracked flags; untracked bits read 0 except bit 1 (always set).
+    pub(super) fn handle_pushf(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let step = instruction.stack_pointer_increment();
+        let ty = size_to_type((-step) as usize);
         // Bit 1 of RFLAGS is reserved and always reads as 1.
-        let mut rflags = self.builder.ins().iconst(types::I64, 0x2);
+        let mut rflags = self.builder.ins().iconst(ty, 0x2);
         for (flag, bit) in RFLAGS_FLAG_BITS {
             let raw = self.get_flag(flag);
-            let wide = self.builder.ins().uextend(types::I64, raw);
+            let wide = self.builder.ins().uextend(ty, raw);
             let one_bit = self.builder.ins().band_imm_u(wide, 1);
             let positioned = self.builder.ins().ishl_imm_u(one_bit, bit as i64);
             rflags = self.builder.ins().bor(rflags, positioned);
         }
 
         let rsp = self.get_reg_val(Register::RSP)?;
-        let new_rsp = self.builder.ins().iadd_imm_s(rsp, -8);
+        let new_rsp = self.builder.ins().iadd_imm_s(rsp, i64::from(step));
         self.set_reg_val(Register::RSP, new_rsp)?;
         self.builder
             .ins()
@@ -638,14 +640,13 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// POPFQ - pop into the tracked flags (six status flags plus DF); other bits are discarded.
-    pub(super) fn handle_popfq(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    /// POPF/POPFQ - pop into the tracked flags (six status flags plus DF); other bits are discarded.
+    pub(super) fn handle_popf(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let rsp = self.get_reg_val(Register::RSP)?;
-        let rflags = self
-            .builder
-            .ins()
-            .load(types::I64, self.guest_flags, rsp, 0);
-        let new_rsp = self.builder.ins().iadd_imm_s(rsp, 8);
+        let step = instruction.stack_pointer_increment();
+        let ty = size_to_type(step as usize);
+        let rflags = self.builder.ins().load(ty, self.guest_flags, rsp, 0);
+        let new_rsp = self.builder.ins().iadd_imm_s(rsp, i64::from(step));
         self.set_reg_val(Register::RSP, new_rsp)?;
 
         for (flag, bit) in RFLAGS_FLAG_BITS {
