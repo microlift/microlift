@@ -86,6 +86,20 @@ fn test_imul_one_operand() {
 }
 
 #[test]
+fn test_imul_one_operand_8_bit() {
+    for (al, ax, overflow) in [(0xfd, 0xfff4, 0), (0x40, 0x0100, 1)] {
+        let initial = RegisterContext {
+            rax: 0xabcd_0000 | al,
+            rcx: 4,
+            ..Default::default()
+        };
+        let ctx = run_test(&[0xf6, 0xe9, 0xc3], initial); // imul cl; ret
+        assert_eq!(ctx.rax, 0xabcd_0000 | ax);
+        assert_eq!((ctx.cf, ctx.of), (overflow, overflow));
+    }
+}
+
+#[test]
 fn test_imul_one_operand_overflow() {
     #[rustfmt::skip]
     let bytes = [
