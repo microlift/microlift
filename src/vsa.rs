@@ -458,12 +458,13 @@ impl ValueSetAnalyzer {
                 ControlFlowKind::Fallthrough
                 | ControlFlowKind::Call { .. }
                 | ControlFlowKind::Invalid => {
-                    if idx + 1 < instructions.len() {
-                        let next_idx = idx + 1;
-                        let next_inst_ip = instructions[next_idx].ip();
-                        if self.merge(next_inst_ip, &post_state) {
-                            self.worklist.push_back(next_idx);
-                        }
+                    let next = if instructions.get(idx + 1).is_some_and(|i| i.ip() == next_ip) {
+                        Some(idx + 1)
+                    } else {
+                        instructions.iter().position(|i| i.ip() == next_ip)
+                    };
+                    if let Some(next) = next && self.merge(next_ip, &post_state) {
+                        self.worklist.push_back(next);
                     }
                 }
             }

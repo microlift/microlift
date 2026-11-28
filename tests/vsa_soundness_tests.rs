@@ -249,3 +249,12 @@ fn subregister_clobbers_invalidate_the_containing_register() {
         assert_eq!(analyzer.indirect_targets(insts.last().unwrap()), None);
     }
 }
+
+#[test]
+fn a_gap_is_not_a_fallthrough_edge() {
+    let mut insts = decode_at(&[0xb8, 42, 0, 0, 0], 0x1000); // mov eax, 42
+    insts.extend(decode_at(&[0xff, 0xe0], 0x2000)); // jmp rax
+    let mut analyzer = ValueSetAnalyzer::new();
+    analyzer.analyze(&insts);
+    assert!(!analyzer.value_sets.contains_key(&0x2000));
+}
