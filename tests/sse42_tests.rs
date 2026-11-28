@@ -427,6 +427,22 @@ fn pcmpistri_is_strstr() {
     assert_eq!(out.ctx.rcx, 16);
 }
 
+#[test]
+fn equal_ordered_reports_partial_matches_at_the_register_boundary() {
+    // Unicorn 2.1.4 rejects register-edge partial matches. Expected values checked on x86-64.
+    let haystack = b"xxxxxxxxxxxxxxab";
+    let out = strcmp_run_no_unicorn(&istri(0x0c), b"abc", haystack, |_| {});
+    assert_eq!(out.ctx.rcx, 14);
+
+    for (length, expected) in [(16, 1 << 14), (15, 0)] {
+        let out = strcmp_run_no_unicorn(&estrm(0x0c), b"abc", haystack, |c| {
+            c.rax = 3;
+            c.rdx = length;
+        });
+        assert_eq!(out.ctx.xmm[0], [expected, 0]);
+    }
+}
+
 /// Character class: ranges as inclusive bound pairs.
 #[test]
 fn pcmpistri_scans_ranges() {
