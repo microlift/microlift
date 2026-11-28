@@ -140,8 +140,8 @@ impl<'a> Lifter<'a> {
 
     pub(super) fn handle_lea(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let reg = instruction.op0_register();
-        let ptr = self.get_mem_ptr(instruction, 1)?;
-        // `get_mem_ptr` is `I64`; `set_reg_val` wants the register's natural width.
+        let ptr = self.effective_address(instruction)?;
+        // The effective address is `I64`; `set_reg_val` wants the register's natural width.
         let val = if reg.size() == 8 {
             ptr
         } else {

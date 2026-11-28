@@ -464,11 +464,21 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         _op_index: u32,
     ) -> crate::Result<Value> {
+        let offset = self.effective_address(instruction)?;
+        let base = match instruction.memory_segment() {
+            Register::FS => self.get_fs_base(),
+            Register::GS => self.get_gs_base(),
+            _ => return Ok(offset),
+        };
+        Ok(self.builder.ins().iadd(base, offset))
+    }
+
+    /// The effective offset, before adding a segment base.
+    pub(super) fn effective_address(&mut self, instruction: &Instruction) -> crate::Result<Value> {
         let base_reg = instruction.memory_base();
         let index_reg = instruction.memory_index();
         let scale = instruction.memory_index_scale();
         let disp = instruction.memory_displacement64();
-        let segment = instruction.memory_segment();
 
         // A `0x67` prefix gives 32-bit base/index: compute in I64 and truncate the sum to 32 bits.
         let addr32 =
@@ -511,19 +521,6 @@ impl<'a> Lifter<'a> {
         // 32-bit addressing truncates the effective address before any segment base.
         if addr32 {
             ptr = self.builder.ins().band_imm_u(ptr, 0xFFFF_FFFF);
-        }
-
-        // Only FS and GS carry non-zero bases in long mode.
-        match segment {
-            Register::FS => {
-                let fs_base = self.get_fs_base();
-                ptr = self.builder.ins().iadd(fs_base, ptr);
-            }
-            Register::GS => {
-                let gs_base = self.get_gs_base();
-                ptr = self.builder.ins().iadd(gs_base, ptr);
-            }
-            _ => {}
         }
 
         Ok(ptr)

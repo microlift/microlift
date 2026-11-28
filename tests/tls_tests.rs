@@ -4,6 +4,20 @@
 use microlift::testkit::prelude::*;
 
 #[test]
+fn lea_ignores_fs_and_gs_bases() {
+    for segment in [0x64, 0x65] {
+        let bytes = [segment, 0x48, 0x8D, 0x50, 8, 0xC3]; // lea rdx, [rax + 8]
+        let ctx = RegisterContext {
+            rax: 0x1000,
+            fs_base: 0x10000,
+            gs_base: 0x20000,
+            ..RegisterContext::default()
+        };
+        assert_eq!(run_test(&bytes, ctx).rdx, 0x1008);
+    }
+}
+
+#[test]
 fn test_fs_segment_read_via_reg() {
     // mov rax, qword ptr fs:[rcx]  ; 64 48 8B 01
     // ret                           ; C3
