@@ -95,7 +95,7 @@ pub fn control_flow(i: &A64Instr) -> ControlFlow {
         Opcode::B => branch_target(i)
             .map(ControlFlow::direct_branch)
             .unwrap_or_else(ControlFlow::indirect_branch),
-        Opcode::Bcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => {
+        Opcode::Bcc(_) | Opcode::BCcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => {
             branch_target(i)
                 .map(ControlFlow::cond_branch)
                 .unwrap_or_else(ControlFlow::fallthrough)

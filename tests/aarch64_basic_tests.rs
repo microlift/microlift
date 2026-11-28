@@ -736,3 +736,17 @@ fn authenticated_transfers_have_their_architectural_successors() {
         assert_eq!(insts.len(), reached, "word {word:#x}");
     }
 }
+
+#[test]
+fn consistent_conditional_branch_follows_both_paths() {
+    let bc_eq = 0x5400_0050u32.to_le_bytes(); // bc.eq .+8
+    let bytes = program(&[bc_eq, MOVZ_X0_42, RET]);
+    let branch = control_flow(&decode_region(&bytes, BASE)[0]);
+    assert_eq!(branch.kind, ControlFlowKind::CondBranch);
+    assert_eq!(branch.static_targets, vec![BASE + 8]);
+    for (z, expected) in [(0, 42), (1, 0)] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.z = z;
+        assert_eq!(run(&bytes, ctx).x[0], expected);
+    }
+}

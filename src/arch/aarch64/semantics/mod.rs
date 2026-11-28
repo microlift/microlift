@@ -77,7 +77,7 @@ impl<'a> Lifter64<'a> {
             Opcode::STP => self.handle_stp(op0, op1, op2),
             Opcode::LDP => self.handle_ldp(op0, op1, op2),
             Opcode::B => self.handle_b(instr),
-            Opcode::Bcc(cond) => self.handle_bcc(instr, cond),
+            Opcode::Bcc(cond) | Opcode::BCcc(cond) => self.handle_bcc(instr, cond),
             Opcode::CBZ => self.handle_cb(instr, op0, true),
             Opcode::CBNZ => self.handle_cb(instr, op0, false),
             Opcode::TBZ => self.handle_tb(instr, op0, op1, true),
