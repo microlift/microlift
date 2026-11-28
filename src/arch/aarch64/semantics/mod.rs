@@ -76,7 +76,10 @@ impl<'a> Lifter64<'a> {
             Opcode::STR => self.handle_str(op0, op1),
             Opcode::STP => self.handle_stp(op0, op1, op2),
             Opcode::LDP => self.handle_ldp(op0, op1, op2),
-            Opcode::B => self.handle_b(instr),
+            Opcode::B => self.handle_b(instr, TransferKind::DirectJump),
+            Opcode::Bcc(14 | 15) | Opcode::BCcc(14 | 15) => {
+                self.handle_b(instr, TransferKind::ConditionalJump)
+            }
             Opcode::Bcc(cond) | Opcode::BCcc(cond) => self.handle_bcc(instr, cond),
             Opcode::CBZ => self.handle_cb(instr, op0, true),
             Opcode::CBNZ => self.handle_cb(instr, op0, false),
@@ -654,9 +657,9 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    fn handle_b(&mut self, instr: &A64Instr) -> crate::Result<()> {
+    fn handle_b(&mut self, instr: &A64Instr, kind: TransferKind) -> crate::Result<()> {
         let target = self.branch_target(instr)?;
-        let block = self.get_block_with_kind(target, TransferKind::DirectJump);
+        let block = self.get_block_with_kind(target, kind);
         self.builder.ins().jump(block, &[]);
         self.block_terminated = true;
         Ok(())

@@ -92,7 +92,7 @@ pub fn control_flow(i: &A64Instr) -> ControlFlow {
     }
 
     match i.inst.opcode {
-        Opcode::B => branch_target(i)
+        Opcode::B | Opcode::Bcc(14 | 15) | Opcode::BCcc(14 | 15) => branch_target(i)
             .map(ControlFlow::direct_branch)
             .unwrap_or_else(ControlFlow::indirect_branch),
         Opcode::Bcc(_) | Opcode::BCcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => {

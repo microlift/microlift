@@ -771,3 +771,22 @@ fn a_short_code_range_cannot_borrow_an_instruction_from_the_gap() {
         }
     }
 }
+
+#[test]
+fn always_condition_branches_do_not_reach_fallthrough_data() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::cfg::decode_reachable;
+
+    for word in [0x5400_004eu32, 0x5400_004f, 0x5400_005e, 0x5400_005f] {
+        // B and BC with AL or NV always skip the embedded word.
+        let bytes = program(&[word.to_le_bytes(), [0; 4], RET]);
+        let insts = decode_reachable::<Aarch64>(&bytes, BASE, &[BASE]);
+        assert_eq!(control_flow(&insts[0]).kind, ControlFlowKind::DirectBranch);
+        let ips: Vec<_> = insts.iter().map(|i| i.ip).collect();
+        assert_eq!(ips, [BASE, BASE + 8]);
+
+        let ctx = run(&word.to_le_bytes(), Aarch64RegisterContext::default());
+        assert_eq!(ctx.pc, BASE + 8);
+        assert_eq!(ctx.exit_code, microlift::core::exit::TransferKind::ConditionalJump as u32);
+    }
+}
