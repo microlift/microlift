@@ -32,7 +32,7 @@ impl SourceLocMap {
     /// [`encode`](Self::encode) returning `None` when out of range.
     pub fn try_encode(&self, va: u64) -> Option<SourceLoc> {
         let delta = va.wrapping_sub(self.lift_base) as i64;
-        let bits = u32::try_from(delta + SIGN_BIAS).ok()?;
+        let bits = u32::try_from(delta.checked_add(SIGN_BIAS)?).ok()?;
         if bits >= SourceLoc::default().bits() {
             return None;
         }
@@ -159,6 +159,7 @@ mod tests {
     #[test]
     fn out_of_range_yields_no_location() {
         let map = SourceLocMap::new(0x1000);
+        assert!(map.try_encode(map.lift_base + i64::MAX as u64).is_none());
         assert!(map.try_encode(0x1000 + (1 << 30)).is_none());
         assert!(map.try_encode(0x1000u64.wrapping_sub(1 << 30) - 1).is_none());
         assert!(map.try_encode(0x1000 + (1 << 30) - 1).is_none());
