@@ -196,7 +196,8 @@ fn table_access(instrs: &[Instruction], idx: usize, inst: &Instruction) -> Optio
         return None;
     }
     let scale = inst.memory_index_scale();
-    if !matches!(scale, 4 | 8) {
+    let entry_size = inst.memory_size().size() as u8;
+    if scale != u32::from(entry_size) {
         return None;
     }
 
@@ -208,7 +209,6 @@ fn table_access(instrs: &[Instruction], idx: usize, inst: &Instruction) -> Optio
         base => resolve_const(instrs, idx, base, 0)?.wrapping_add(disp),
     };
 
-    let entry_size = inst.memory_size().size() as u8;
     Some(TableAccess {
         table,
         entry_size,

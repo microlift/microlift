@@ -311,3 +311,11 @@ fn plain_indirect_jump_is_left_alone() {
     assert_eq!(out.exit, ExitReason::UnknownJump);
     assert!(analyze_jump_tables(&[0xFF, 0xE0], BASE, &[]).is_empty());
 }
+
+#[test]
+fn table_stride_must_match_the_width_being_walked() {
+    let mut code = ABS_SWITCH.to_vec();
+    code[16] = 0x81; // jmp qword ptr [rcx + rax*4]
+    let table = MemorySegment::new(RODATA, abs_entries(BASE), false);
+    assert!(analyze_jump_tables(&code, BASE, &[table]).is_empty());
+}
