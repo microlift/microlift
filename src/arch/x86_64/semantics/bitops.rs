@@ -449,9 +449,7 @@ impl<'a> Lifter<'a> {
         let shifted_src = self.builder.ins().ushr(src, right_count);
         let combined = self.builder.ins().bor(shifted_dst, shifted_src);
 
-        // A masked count of 0 leaves dst unchanged; the formula would give `dst | src` since `src >> N` re-masks to 0.
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count.value(), 0);
-        let result = self.builder.ins().select(is_zero, dst, combined);
+        let result = self.double_shift_result(dst, src, combined, count.value());
 
         self.write_place(place, result)?;
 
@@ -480,9 +478,7 @@ impl<'a> Lifter<'a> {
         let shifted_dst = self.builder.ins().ushr(dst, count.value());
         let combined = self.builder.ins().bor(shifted_src, shifted_dst);
 
-        // A masked count of 0 leaves the destination unchanged (see SHLD).
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count.value(), 0);
-        let result = self.builder.ins().select(is_zero, dst, combined);
+        let result = self.double_shift_result(dst, src, combined, count.value());
 
         self.write_place(place, result)?;
 
@@ -494,6 +490,25 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+
+    /// Cranelift masks shifts modulo the operand width. At either end of a double
+    /// shift, the combined value is `dst | src` instead of the one surviving operand.
+    fn double_shift_result(
+        &mut self,
+        dst: Value,
+        src: Value,
+        combined: Value,
+        count: Value,
+    ) -> Value {
+        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
+        let result = self.builder.ins().select(is_zero, dst, combined);
+        if self.builder.func.dfg.value_type(dst) == types::I16 {
+            let is_full = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 16);
+            self.builder.ins().select(is_full, src, result)
+        } else {
+            result
+        }
+    }
 
     /// The `(loaded value, in-word bit index, effective pointer)` triple for a BT-family instruction.
     /// A register destination masks the index to the width; a memory destination with a register index is a bit string:

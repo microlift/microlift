@@ -490,6 +490,27 @@ fn test_shrd_simple() {
 
 
 #[test]
+fn test_double_shift_word_by_width() {
+    let initial = RegisterContext {
+        rax: 0xabcd_f0f0,
+        rdx: 0x1234,
+        rcx: 48, // masked count = 16
+        ..Default::default()
+    };
+    let cases: &[(&[u8], u8)] = &[
+        (&[0x66, 0x0f, 0xa4, 0xd0, 16, 0xc3], 0), // shld ax, dx, 16
+        (&[0x66, 0x0f, 0xa5, 0xd0, 0xc3], 0),     // shld ax, dx, cl
+        (&[0x66, 0x0f, 0xac, 0xd0, 16, 0xc3], 1), // shrd ax, dx, 16
+        (&[0x66, 0x0f, 0xad, 0xd0, 0xc3], 1),     // shrd ax, dx, cl
+    ];
+    for &(bytes, carry) in cases {
+        let ctx = run_test(bytes, initial);
+        assert_eq!(ctx.rax, 0xabcd_1234);
+        assert_eq!(ctx.cf, carry);
+    }
+}
+
+#[test]
 fn test_bt_immediate() {
     #[rustfmt::skip]
     let bytes = [
