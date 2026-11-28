@@ -660,3 +660,46 @@ fn test_cache_hints_are_transparent() {
     assert_eq!(ctx.rax, 7, "the load between the hints still happened");
     assert_eq!(mem_val, 7);
 }
+
+#[test]
+fn cmpxchg_accumulator_destination_keeps_replacement() {
+    let ctx = RegisterContext {
+        rax: 11,
+        rcx: 42,
+        ..Default::default()
+    };
+    let ctx = run_test(&[0x48, 0x0f, 0xb1, 0xc8, 0xc3], ctx); // cmpxchg rax, rcx
+    assert_eq!((ctx.rax, ctx.zf), (42, 1));
+}
+
+#[test]
+fn cmpxchg_dword_preserves_the_unwritten_register() {
+    for (low_dst, expected_acc, expected_dst) in
+        [(1, 0xabcd_0000_0001, 3), (2, 2, 0x1234_0000_0002)]
+    {
+        let ctx = RegisterContext {
+            rax: 0xabcd_0000_0001,
+            rbx: 0x1234_0000_0000 | low_dst,
+            rcx: 3,
+            ..Default::default()
+        };
+        let ctx = run_test(&[0x0f, 0xb1, 0xcb, 0xc3], ctx); // cmpxchg ebx, ecx
+        assert_eq!((ctx.rax, ctx.rbx), (expected_acc, expected_dst));
+    }
+}
+
+#[test]
+fn cmpxchg8b_success_preserves_full_accumulator_pair() {
+    let mut memory = 0x2_0000_0001_u64;
+    let ctx = RegisterContext {
+        rdi: &mut memory as *mut u64 as u64,
+        rax: 0xabcd_0000_0001,
+        rdx: 0x1234_0000_0002,
+        rbx: 3,
+        rcx: 4,
+        ..Default::default()
+    };
+    let ctx = run_test(&[0x0f, 0xc7, 0x0f, 0xc3], ctx); // cmpxchg8b [rdi]
+    assert_eq!((ctx.rax, ctx.rdx), (0xabcd_0000_0001, 0x1234_0000_0002));
+    assert_eq!(memory, 0x4_0000_0003);
+}
