@@ -261,6 +261,11 @@ impl<'a> Lifter<'a> {
         let inf_bits = self.builder.ins().iconst(types::I64, max_exp << fraction_bits);
         let frac = self.builder.ins().ushr_imm_u(mant, drop_bits);
         let frac = self.builder.ins().band_imm_u(frac, (1 << fraction_bits) - 1);
+        // Quiet a signaling NaN even when narrowing discards its entire payload.
+        let nan = self.builder.ins().icmp_imm_u(IntCC::NotEqual, mant, i64::MIN);
+        let quiet_bit = 1 << (fraction_bits - 1);
+        let quiet_frac = self.builder.ins().bor_imm_u(frac, quiet_bit);
+        let frac = self.builder.ins().select(nan, quiet_frac, frac);
         let special_bits = self.builder.ins().bor(inf_bits, frac);
 
         let to_inf = self.builder.ins().bor(nearest, away);
@@ -274,6 +279,13 @@ impl<'a> Lifter<'a> {
         let magnitude = self.builder.ins().select(is_zero_mant, zero64, magnitude);
 
         let bits = self.builder.ins().bor(sign_bit, magnitude);
+        // A nonzero exponent requires the explicit integer bit; masked invalid gives indefinite.
+        let exp_nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exp80, 0);
+        let no_int_bit = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
+        let unsupported = self.builder.ins().band(exp_nonzero, no_int_bit);
+        let indefinite = (1i64 << sign_shift) | (max_exp << fraction_bits) | quiet_bit;
+        let indefinite = self.builder.ins().iconst(types::I64, indefinite);
+        let bits = self.builder.ins().select(unsupported, indefinite, bits);
         self.narrow_to(ty, bits)
     }
 

@@ -633,6 +633,21 @@ fn fst_obeys_directed_rounding_for_normal_tiny_and_overflow() {
 }
 
 #[test]
+fn fst_quiets_nan_payloads_and_stores_indefinite_for_unsupported_inputs() {
+    let bit = 1u64 << 63;
+    for (mant, se, binary32, binary64) in [
+        (bit | 1, 0x7fff, 0x7fc0_0000, 0x7ff8_0000_0000_0000),
+        (bit | (1 << 60), 0xffff, 0xffd0_0000, 0xfffa_0000_0000_0000),
+        (1, 0x4090, 0xffc0_0000, 0xfff8_0000_0000_0000),
+        (0, 0x7fff, 0xffc0_0000, 0xfff8_0000_0000_0000),
+        (bit, 0x7fff, 0x7f80_0000, 0x7ff0_0000_0000_0000),
+    ] {
+        assert_eq!(store_extended(mant, se, 0, true), binary32);
+        assert_eq!(store_extended(mant, se, 0, false), binary64);
+    }
+}
+
+#[test]
 fn test_f80_conversion_roundtrip() {
     use microlift::context::{f64_bits_to_f80, f80_to_f64_bits};
     for &v in &[0.0f64, -0.0, 1.0, -1.0, 2.5, 1234.5, -7.25, 1e300, 1e-300] {
