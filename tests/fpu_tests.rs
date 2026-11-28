@@ -575,6 +575,24 @@ fn context_normalizes_binary64_subnormals() {
 }
 
 #[test]
+fn context_narrows_extended_values_to_binary64() {
+    use microlift::context::f80_to_f64_bits;
+    let bit = 1u64 << 63;
+    for (mant, exp, expected) in [
+        (bit, 0xffff, f64::NEG_INFINITY.to_bits()),
+        (bit | 1, 0x7fff, 0x7ff8_0000_0000_0000),
+        (bit | 1024, 0x3fff, 1.0f64.to_bits()),
+        (bit | 1025, 0x3fff, 1.0f64.to_bits() + 1),
+        (bit, 0xbbcd, bit | 1), // Smallest negative subnormal.
+        (bit, 0x3bcc, 0),        // Halfway to the smallest subnormal.
+        (u64::MAX, 0x43fe, f64::INFINITY.to_bits()),
+        (bit >> 1, 0x4090, 0xfff8_0000_0000_0000),
+    ] {
+        assert_eq!(f80_to_f64_bits(mant, exp), expected, "{mant:x}/{exp:x}");
+    }
+}
+
+#[test]
 fn test_f80_conversion_roundtrip() {
     use microlift::context::{f64_bits_to_f80, f80_to_f64_bits};
     for &v in &[0.0f64, -0.0, 1.0, -1.0, 2.5, 1234.5, -7.25, 1e300, 1e-300] {
@@ -700,7 +718,7 @@ fn test_fcos_out_of_range_sets_c2() {
 
 #[test]
 fn test_fcos_nan_and_infinity() {
-    // Checked on the raw 80-bit encoding; `st()` cannot see NaN/infinity exponents.
+    // Check the exact 80-bit indefinite encoding, including its sign and payload.
     for &v in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let ctx = fcos(v);
         let phys = ctx.fpu_top as usize;

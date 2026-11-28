@@ -229,21 +229,40 @@ impl std::ops::DerefMut for RegisterContext {
     }
 }
 
-/// Converts an 80-bit x87 value to `f64` bits; exact for zero and in-range normals
-/// (round-trips with [`f64_bits_to_f80`]), else truncates and flushes denormals.
+/// Converts x87 extended precision to binary64, rounding to nearest with ties to even.
 #[inline]
 pub fn f80_to_f64_bits(mantissa: u64, sign_exp: u16) -> u64 {
-    let sign = ((sign_exp >> 15) & 1) as u64;
-    if mantissa == 0 {
-        // +=0 (also the encoding produced for flushed/true zeros).
-        return sign << 63;
+    let sign = u64::from(sign_exp & 0x8000) << 48;
+    let exponent = i32::from(sign_exp & 0x7fff);
+    let integer_bit = 1u64 << 63;
+    let infinity = f64::INFINITY.to_bits();
+
+    if exponent != 0 && mantissa < integer_bit {
+        return 0xfff8_0000_0000_0000; // Unsupported x87 encoding: floating-point indefinite.
     }
-    let exp80 = (sign_exp & 0x7FFF) as u64;
-    // f80 bias 16383, f64 bias 1023 -> exp64 = exp80 - 15360.
-    let exp64 = exp80.wrapping_sub(15360) & 0x7FF;
-    // Drop the explicit integer bit; the f64 fraction is the next 52 bits.
-    let frac = (mantissa >> 11) & 0x000F_FFFF_FFFF_FFFF;
-    (sign << 63) | (exp64 << 52) | frac
+    if exponent == 0x7fff {
+        let payload = mantissa & !integer_bit;
+        let fraction = if payload == 0 { 0 } else { (payload >> 11) | (1 << 51) };
+        return sign | infinity | fraction;
+    }
+    let biased = exponent - 15360;
+    if biased >= 0x7ff {
+        return sign | infinity;
+    }
+    // Normals discard eleven bits; a subnormal has a fixed exponent and discards more.
+    let shift = 11 + (1 - biased).max(0);
+    let rounded = match shift {
+        1..=63 => {
+            let kept = mantissa >> shift;
+            let remainder = mantissa & ((1u64 << shift) - 1);
+            let half = 1u64 << (shift - 1);
+            kept + u64::from(remainder > half || (remainder == half && kept & 1 != 0))
+        }
+        64 => u64::from(mantissa > integer_bit),
+        _ => 0,
+    };
+    let base = ((biased - 1).max(0) as u64) << 52;
+    sign | (base + rounded)
 }
 
 /// Converts `f64` bits to `(mantissa, sign_exp)`, the layout [`f80_to_f64_bits`] consumes.
