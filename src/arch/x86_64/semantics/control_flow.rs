@@ -545,13 +545,12 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// JRCXZ / JECXZ / JCXZ - branch if CX/ECX/RCX == 0
-    pub(super) fn handle_jrcxz(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let counter = match instruction.code() {
-            Code::Jcxz_rel8_16 => self.get_reg_val(Register::CX)?,
-            Code::Jecxz_rel8_32 => self.get_reg_val(Register::ECX)?,
-            _ => self.get_reg_val(Register::RCX)?,
-        };
+    pub(super) fn branch_if_counter_zero(
+        &mut self,
+        instruction: &Instruction,
+        reg: Register,
+    ) -> crate::Result<()> {
+        let counter = self.get_reg_val(reg)?;
         let cond = self.builder.ins().icmp_imm_s(IntCC::Equal, counter, 0);
         self.handle_conditional_branch(instruction, cond)
     }

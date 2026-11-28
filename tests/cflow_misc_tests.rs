@@ -270,6 +270,20 @@ fn test_jnp() {
 
 
 #[test]
+fn jecxz_uses_only_ecx_and_preserves_rcx() {
+    let bytes = [
+        0x67, 0xE3, 0x05, // jecxz done
+        0xB8, 1, 0, 0, 0, // mov eax, 1
+        0xC3,             // done: ret
+    ];
+    for (rcx, expected) in [(1 << 32, 0), ((1 << 32) | 1, 1)] {
+        let init = RegisterContext { rcx, ..Default::default() };
+        let ctx = run_test(&bytes, init);
+        assert_eq!((ctx.rax, ctx.rcx), (expected, rcx));
+    }
+}
+
+#[test]
 fn test_jrcxz() {
     #[rustfmt::skip]
     let bytes = [

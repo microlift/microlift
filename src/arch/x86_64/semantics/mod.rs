@@ -739,7 +739,8 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Jno => |this, i| this.handle_jcc(i, Cond::No),
         Mnemonic::Jp => |this, i| this.handle_jcc(i, Cond::P),
         Mnemonic::Jnp => |this, i| this.handle_jcc(i, Cond::Np),
-        Mnemonic::Jrcxz => |this, i| this.handle_jrcxz(i),
+        Mnemonic::Jecxz => |this, i| this.branch_if_counter_zero(i, Register::ECX),
+        Mnemonic::Jrcxz => |this, i| this.branch_if_counter_zero(i, Register::RCX),
 
         // SETcc - set byte on condition
         Mnemonic::Sete => |this, i| this.handle_setcc(i, Cond::E),

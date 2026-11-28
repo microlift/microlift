@@ -64,6 +64,7 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
         | Mnemonic::Jno
         | Mnemonic::Jp
         | Mnemonic::Jnp
+        | Mnemonic::Jecxz
         | Mnemonic::Jrcxz
         | Mnemonic::Loop
         | Mnemonic::Loope
