@@ -101,9 +101,16 @@ pub fn control_flow(i: &A64Instr) -> ControlFlow {
                 .unwrap_or_else(ControlFlow::fallthrough)
         }
         Opcode::BL => ControlFlow::call(branch_target(i)),
-        Opcode::BLR => ControlFlow::call(None),
-        Opcode::BR => ControlFlow::indirect_branch(),
-        Opcode::RET => ControlFlow::ret(),
+        Opcode::BLR | Opcode::BLRAA | Opcode::BLRAAZ | Opcode::BLRAB | Opcode::BLRABZ => {
+            ControlFlow::call(None)
+        }
+        Opcode::BR | Opcode::BRAA | Opcode::BRAAZ | Opcode::BRAB | Opcode::BRABZ => {
+            ControlFlow::indirect_branch()
+        }
+        Opcode::RET | Opcode::RETAA | Opcode::RETAB |
+        Opcode::RETAASPPC | Opcode::RETABSPPC | Opcode::RETAASPPCR | Opcode::RETABSPPCR => {
+            ControlFlow::ret()
+        }
         Opcode::Invalid => ControlFlow::invalid(),
         _ => ControlFlow::fallthrough(),
     }

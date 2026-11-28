@@ -716,3 +716,23 @@ fn ret_to_a_local_block_continues_in_the_region() {
     assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
     assert_eq!(ctx.exit_code, TransferKind::Return as u32);
 }
+
+#[test]
+fn authenticated_transfers_have_their_architectural_successors() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::cfg::decode_reachable;
+
+    for (word, kind, reached) in [
+        (0xd71f_0822u32, ControlFlowKind::IndirectBranch, 1), // braa x1, x2
+        (0xd61f_0c3f, ControlFlowKind::IndirectBranch, 1),    // brabz x1
+        (0xd73f_0c22, ControlFlowKind::Call { static_target: None }, 2), // blrab x1, x2
+        (0xd63f_083f, ControlFlowKind::Call { static_target: None }, 2), // blraaz x1
+        (0xd65f_0bff, ControlFlowKind::Ret, 1),               // retaa
+        (0xd65f_0fff, ControlFlowKind::Ret, 1),               // retab
+    ] {
+        let bytes = program(&[word.to_le_bytes(), RET]);
+        let insts = decode_reachable::<Aarch64>(&bytes, BASE, &[BASE]);
+        assert_eq!(control_flow(&insts[0]).kind, kind, "word {word:#x}");
+        assert_eq!(insts.len(), reached, "word {word:#x}");
+    }
+}
