@@ -422,6 +422,10 @@ impl ValueSetAnalyzer {
             return;
         }
 
+        let mut indices = HashMap::with_capacity(instructions.len());
+        for (idx, inst) in instructions.iter().enumerate() {
+            indices.entry(inst.ip()).or_insert(idx);
+        }
         let entry_ip = instructions[0].ip();
         self.value_sets
             .entry(entry_ip)
@@ -449,17 +453,30 @@ impl ValueSetAnalyzer {
             // Successor edges come from the lifter's classification: a missed back-edge would
             // under-approximate value sets and resolve indirect jumps to too few targets.
             let cf = crate::arch::x86_64::decode::control_flow(instruction);
+            // The callee sees the caller's registers and its pushed return address.
+            // The clobbered state applies only to the continuation after the call.
+            if let ControlFlowKind::Call { static_target: Some(target) } = cf.kind
+                && let Some(&callee) = indices.get(&target)
+            {
+                let mut entry = pre_state;
+                let step = ValueSet::Constant(i64::from(instruction.stack_pointer_increment()));
+                entry.set(Register::RSP, entry.get(Register::RSP).abstract_add(&step));
+                if self.merge(target, &entry) {
+                    self.worklist.push_back(callee);
+                }
+            }
+
             match cf.kind {
                 ControlFlowKind::DirectBranch => {
                     for &target in &cf.static_targets {
-                        self.propagate(target, &post_state, instructions);
+                        self.propagate(target, &post_state, &indices);
                     }
                 }
                 ControlFlowKind::CondBranch => {
                     for &target in &cf.static_targets {
-                        self.propagate(target, &post_state, instructions);
+                        self.propagate(target, &post_state, &indices);
                     }
-                    self.propagate(next_ip, &post_state, instructions);
+                    self.propagate(next_ip, &post_state, &indices);
                 }
                 ControlFlowKind::IndirectBranch => {
                 }
@@ -472,7 +489,7 @@ impl ValueSetAnalyzer {
                     let next = if instructions.get(idx + 1).is_some_and(|i| i.ip() == next_ip) {
                         Some(idx + 1)
                     } else {
-                        instructions.iter().position(|i| i.ip() == next_ip)
+                        indices.get(&next_ip).copied()
                     };
                     if let Some(next) = next && self.merge(next_ip, &post_state) {
                         self.worklist.push_back(next);
@@ -697,13 +714,10 @@ impl ValueSetAnalyzer {
         &mut self,
         target_ip: u64,
         state: &RegisterValueSet,
-        instructions: &[Instruction],
+        indices: &HashMap<u64, usize>,
     ) {
-        let changed = self.merge(target_ip, state);
-        if changed {
-            if let Some(idx) = instructions.iter().position(|i| i.ip() == target_ip) {
-                self.worklist.push_back(idx);
-            }
+        if self.merge(target_ip, state) && let Some(&idx) = indices.get(&target_ip) {
+            self.worklist.push_back(idx);
         }
     }
 

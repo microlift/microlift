@@ -258,3 +258,20 @@ fn a_gap_is_not_a_fallthrough_edge() {
     analyzer.analyze(&insts);
     assert!(!analyzer.value_sets.contains_key(&0x2000));
 }
+
+#[test]
+fn direct_call_propagates_the_callee_entry_state() {
+    let code = [
+        0xb8, 42, 0, 0, 0,     // mov eax, 42
+        0xbc, 0, 0x20, 0, 0,   // mov esp, 0x2000
+        0xe8, 1, 0, 0, 0,      // call callee
+        0xc3,                   // ret
+        0xff, 0xe0,             // callee: jmp rax
+    ];
+    let insts = decode_at(&code, 0x1000);
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&insts);
+    assert_eq!(vsa.indirect_targets(&insts[4]), Some(vec![42]));
+    assert_eq!(vsa.value_sets[&0x1010].get(Register::RSP), ValueSet::Constant(0x1ff8));
+    assert_eq!(vsa.value_sets[&0x100f].get(Register::RAX), ValueSet::Top);
+}
