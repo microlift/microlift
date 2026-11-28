@@ -185,6 +185,21 @@ fn store_then_load_roundtrip() {
 }
 
 #[test]
+fn ldr_scales_extended_register_offsets() {
+    let words: [u64; 17] = std::array::from_fn(|i| i as u64);
+    for (ldr, index, expected) in [
+        ([0x20, 0x58, 0x62, 0xF8], 8, 16), // ldr x0, [x1, w2, uxtw #3]
+        ([0x20, 0xD8, 0x62, 0xF8], -8, 0), // ldr x0, [x1, w2, sxtw #3]
+        ([0x20, 0xF8, 0x62, 0xF8], -8, 0), // ldr x0, [x1, x2, sxtx #3]
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = words.as_ptr().wrapping_add(8) as u64;
+        ctx.x[2] = index as u64;
+        assert_eq!(run(&program(&[ldr, RET]), ctx).x[0], expected);
+    }
+}
+
+#[test]
 fn paciasp_autiasp_are_noops() {
     // PAC is not enforced: sign/authenticate is identity.
     let mut ctx = Aarch64RegisterContext::default();

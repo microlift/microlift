@@ -561,13 +561,16 @@ impl<'a> Lifter64<'a> {
                 // Access uses the original base.
                 Ok((base_val, Some((base, new_base))))
             }
-            Operand::RegRegOffset(base, index, _idx_sz, style, amount) => {
+            Operand::RegRegOffset(base, index, index_size, style, amount) => {
                 let base_val = self.read_addr_base(base);
-                let idx_val = self.read_reg_val(index, false, types::I64);
-                let scaled = match style {
-                    ShiftStyle::LSL => self.builder.ins().ishl_imm_u(idx_val, amount as i64),
-                    _ => idx_val,
+                let idx_val = self.read_reg_val(index, false, size_ty(index_size));
+                let extended = match style {
+                    ShiftStyle::UXTW => self.builder.ins().uextend(types::I64, idx_val),
+                    ShiftStyle::SXTW => self.builder.ins().sextend(types::I64, idx_val),
+                    ShiftStyle::LSL | ShiftStyle::SXTX => idx_val,
+                    _ => return Err(Self::bad_operand("memory", op)),
                 };
+                let scaled = self.builder.ins().ishl_imm_u(extended, amount as i64);
                 let addr = self.builder.ins().iadd(base_val, scaled);
                 Ok((addr, None))
             }
