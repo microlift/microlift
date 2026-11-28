@@ -801,7 +801,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fild => |this, i| this.handle_fild(i),
         Mnemonic::Fldz => |this, _| this.handle_fld_const(0.0),
         Mnemonic::Fld1 => |this, _| this.handle_fld_const(1.0),
-        Mnemonic::Fldpi => |this, _| this.handle_fld_const(std::f64::consts::PI),
+        Mnemonic::Fldpi => |this, _| this.handle_fldpi(),
         Mnemonic::Fst => |this, i| this.handle_fst(i, false),
         Mnemonic::Fstp => |this, i| this.handle_fst(i, true),
         Mnemonic::Fist => |this, i| this.handle_fist(i, false, false),

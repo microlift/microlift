@@ -92,6 +92,16 @@ fn test_fldpi_pushes_pi() {
 }
 
 #[test]
+fn fldpi_uses_extended_precision_and_rounding_control() {
+    for (rc, low) in [(0, 0x35), (1, 0x34), (2, 0x35), (3, 0x34)] {
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_cw = (ctx.fpu_cw & !0xc00) | (rc << 10);
+        let out = run_test(&[0xd9, 0xeb, 0xc3], ctx);
+        assert_eq!(out.fpr[7], [0xc90f_daa2_2168_c200 | low, 0x4000]);
+    }
+}
+
+#[test]
 fn test_two_pushes_order() {
     let bytes = [0xD9, 0xE8, 0xD9, 0xEE, 0xC3];
     let ctx = run_test(&bytes, RegisterContext::default());

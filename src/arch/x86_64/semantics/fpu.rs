@@ -511,11 +511,25 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// Push an implicit constant (`FLDZ`, `FLD1`, `FLDPI`, ...), converted at lift time.
+    /// Push an implicit constant (`FLDZ`, `FLD1`), converted at lift time.
     pub(super) fn handle_fld_const(&mut self, value: f64) -> crate::Result<()> {
         let (mant_bits, se_bits) = crate::arch::x86_64::context::f64_bits_to_f80(value.to_bits());
         let mant = self.builder.ins().iconst(types::I64, mant_bits as i64);
         let se = self.builder.ins().iconst(types::I32, se_bits as i64);
+        self.fpu_push_raw(mant, se);
+        Ok(())
+    }
+
+    pub(super) fn handle_fldpi(&mut self) -> crate::Result<()> {
+        let ctx = self.fpu_ctx_ptr();
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        // For positive pi, RC=down and RC=truncate select the lower significand.
+        let down = self.builder.ins().band_imm_u(cw, 1 << 10);
+        let down = self.builder.ins().icmp_imm_s(IntCC::NotEqual, down, 0);
+        let upper = self.builder.ins().iconst(types::I64, 0xc90f_daa2_2168_c235u64 as i64);
+        let decrement = self.builder.ins().uextend(types::I64, down);
+        let mant = self.builder.ins().isub(upper, decrement);
+        let se = self.builder.ins().iconst(types::I32, 0x4000);
         self.fpu_push_raw(mant, se);
         Ok(())
     }
