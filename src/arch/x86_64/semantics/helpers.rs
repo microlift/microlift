@@ -492,8 +492,9 @@ impl<'a> Lifter<'a> {
             }
         };
 
-        let mut ptr = if base_reg == Register::RIP {
-            // RIP-relative: iced's `disp` is the absolute lift-time VA; materialize per `AddressMode`.
+        let ip_relative = instruction.is_ip_rel_memory_operand();
+        let mut ptr = if ip_relative {
+            // iced resolves RIP- and EIP-relative displacements to a lift-time address.
             self.runtime_addr(disp)
         } else if base_reg != Register::None {
             let v = self.get_reg_val(base_reg)?;
@@ -513,8 +514,8 @@ impl<'a> Lifter<'a> {
             ptr = self.builder.ins().iadd(ptr, scaled_index);
         }
 
-        // Add the displacement only if not RIP-relative (already in `ptr`).
-        if base_reg != Register::RIP && disp != 0 {
+        // An IP-relative displacement is already included in `ptr`.
+        if !ip_relative && disp != 0 {
             ptr = self.builder.ins().iadd_imm_s(ptr, disp as i64);
         }
 
