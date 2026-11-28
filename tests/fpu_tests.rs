@@ -592,6 +592,28 @@ fn context_narrows_extended_values_to_binary64() {
     }
 }
 
+fn store_extended(mant: u64, se: u16, rc: u16, single: bool) -> u64 {
+    let mut dst = 0u64;
+    let mut ctx = RegisterContext::default();
+    ctx.fpr[0] = [mant, u64::from(se)];
+    ctx.fpu_tag = 1;
+    ctx.fpu_cw = (ctx.fpu_cw & !0xc00) | (rc << 10);
+    ctx.rdi = &mut dst as *mut u64 as u64;
+    let opcode = if single { 0xd9 } else { 0xdd };
+    run_test(&[opcode, 0x1f, 0xc3], ctx); // fstp [rdi]
+    dst
+}
+
+#[test]
+fn fst_single_rounds_directly_from_extended_precision() {
+    let bit = 1u64 << 63;
+    let mid = bit | (1 << 39); // Halfway between 1 and the next f32.
+    assert_eq!(store_extended(mid + 1, 0x3fff, 0, true), 0x3f80_0001);
+    assert_eq!(store_extended(mid, 0x3fff, 0, true), 0x3f80_0000);
+    assert_eq!(store_extended(mid - 1, 0xbfff, 0, true), 0xbf80_0000);
+    assert_eq!(store_extended(bit + 1, 0x3f69, 0, true), 1); // Just above 2^-150.
+}
+
 #[test]
 fn test_f80_conversion_roundtrip() {
     use microlift::context::{f64_bits_to_f80, f80_to_f64_bits};

@@ -2,8 +2,9 @@
 //!
 //! The stack lives in the [`RegisterContext`] (computed pointers off a runtime `TOP`), not SSA, so no entry/exit sync is needed.
 //! Registers are raw 80-bit `(mant: i64, se: i32)` pairs; arithmetic goes through the bit-exact
-//! [`crate::arch::x86_64::semantics::softfloat`] kernels, `f64` only for `m32`/`m64` narrowing.
+//! [`crate::arch::x86_64::semantics::softfloat`] kernels. Memory stores round from the raw significand.
 
+use super::helpers::size_to_type;
 use crate::MicroliftError;
 use crate::arch::x86_64::context::{RegisterContext, X87_CW_RESET};
 use crate::arch::x86_64::semantics::softfloat::{self, F80Kernel};
@@ -162,18 +163,19 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// Convert a raw 80-bit value to `f64`, rounding to nearest-even (the control word's rounding mode is not modelled).
-    /// Inf/NaN keep the top 52 payload bits; overflow gives infinity; underflow gives correctly rounded denormals or zero.
-    fn f80_to_f64(&mut self, mant: Value, se: Value) -> Value {
+    /// Round once to the memory operand's IEEE format and return its bits.
+    fn f80_store_bits(&mut self, mant: Value, se: Value, ty: Type) -> Value {
+        let (fraction_bits, max_exp) = if ty == types::I32 { (23, 0xff) } else { (52, 0x7ff) };
+        let sign_shift = i64::from(ty.bits() - 1);
+        let drop_bits = 63 - fraction_bits;
         let sign_i32 = self.builder.ins().ushr_imm_u(se, 15);
         let sign_i32 = self.builder.ins().band_imm_u(sign_i32, 1);
         let sign = self.builder.ins().uextend(types::I64, sign_i32);
-        let sign_bit = self.builder.ins().ishl_imm_u(sign, 63);
+        let sign_bit = self.builder.ins().ishl_imm_u(sign, sign_shift);
 
         let exp80 = self.builder.ins().band_imm_u(se, 0x7FFF);
         let exp80_64 = self.builder.ins().uextend(types::I64, exp80);
-        // Biased f64 exponent of the integer bit: exp80 - 16383 + 1023.
-        let e = self.builder.ins().iadd_imm_s(exp80_64, -15360);
+        let e = self.builder.ins().iadd_imm_s(exp80_64, max_exp / 2 - 16383);
 
         let is_special = self
             .builder
@@ -183,19 +185,17 @@ impl<'a> Lifter<'a> {
         let overflow = self
             .builder
             .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, e, 0x7FF);
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, e, max_exp);
         let subnormal = self
             .builder
             .ins()
             .icmp_imm_s(IntCC::SignedLessThanOrEqual, e, 0);
 
-        // 53 significand bits survive: normals drop 11, a subnormal result drops 11 + (1 - e) against the fixed 2^-1022 scale.
-        let c11 = self.builder.ins().iconst(types::I64, 11);
-        let shift_sub = {
-            let twelve = self.builder.ins().iconst(types::I64, 12);
-            self.builder.ins().isub(twelve, e)
-        };
-        let shift = self.builder.ins().select(subnormal, shift_sub, c11);
+        // Subnormals discard an additional 1 - e bits at their fixed exponent.
+        let normal_shift = self.builder.ins().iconst(types::I64, drop_bits);
+        let sub_bias = self.builder.ins().iconst(types::I64, drop_bits + 1);
+        let shift_sub = self.builder.ins().isub(sub_bias, e);
+        let shift = self.builder.ins().select(subnormal, shift_sub, normal_shift);
         // Clamp the machine shift; the full-width rounding case is handled below.
         let too_small = self
             .builder
@@ -234,16 +234,15 @@ impl<'a> Lifter<'a> {
         let round_min = self.builder.ins().uextend(types::I64, round_min);
         let keep_final = self.builder.ins().select(too_small, round_min, keep_r);
 
-        // combined = (base_exp << 52) + significand; a rounding carry bumps the exponent, as IEEE requires (0x7FE rounds to infinity).
+        // Adding the rounded significand propagates a rounding carry into the exponent.
         let e_minus_1 = self.builder.ins().iadd_imm_s(e, -1);
         let base_exp = self.builder.ins().select(subnormal, zero64, e_minus_1);
-        let exp_field = self.builder.ins().ishl_imm_u(base_exp, 52);
+        let exp_field = self.builder.ins().ishl_imm_u(base_exp, fraction_bits);
         let combined = self.builder.ins().iadd(exp_field, keep_final);
 
-        // Specials: exponent 0x7FF, top 52 significand bits as the payload.
-        let inf_bits = self.builder.ins().iconst(types::I64, 0x7FFi64 << 52);
-        let frac = self.builder.ins().ushr_imm_u(mant, 11);
-        let frac = self.builder.ins().band_imm_u(frac, 0x000F_FFFF_FFFF_FFFF);
+        let inf_bits = self.builder.ins().iconst(types::I64, max_exp << fraction_bits);
+        let frac = self.builder.ins().ushr_imm_u(mant, drop_bits);
+        let frac = self.builder.ins().band_imm_u(frac, (1 << fraction_bits) - 1);
         let special_bits = self.builder.ins().bor(inf_bits, frac);
 
         let magnitude = self.builder.ins().select(overflow, inf_bits, combined);
@@ -254,9 +253,7 @@ impl<'a> Lifter<'a> {
         let magnitude = self.builder.ins().select(is_zero_mant, zero64, magnitude);
 
         let bits = self.builder.ins().bor(sign_bit, magnitude);
-        self.builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), bits)
+        self.narrow_to(ty, bits)
     }
 
     /// Convert an `f64` to a raw 80-bit value; exact.
@@ -538,15 +535,10 @@ impl<'a> Lifter<'a> {
             OpKind::Memory => {
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 match instruction.memory_size() {
-                    MemorySize::Float32 => {
-                        // Narrow via f64 (double rounding is possible for >53 significant bits).
-                        let f64v = self.f80_to_f64(mant, se);
-                        let f32v = self.builder.ins().fdemote(types::F32, f64v);
-                        self.builder.ins().store(self.guest_flags, f32v, ptr, 0);
-                    }
-                    MemorySize::Float64 => {
-                        let f64v = self.f80_to_f64(mant, se);
-                        self.builder.ins().store(self.guest_flags, f64v, ptr, 0);
+                    MemorySize::Float32 | MemorySize::Float64 => {
+                        let ty = size_to_type(instruction.memory_size().size());
+                        let bits = self.f80_store_bits(mant, se, ty);
+                        self.builder.ins().store(self.guest_flags, bits, ptr, 0);
                     }
                     MemorySize::Float80 => {
                         let se16 = self.builder.ins().ireduce(types::I16, se);
