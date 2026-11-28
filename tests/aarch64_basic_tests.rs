@@ -9,11 +9,20 @@ use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::aarch64::decode::{control_flow, decode_region};
 use microlift::backend::CraneliftBackend;
 use microlift::context::ExitReason;
+use microlift::core::LifterConfig;
 use microlift::os::get_host_calling_conv;
 
 const BASE: u64 = 0x1000;
 
-fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+fn run(bytes: &[u8], ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+    run_with_config(bytes, ctx, LifterConfig::default())
+}
+
+fn run_with_config(
+    bytes: &[u8],
+    mut ctx: Aarch64RegisterContext,
+    config: LifterConfig,
+) -> Aarch64RegisterContext {
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").unwrap();
     flag_builder.set("is_pic", "false").unwrap();
@@ -26,7 +35,7 @@ fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext 
 
     let mut func_ctx = cranelift_frontend::FunctionBuilderContext::new();
     let builder = cranelift_frontend::FunctionBuilder::new(&mut func, &mut func_ctx);
-    let mut lifter = Lifter64::new(builder);
+    let mut lifter = Lifter64::with_config(builder, config);
 
     if ctx.image_base == 0 {
         ctx.image_base = BASE;
@@ -616,4 +625,22 @@ fn bic_and_with_inverted() {
     ctx.x[1] = 0x0F;
     let ctx = run(&program(&[BIC_X2_X0_X1, RET]), ctx);
     assert_eq!(ctx.x[2], 0xF0);
+}
+
+#[test]
+fn interpreter_fallback_handles_unsupported_ldr_operand_form() {
+    unsafe extern "C" fn interpret(ctx: *mut Aarch64RegisterContext, count: u64) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = ctx.pc;
+        ctx.x[1] = count;
+        ctx.pc += 4;
+    }
+
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.callbacks.interpreter_fallback = interpret;
+    let ldr_q0 = 0x3dc0_0000u32.to_le_bytes(); // ldr q0, [x0]
+    let config = LifterConfig { interpreter_fallback: true, ..LifterConfig::default() };
+    let ctx = run_with_config(&program(&[ldr_q0, RET]), ctx, config);
+    assert_eq!((ctx.x[0], ctx.x[1]), (BASE, 1));
+    assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
 }

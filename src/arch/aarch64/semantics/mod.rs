@@ -38,7 +38,7 @@ impl<'a> Lifter64<'a> {
         let op2 = instr.inst.operands[2];
         let op3 = instr.inst.operands[3];
 
-        match instr.inst.opcode {
+        let result = match instr.inst.opcode {
             Opcode::MOVZ => self.handle_movz(op0, op1),
             Opcode::MOVN => self.handle_movn(op0, op1),
             Opcode::MOVK => self.handle_movk(op0, op1),
@@ -89,15 +89,15 @@ impl<'a> Lifter64<'a> {
             Opcode::HINT => Ok(()),
             // Without PAC enforcement sign/authenticate round-trips; modelled as no-ops.
             Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
-            other => {
-                if self.config.interpreter_fallback {
-                    self.interpret_unimplemented(instr)
-                } else {
-                    Err(MicroliftError::UnsupportedInstruction {
-                        mnemonic: format!("{other:?}"),
-                    })
-                }
+            other => Err(MicroliftError::UnsupportedInstruction {
+                mnemonic: format!("{other:?}"),
+            }),
+        };
+        match result {
+            Err(MicroliftError::UnsupportedInstruction { .. }) if self.config.interpreter_fallback => {
+                self.interpret_unimplemented(instr)
             }
+            other => other,
         }
     }
 
