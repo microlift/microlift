@@ -225,7 +225,9 @@ fn resolve_const(instrs: &[Instruction], before: usize, reg: Register, depth: u3
     let def = &instrs[def_idx];
     match def.mnemonic() {
         Mnemonic::Lea if def.memory_base() == Register::RIP => Some(def.memory_displacement64()),
-        Mnemonic::Lea if def.memory_base() == Register::None => Some(def.memory_displacement64()),
+        Mnemonic::Lea if def.memory_base() == Register::None && def.memory_index() == Register::None => {
+            Some(def.memory_displacement64())
+        }
         Mnemonic::Mov if is_immediate(def.op1_kind()) => Some(def.immediate(1)),
         Mnemonic::Mov if def.op1_kind() == OpKind::Register => {
             resolve_const(instrs, def_idx, def.op1_register(), depth + 1)

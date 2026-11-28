@@ -319,3 +319,13 @@ fn table_stride_must_match_the_width_being_walked() {
     let table = MemorySegment::new(RODATA, abs_entries(BASE), false);
     assert!(analyze_jump_tables(&code, BASE, &[table]).is_empty());
 }
+
+#[test]
+fn indexed_lea_does_not_define_a_constant_table_base() {
+    let code = [
+        0x48, 0x8d, 0x0c, 0x95, 0, 0x20, 0, 0, // lea rcx, [rdx*4 + 0x2000]
+        0xff, 0x24, 0xc1,                       // jmp [rcx + rax*8]
+    ];
+    let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
+    assert!(analyze_jump_tables(&code, BASE, &[table]).is_empty());
+}
