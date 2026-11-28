@@ -233,3 +233,19 @@ fn ip_relative_lea_resolves_the_jump_at_the_scan_base() {
         assert_eq!(targets.jumps[&(base + 7)], vec![base + 9]);
     }
 }
+
+#[test]
+fn subregister_clobbers_invalidate_the_containing_register() {
+    for (call, analyzer) in [
+        ([0xff, 0xd0], ValueSetAnalyzer::new().with_call_clobbers(vec![Register::EBX])),
+        ([0x0f, 0x05], ValueSetAnalyzer::new().with_syscall_clobbers(vec![Register::BL])),
+    ] {
+        let mut bytes = vec![0xbb, 42, 0, 0, 0]; // mov ebx, 42
+        bytes.extend(call);
+        bytes.extend([0xff, 0xe3]); // jmp rbx
+        let insts = decode_at(&bytes, 0x1000);
+        let mut analyzer = analyzer;
+        analyzer.analyze(&insts);
+        assert_eq!(analyzer.indirect_targets(insts.last().unwrap()), None);
+    }
+}

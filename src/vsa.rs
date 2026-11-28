@@ -549,7 +549,7 @@ impl ValueSetAnalyzer {
                     &self.call_clobbers
                 };
                 for &reg in clobbers {
-                    out.set(reg, ValueSet::Top);
+                    out.set(reg.full_register(), ValueSet::Top);
                 }
             }
             Mnemonic::Syscall => {
@@ -560,7 +560,7 @@ impl ValueSetAnalyzer {
                     &self.syscall_clobbers
                 };
                 for &reg in clobbers {
-                    out.set(reg, ValueSet::Top);
+                    out.set(reg.full_register(), ValueSet::Top);
                 }
             }
             Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Int3 if self.conservative => {
