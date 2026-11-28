@@ -58,10 +58,14 @@ impl<'a> Lifter<'a> {
     }
 
     fn fpu_st_ptr(&mut self, i: u32) -> Value {
+        let phys = self.fpu_phys_index(i);
+        self.fpu_phys_ptr(phys)
+    }
+
+    fn fpu_phys_index(&mut self, i: u32) -> Value {
         let top = self.fpu_load_top();
         let raw = self.builder.ins().iadd_imm_s(top, i as i64);
-        let phys = self.builder.ins().band_imm_u(raw, 7);
-        self.fpu_phys_ptr(phys)
+        self.builder.ins().band_imm_u(raw, 7)
     }
 
     /// Pointer to physical slot `phys` (`I32`, 0-7), for computed slots.
@@ -565,7 +569,9 @@ impl<'a> Lifter<'a> {
             }
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, 0)?;
-                self.fpu_write_st_raw(i, mant, se);
+                let phys = self.fpu_phys_index(i);
+                self.fpu_write_phys_raw(phys, mant, se);
+                self.fpu_set_tag_phys(phys, true);
             }
             other => {
                 return Err(MicroliftError::UnsupportedInstruction {

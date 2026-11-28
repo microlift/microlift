@@ -456,6 +456,16 @@ fn test_tag_word_push_marks_valid() {
 }
 
 #[test]
+fn fst_to_empty_register_sets_the_destination_tag() {
+    // fld1; fst[p] st(1): ST(1) is physical slot zero after the push.
+    for (opcode, expected_tags) in [(0xd1, 0x81), (0xd9, 0x01)] {
+        let out = run_test(&[0xd9, 0xe8, 0xdd, opcode, 0xc3], RegisterContext::default());
+        assert_eq!(out.fpr[0], [1 << 63, 0x3fff]);
+        assert_eq!(out.fpu_tag, expected_tags);
+    }
+}
+
+#[test]
 fn test_tag_word_pop_marks_empty() {
     let bytes = [0xD9, 0xE8, 0xD9, 0xE8, 0xDD, 0xD8, 0xC3];
     let ctx = run_test(&bytes, RegisterContext::default());
