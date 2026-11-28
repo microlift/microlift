@@ -779,7 +779,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Cmovnp => |this, i| this.handle_cmovcc(i, Cond::Np),
 
         // Traps / faults
-        Mnemonic::Ud2 => |this, i| this.handle_ud2(i),
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => |this, i| this.handle_undefined(i),
         Mnemonic::Int3 => |this, i| this.handle_int3(i),
         Mnemonic::Int => |this, i| this.handle_int(i),
         Mnemonic::Int1 => |this, i| this.handle_int1(i),
