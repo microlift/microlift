@@ -265,6 +265,25 @@ fn test_fistp_round_to_nearest() {
 }
 
 #[test]
+fn fist_overflow_writes_width_specific_indefinite() {
+    for (op, mant, exponent, expected) in [
+        (0xdf, 0x8000_0000_0000_0000, 0x400f, 0x8000),     // 65536 -> i16
+        (0xdb, 0x8000_0000_0000_0000, 0x401f, 0x8000_0000), // 2^32 -> i32
+        (0xdb, 0xc000_0000_0000_0000, 0x7fff, 0x8000_0000), // NaN -> i32
+        (0xdf, 0x8000_0000_0000_0001, 0x403e, 1u64 << 63), // 2^63+1 -> i64
+    ] {
+        let mut dst = 0u64;
+        let mut ctx = RegisterContext::default();
+        ctx.fpr[0] = [mant, exponent];
+        ctx.fpu_tag = 1;
+        ctx.rdi = &mut dst as *mut u64 as u64;
+        let modrm = if expected == 1u64 << 63 { 0x3f } else { 0x1f };
+        run_test(&[op, modrm, 0xc3], ctx);
+        assert_eq!(dst, expected);
+    }
+}
+
+#[test]
 fn test_fisttp_truncates_i64() {
     let bytes = [0xDD, 0x00, 0xDD, 0x09, 0xC3];
     let src: f64 = -3.9; // truncate toward zero -> -3

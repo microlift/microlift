@@ -411,7 +411,11 @@ impl<'a> Lifter<'a> {
         let zero = self.builder.ins().iconst(types::I64, 0);
         let indef = self.builder.ins().iconst(types::I64, i64::MIN);
         let r = self.builder.ins().select(value_lt_one, zero, signed);
-        self.builder.ins().select(too_large, indef, r)
+        // A magnitude with bit 63 set can only represent i64::MIN; its encoding
+        // already equals the integer indefinite, for either sign.
+        let high_bit = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, mag, 0);
+        let overflow = self.builder.ins().bor(too_large, high_bit);
+        self.builder.ins().select(overflow, indef, r)
     }
 
     /// Load a floating-point memory operand (`m32`/`m64`/`m80`) as a raw 80-bit pair; exact.
@@ -596,24 +600,24 @@ impl<'a> Lifter<'a> {
         let int64 = self.f80_to_i64(mant, se, truncate);
 
         let ptr = self.get_mem_ptr(instruction, 0)?;
-        match instruction.memory_size() {
-            MemorySize::Int16 => {
-                let v = self.builder.ins().ireduce(types::I16, int64);
-                self.builder.ins().store(self.guest_flags, v, ptr, 0);
-            }
-            MemorySize::Int32 => {
-                let v = self.builder.ins().ireduce(types::I32, int64);
-                self.builder.ins().store(self.guest_flags, v, ptr, 0);
-            }
-            MemorySize::Int64 => {
-                self.builder.ins().store(self.guest_flags, int64, ptr, 0);
-            }
-            other => {
-                return Err(MicroliftError::UnsupportedInstruction {
-                    mnemonic: format!("fist-mem-{:?}", other),
-                });
-            }
-        }
+        let ty = match instruction.memory_size() {
+            MemorySize::Int16 => types::I16,
+            MemorySize::Int32 => types::I32,
+            MemorySize::Int64 => types::I64,
+            other => return Err(MicroliftError::UnsupportedInstruction {
+                mnemonic: format!("fist-mem-{other:?}"),
+            }),
+        };
+        let result = if ty == types::I64 {
+            int64
+        } else {
+            let narrow = self.builder.ins().ireduce(ty, int64);
+            let widened = self.builder.ins().sextend(types::I64, narrow);
+            let fits = self.builder.ins().icmp(IntCC::Equal, widened, int64);
+            let indefinite = self.builder.ins().iconst(ty, -(1i64 << (ty.bits() - 1)));
+            self.builder.ins().select(fits, narrow, indefinite)
+        };
+        self.builder.ins().store(self.guest_flags, result, ptr, 0);
         if pop {
             self.fpu_pop();
         }
