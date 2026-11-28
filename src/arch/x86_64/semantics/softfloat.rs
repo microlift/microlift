@@ -1225,7 +1225,7 @@ pub enum F80Kernel {
     Sqrt,
     /// Sine or cosine selected by a third `phase` argument, on `|x| < 2^63` (see [`emit_f80_trig`]).
     Trig,
-    /// Ordered compare, returning the `(unordered, equal, less_than)` triple.
+    /// Compare, returning one byte: 0 greater, 1 less, 2 equal, 3 unordered.
     Cmp,
 }
 
@@ -1249,7 +1249,7 @@ impl F80Kernel {
             F80Kernel::Div => "__microlift_f80_div",
             F80Kernel::Sqrt => "__microlift_f80_sqrt",
             F80Kernel::Trig => "__microlift_f80_trig",
-            F80Kernel::Cmp => "__microlift_f80_cmp",
+            F80Kernel::Cmp => "__microlift_f80_cmp_ordering",
         }
     }
 
@@ -1261,7 +1261,7 @@ impl F80Kernel {
         }
     }
 
-    /// `(I64 mant, I32 se)` per operand; the result is an 80-bit pair or, for [`F80Kernel::Cmp`], three `I8` predicates.
+    /// `(I64 mant, I32 se)` per operand; the result is an 80-bit pair or, for [`F80Kernel::Cmp`], one `I8`.
     pub fn signature(self, call_conv: CallConv) -> Signature {
         let mut sig = Signature::new(call_conv);
         for _ in 0..self.operand_count() {
@@ -1273,11 +1273,7 @@ impl F80Kernel {
             sig.params.push(AbiParam::new(types::I32));
         }
         match self {
-            F80Kernel::Cmp => {
-                for _ in 0..3 {
-                    sig.returns.push(AbiParam::new(types::I8));
-                }
-            }
+            F80Kernel::Cmp => sig.returns.push(AbiParam::new(types::I8)),
             _ => {
                 sig.returns.push(AbiParam::new(types::I64));
                 sig.returns.push(AbiParam::new(types::I32));
@@ -1298,7 +1294,11 @@ impl F80Kernel {
         match self {
             F80Kernel::Cmp => {
                 let (unord, eq, lt) = emit_f80_cmp(b, p[0], p[1], p[2], p[3]);
-                b.ins().return_(&[unord, eq, lt]);
+                let equal = b.ins().iconst(types::I8, 2);
+                let unordered = b.ins().iconst(types::I8, 3);
+                let ordered = b.ins().select(eq, equal, lt);
+                let result = b.ins().select(unord, unordered, ordered);
+                b.ins().return_(&[result]);
             }
             F80Kernel::Sqrt => {
                 let (m, se) = emit_f80_sqrt(b, p[0], p[1]);

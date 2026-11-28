@@ -381,6 +381,23 @@ fn test_fucomi_greater() {
 }
 
 #[test]
+fn test_fucomi_unordered() {
+    let bytes = [0xdd, 0x00, 0xd9, 0xe8, 0xdb, 0xe9, 0xc3]; // fld [rax]; fld1; fucomi st, st(1); ret
+    let nan = f64::NAN;
+    let ctx = RegisterContext {
+        rax: &nan as *const f64 as u64,
+        ..Default::default()
+    };
+    for outline in [true, false] {
+        let out = LiftTest::new(&bytes)
+            .ctx(ctx)
+            .with_config(|c| c.outline_helpers = outline)
+            .run();
+        assert_eq!((out.ctx.zf, out.ctx.pf(), out.ctx.cf), (1, true, 1));
+    }
+}
+
+#[test]
 fn test_fcmovnb_moves_when_cf_clear() {
     let bytes = [0xD9, 0xE8, 0xDD, 0x00, 0xF8, 0xDB, 0xC1, 0xC3];
     let val: f64 = 2.0;

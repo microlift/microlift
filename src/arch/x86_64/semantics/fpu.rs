@@ -681,6 +681,13 @@ impl<'a> Lifter<'a> {
             kernel.build_body(b)
         });
         let call = self.builder.ins().call(func_ref, args);
+        if kernel == F80Kernel::Cmp {
+            let code = self.builder.inst_results(call)[0];
+            let unord = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 3);
+            let eq = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 2);
+            let lt = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 1);
+            return vec![unord, eq, lt];
+        }
         self.builder.inst_results(call).to_vec()
     }
 
