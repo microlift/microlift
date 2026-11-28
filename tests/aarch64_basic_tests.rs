@@ -750,3 +750,24 @@ fn consistent_conditional_branch_follows_both_paths() {
         assert_eq!(run(&bytes, ctx).x[0], expected);
     }
 }
+
+#[test]
+fn a_short_code_range_cannot_borrow_an_instruction_from_the_gap() {
+    let bytes = program(&[MOVZ_X0_42, RET]);
+    for len in 1..=4 {
+        for region_tail_exit in [false, true] {
+            let config = LifterConfig {
+                block_ranges: vec![BASE..BASE + len, BASE + 4..BASE + 8],
+                region_tail_exit,
+                ..LifterConfig::default()
+            };
+            let ctx = run_with_config(&bytes, Aarch64RegisterContext::default(), config);
+            if len == 4 {
+                assert_eq!((ctx.exit_reason, ctx.x[0]), (ExitReason::Return as u32, 42));
+            } else {
+                assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+                assert_eq!((ctx.pc, ctx.x[0]), (BASE, 0));
+            }
+        }
+    }
+}

@@ -1830,7 +1830,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         match decoded.entry(addr) {
             Entry::Occupied(slot) => Some(slot.into_mut()),
             Entry::Vacant(slot) => {
-                let inst = A::decode_one(&bytes[(addr - self.lift_base) as usize..], addr)?;
+                let start = (addr - self.lift_base) as usize;
+                let end = (self.covering(addr)?.end - self.lift_base) as usize;
+                let inst = A::decode_one(&bytes[start..end], addr)?;
                 Some(slot.insert(inst))
             }
         }
