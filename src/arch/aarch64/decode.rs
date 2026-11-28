@@ -4,7 +4,7 @@
 
 use crate::arch::ControlFlow;
 use yaxpeax_arch::{Decoder, U8Reader};
-use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction as RawInst, Opcode, Operand};
+use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction as RawInst, Opcode, Operand, SizeCode};
 
 /// A decoded A64 instruction tagged with its virtual address.
 #[derive(Clone, Copy)]
@@ -13,6 +13,32 @@ pub struct A64Instr {
     pub inst: RawInst,
     /// Invalid words are kept so phase 2 can emit a fault stub.
     pub valid: bool,
+}
+
+// yaxpeax 0.4 accepts reserved shift encodings for these scalar instruction classes.
+fn valid_encoding(inst: &RawInst) -> bool {
+    use Operand::{ImmShift, RegShift, Register, RegisterOrSP};
+    match (inst.opcode, inst.operands) {
+        (Opcode::Invalid | Opcode::UDF, _) => false,
+        (
+            Opcode::MOVZ | Opcode::MOVN | Opcode::MOVK,
+            [Register(SizeCode::W, _), ImmShift(_, shift), ..],
+        ) => shift < 32,
+        (
+            Opcode::ADD | Opcode::ADDS | Opcode::SUB | Opcode::SUBS,
+            [_, RegisterOrSP(..), RegShift(_, amount, ..), _],
+        ) => amount <= 4,
+        (
+            _,
+            [
+                Register(SizeCode::W, _),
+                Register(SizeCode::W, _),
+                RegShift(_, amount, SizeCode::W, _),
+                _,
+            ],
+        ) => amount < 32,
+        _ => true,
+    }
 }
 
 pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
@@ -27,7 +53,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
             Ok(inst) => out.push(A64Instr {
                 ip: cur_ip,
                 inst,
-                valid: !matches!(inst.opcode, Opcode::Invalid | Opcode::UDF),
+                valid: valid_encoding(&inst),
             }),
             Err(_) => out.push(A64Instr {
                 ip: cur_ip,

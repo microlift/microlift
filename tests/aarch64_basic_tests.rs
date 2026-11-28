@@ -654,3 +654,20 @@ fn udf_exits_at_the_faulting_instruction() {
         assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
     }
 }
+
+#[test]
+fn reserved_scalar_shifts_fault_and_their_boundary_encodings_decode() {
+    for (reserved, valid) in [
+        (0x52c0_0020u32, 0x52a0_0020u32), // movz w0: lane 32 vs. 16
+        (0x12e0_0000, 0x12a0_0000), // movn w0: lane 48 vs. 16
+        (0x72c0_0000, 0xf2c0_0000), // movk: same lane in W vs. X
+        (0x0a02_8020, 0x0a02_7c20), // and w0, w1, w2: lsl 32 vs. 31
+        (0x8b22_5420, 0x8b22_5020), // add x0, x1, w2: uxtw 5 vs. 4
+    ] {
+        assert!(decode_region(&valid.to_le_bytes(), BASE)[0].valid);
+        let bytes = program(&[MOVZ_X0_42, reserved.to_le_bytes(), RET]);
+        let ctx = run(&bytes, Aarch64RegisterContext::default());
+        assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+        assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    }
+}
