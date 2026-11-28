@@ -223,7 +223,11 @@ fn resolve_const(instrs: &[Instruction], before: usize, reg: Register, depth: u3
     }
     let def_idx = find_def(instrs, before, reg)?;
     let def = &instrs[def_idx];
-    match def.mnemonic() {
+    let written = def.op0_register().size();
+    if reg.size() < 4 || written < 4 {
+        return None;
+    }
+    let value = match def.mnemonic() {
         Mnemonic::Lea if def.memory_base() == Register::RIP => Some(def.memory_displacement64()),
         Mnemonic::Lea if def.memory_base() == Register::None && def.memory_index() == Register::None => {
             Some(def.memory_displacement64())
@@ -233,7 +237,12 @@ fn resolve_const(instrs: &[Instruction], before: usize, reg: Register, depth: u3
             resolve_const(instrs, def_idx, def.op1_register(), depth + 1)
         }
         _ => None,
-    }
+    }?;
+    Some(if reg.size() == 4 || written == 4 {
+        u64::from(value as u32)
+    } else {
+        value
+    })
 }
 
 /// Finds the entry count from the `cmp idx, N` / `ja default` check, following register copies.

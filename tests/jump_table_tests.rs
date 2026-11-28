@@ -329,3 +329,21 @@ fn indexed_lea_does_not_define_a_constant_table_base() {
     let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
     assert!(analyze_jump_tables(&code, BASE, &[table]).is_empty());
 }
+
+#[test]
+fn table_base_respects_partial_register_writes_and_dword_copies() {
+    let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
+    let partial = [
+        0x66, 0xb9, 0x00, 0x20, // mov cx, 0x2000
+        0xff, 0x24, 0xc1,       // jmp [rcx + rax*8]
+    ];
+    assert!(analyze_jump_tables(&partial, BASE, std::slice::from_ref(&table)).is_empty());
+
+    let copy = [
+        0x48, 0xba, 0, 0x20, 0, 0, 1, 0, 0, 0, // mov rdx, 0x1_0000_2000
+        0x89, 0xd1,                             // mov ecx, edx
+        0xff, 0x24, 0xc1,                       // jmp [rcx + rax*8]
+    ];
+    let tables = analyze_jump_tables(&copy, BASE, &[table]);
+    assert_eq!(tables[&(BASE + 12)].table, RODATA);
+}
