@@ -251,18 +251,20 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// LEAVE - high-level function epilogue: `RSP = RBP; POP RBP`.
-    pub(super) fn handle_leave(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    /// LEAVE sets RSP from RBP, then pops BP or RBP according to the operand size.
+    pub(super) fn handle_leave(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let dest = if instruction.code() == Code::Leavew {
+            Register::BP
+        } else {
+            Register::RBP
+        };
         let rbp = self.get_reg_val(Register::RBP)?;
         self.set_reg_val(Register::RSP, rbp)?;
-        let old_rbp = self
-            .builder
-            .ins()
-            .load(types::I64, self.guest_flags, rbp, 0);
-        self.set_reg_val(Register::RBP, old_rbp)?;
-        let new_rsp = self.builder.ins().iadd_imm_s(rbp, 8);
-        self.set_reg_val(Register::RSP, new_rsp)?;
-        Ok(())
+        let ty = size_to_type(dest.size());
+        let old_bp = self.builder.ins().load(ty, self.guest_flags, rbp, 0);
+        self.set_reg_val(dest, old_bp)?;
+        let new_rsp = self.builder.ins().iadd_imm_s(rbp, dest.size() as i64);
+        self.set_reg_val(Register::RSP, new_rsp)
     }
 
     pub(super) fn handle_xchg(&mut self, instruction: &Instruction) -> crate::Result<()> {

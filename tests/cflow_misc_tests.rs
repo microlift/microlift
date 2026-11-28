@@ -327,6 +327,26 @@ fn test_xchg_memory() {
 
 
 #[test]
+fn leavew_pops_only_bp() {
+    let saved = 0xdead_beef_1234_5678u64;
+    let frame = &saved as *const u64 as u64;
+    let ctx = RegisterContext {
+        rbp: frame,
+        ..RegisterContext::default()
+    };
+    let bytes = [
+        0x49, 0x89, 0xE3, // mov r11, rsp
+        0x66, 0xC9,       // leavew
+        0x48, 0x89, 0xE2, // mov rdx, rsp
+        0x4C, 0x89, 0xDC, // mov rsp, r11
+        0xC3,
+    ];
+    let out = run_test(&bytes, ctx);
+    assert_eq!(out.rbp, (frame & !0xffff) | 0x5678);
+    assert_eq!(out.rdx, frame + 2);
+}
+
+#[test]
 fn test_leave() {
     // push rbp; mov rbp, rsp; sub rsp, 16; mov rax, 42; leave; ret
     #[rustfmt::skip]
