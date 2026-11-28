@@ -119,6 +119,17 @@ impl ValueSet {
         }
     }
 
+    // A signed interval can represent a uniformly wrapped range, but not one
+    // that straddles the signed boundary or spans the entire word.
+    fn wrapped_interval(lo: i128, hi: i128) -> ValueSet {
+        let (min, max) = (lo as i64, hi as i64);
+        if min > max || hi - lo >= 1i128 << 64 {
+            ValueSet::Top
+        } else {
+            ValueSet::Interval { min, max }
+        }
+    }
+
     pub fn abstract_add(&self, other: &ValueSet) -> ValueSet {
         match (self, other) {
             (ValueSet::Empty, _) | (_, ValueSet::Empty) => ValueSet::Empty,
@@ -135,15 +146,15 @@ impl ValueSet {
                     min: b_min,
                     max: b_max,
                 },
-            ) => ValueSet::Interval {
-                min: a_min.wrapping_add(*b_min),
-                max: a_max.wrapping_add(*b_max),
-            },
+            ) => Self::wrapped_interval(
+                i128::from(*a_min) + i128::from(*b_min),
+                i128::from(*a_max) + i128::from(*b_max),
+            ),
             (ValueSet::Constant(c), ValueSet::Interval { min, max })
-            | (ValueSet::Interval { min, max }, ValueSet::Constant(c)) => ValueSet::Interval {
-                min: min.wrapping_add(*c),
-                max: max.wrapping_add(*c),
-            },
+            | (ValueSet::Interval { min, max }, ValueSet::Constant(c)) => Self::wrapped_interval(
+                i128::from(*min) + i128::from(*c),
+                i128::from(*max) + i128::from(*c),
+            ),
             (ValueSet::Multiple(s), ValueSet::Constant(c))
             | (ValueSet::Constant(c), ValueSet::Multiple(s)) => {
                 let new_s: BTreeSet<i64> = s.iter().map(|v| v.wrapping_add(*c)).collect();
@@ -160,10 +171,10 @@ impl ValueSet {
             (ValueSet::Constant(a), ValueSet::Constant(b)) => {
                 ValueSet::Constant(a.wrapping_sub(*b))
             }
-            (ValueSet::Constant(a), ValueSet::Interval { min, max }) => ValueSet::Interval {
-                min: a.wrapping_sub(*max),
-                max: a.wrapping_sub(*min),
-            },
+            (ValueSet::Constant(a), ValueSet::Interval { min, max }) => Self::wrapped_interval(
+                i128::from(*a) - i128::from(*max),
+                i128::from(*a) - i128::from(*min),
+            ),
             _ => ValueSet::Top,
         }
     }

@@ -1142,3 +1142,14 @@ fn test_merge_widens_value_across_join_point() {
         None => panic!("expected both targets to be resolved, got None"),
     }
 }
+
+#[test]
+fn interval_arithmetic_handles_signed_wrap() {
+    use ValueSet::{Constant, Interval, Top};
+    let high = Interval { min: i64::MAX - 1, max: i64::MAX };
+    assert_eq!(high.abstract_add(&Constant(1)), Top);
+    assert_eq!(Constant(-2).abstract_sub(&high), Top);
+    assert_eq!(high.abstract_add(&Constant(2)), Interval { min: i64::MIN, max: i64::MIN + 1 });
+    let all = Interval { min: i64::MIN, max: i64::MAX };
+    assert_eq!(all.abstract_add(&all), Top);
+}
