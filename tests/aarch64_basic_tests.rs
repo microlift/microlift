@@ -696,3 +696,23 @@ fn truncated_a64_word_obeys_region_tail_policy() {
     let ctx = run_with_config(&RET[..2], Aarch64RegisterContext::default(), config);
     assert_eq!((ctx.pc, ctx.exit_reason), (BASE, ExitReason::InvalidInstruction as u32));
 }
+
+#[test]
+fn ret_to_a_local_block_continues_in_the_region() {
+    use microlift::core::exit::TransferKind;
+
+    let ret_x1 = 0xd65f_0020u32.to_le_bytes();
+    let bytes = program(&[ret_x1, MOVZ_X0_0, MOVZ_X0_42, RET]);
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.image_base = 0x8000;
+    ctx.x[1] = ctx.image_base + 8;
+    ctx.x[30] = 0x9000;
+    let config = LifterConfig {
+        resume_points: vec![BASE + 8],
+        ..LifterConfig::default()
+    };
+    let ctx = run_with_config(&bytes, ctx, config);
+    assert_eq!((ctx.x[0], ctx.pc), (42, 0x9000));
+    assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+    assert_eq!(ctx.exit_code, TransferKind::Return as u32);
+}

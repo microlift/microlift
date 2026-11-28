@@ -7,7 +7,7 @@ pub mod regs;
 pub mod semantics;
 pub mod sync;
 
-use crate::core::exit::ExitReason;
+use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::{GuestArch, LiftEngine, LifterConfig};
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -116,6 +116,13 @@ impl GuestArch for Aarch64 {
                 callbacks.interpreter_fallback
             ) as i32,
         }
+    }
+
+    fn emit_return_exit(lifter: &mut LiftEngine<'_, Self>, target: Value) -> crate::Result<()> {
+        lifter.sync_to_context(Some(target), ExitReason::Return)?;
+        lifter.write_exit_code(TransferKind::Return as u32);
+        lifter.emit_host_return();
+        Ok(())
     }
 
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()> {

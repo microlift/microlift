@@ -9,7 +9,7 @@ use crate::arch::aarch64::Lifter64;
 use crate::arch::aarch64::decode::A64Instr;
 use crate::arch::aarch64::regs::{FLAG_ORDER, Nzcv, ZR};
 use crate::arch::aarch64::sync::SP_SLOT;
-use crate::core::GuestArch;
+use crate::core::{GuestArch, RegionDispatch};
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
@@ -784,16 +784,13 @@ impl<'a> Lifter64<'a> {
             return Ok(());
         }
 
-        // Target is X30 or an explicit register; runtime-only, so exit like x86 RET.
+        // The target is X30 or an explicit register.
         let target_reg = match op0 {
             Operand::Register(_, n) => n,
             _ => 30,
         };
         let target = self.read_reg_val(target_reg, false, types::I64);
-        self.sync_to_context(Some(target), ExitReason::Return)?;
-        self.write_exit_code(TransferKind::Return as u32);
-        self.emit_host_return();
-        self.block_terminated = true;
+        self.emit_region_dispatch(RegionDispatch::Return, target);
         Ok(())
     }
 
