@@ -271,20 +271,21 @@ impl RegisterValueSet {
     }
 
     pub fn join(&self, other: &RegisterValueSet) -> RegisterValueSet {
-        let mut result = self.clone();
-        for (reg, vs) in &other.values {
-            let joined = result.get(*reg).join(vs);
-            result.set(*reg, joined);
-        }
-        result
+        self.merge_with(other, ValueSet::join)
     }
 
     /// Per-register [widening](ValueSet::widen); keeps merge iteration terminating.
     pub fn widen(&self, other: &RegisterValueSet) -> RegisterValueSet {
-        let mut result = self.clone();
-        for (reg, vs) in &other.values {
-            let widened = result.get(*reg).widen(vs);
-            result.set(*reg, widened);
+        self.merge_with(other, ValueSet::widen)
+    }
+
+    fn merge_with(&self, other: &Self, merge: fn(&ValueSet, &ValueSet) -> ValueSet) -> Self {
+        let mut result = Self::new();
+        // A missing register is Top, so a fact needs an entry on both paths.
+        for (reg, left) in &self.values {
+            if let Some(right) = other.values.get(reg) {
+                result.set(*reg, merge(left, right));
+            }
         }
         result
     }

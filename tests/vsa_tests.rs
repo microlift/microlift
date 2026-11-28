@@ -431,15 +431,12 @@ fn test_register_value_set_join_merges_registers() {
 }
 
 #[test]
-fn test_register_value_set_join_preserves_unmodified_register() {
+fn test_register_value_set_join_drops_one_sided_register() {
     let mut a = RegisterValueSet::new();
     a.set(Register::RCX, ValueSet::Constant(99));
-    // b doesn't touch RCX
     let b = RegisterValueSet::new();
-    let joined = a.join(&b);
-    // RCX in a is Constant(99); b contributes Top -> join = Top.
-    // a has no entry from b, so only a's entries survive unchanged.
-    assert_eq!(joined.get(Register::RCX), ValueSet::Constant(99));
+    assert_eq!(a.join(&b).get(Register::RCX), ValueSet::Top);
+    assert_eq!(b.join(&a).get(Register::RCX), ValueSet::Top);
 }
 
 // ── Analyzer: basic dataflow ──────────────────────────────────────────────────
@@ -625,6 +622,21 @@ fn test_lea_with_no_base_register_is_top() {
 }
 
 // ── Analyzer: control flow ────────────────────────────────────────────────────
+
+#[test]
+fn test_conditional_assignment_leaves_jump_target_unknown() {
+    let bytes = [
+        0x74, 0x03, // je set_eax
+        0x90, // nop
+        0xEB, 0x05, // jmp join
+        0xB8, 42, 0, 0, 0, // set_eax: mov eax, 42
+        0xFF, 0xE0, // join: jmp rax
+    ];
+    let insts = decode_at(&bytes, 0x1000);
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&insts);
+    assert_eq!(vsa.indirect_targets(insts.last().unwrap()), None);
+}
 
 #[test]
 fn test_conditional_branch_propagates_to_both_successors() {
