@@ -72,7 +72,7 @@ impl<'a> Lifter64<'a> {
             Opcode::REV => self.handle_bit_unary(op0, op1, BitUnary::Rev),
             Opcode::ADRP => self.handle_adrp(instr, op0),
             Opcode::ADR => self.handle_adr(instr, op0),
-            Opcode::LDR => self.handle_ldr(op0, op1),
+            Opcode::LDR => self.handle_ldr(instr.ip, op0, op1),
             Opcode::STR => self.handle_str(op0, op1),
             Opcode::STP => self.handle_stp(op0, op1, op2),
             Opcode::LDP => self.handle_ldp(op0, op1, op2),
@@ -601,10 +601,13 @@ impl<'a> Lifter64<'a> {
         }
     }
 
-    fn handle_ldr(&mut self, op0: Operand, op1: Operand) -> crate::Result<()> {
+    fn handle_ldr(&mut self, ip: u64, op0: Operand, op1: Operand) -> crate::Result<()> {
         let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldr", op0))?;
         let ty = size_ty(sz);
-        let (addr, wb) = self.mem_address(op1)?;
+        let (addr, wb) = match op1 {
+            Operand::PCOffset(offset) => (self.runtime_addr(ip.wrapping_add_signed(offset)), None),
+            _ => self.mem_address(op1)?,
+        };
         let val = self.builder.ins().load(ty, self.guest_flags, addr, 0);
         self.write_reg_val(t, false, ty, val);
         self.apply_writeback(wb);

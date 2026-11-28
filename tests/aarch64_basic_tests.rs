@@ -28,8 +28,10 @@ fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext 
     let builder = cranelift_frontend::FunctionBuilder::new(&mut func, &mut func_ctx);
     let mut lifter = Lifter64::new(builder);
 
-    ctx.image_base = BASE;
-    ctx.pc = BASE;
+    if ctx.image_base == 0 {
+        ctx.image_base = BASE;
+    }
+    ctx.pc = ctx.image_base;
 
     lifter.lift(bytes, BASE).expect("lifting failed");
 
@@ -186,6 +188,22 @@ fn conditional_branch_taken() {
     assert_eq!(ctx.z, 1);
     assert_eq!(ctx.x[0], 7);
     assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+}
+
+#[test]
+fn ldr_literal_uses_relocated_instruction_pc() {
+    let image = [0, 0x1020_3040_1020_3040u64, 0, 0, 0x1234_5678_9ABC_DEF0];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.image_base = image[2..].as_ptr() as u64;
+    ctx.x[1] = u64::MAX;
+    let bytes = program(&[
+        [0x80, 0x00, 0x00, 0x58], // ldr x0, .+16
+        [0xA1, 0xFF, 0xFF, 0x18], // ldr w1, .-12
+        RET,
+    ]);
+    let ctx = run(&bytes, ctx);
+    assert_eq!(ctx.x[0], image[4]);
+    assert_eq!(ctx.x[1], 0x1020_3040);
 }
 
 #[test]
