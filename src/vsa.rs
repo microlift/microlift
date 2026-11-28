@@ -523,17 +523,20 @@ impl ValueSetAnalyzer {
             }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
-                    // LEA with a constant displacement propagates.
-                    let base_reg = inst.memory_base();
-                    let disp = inst.memory_displacement64() as i64;
-                    let addr_vs =
-                        if inst.memory_index() == Register::None && base_reg != Register::None {
-                            let base_vs = read_reg(state, base_reg);
-                            let disp_vs = ValueSet::Constant(disp);
-                            base_vs.abstract_add(&disp_vs)
-                        } else {
-                            ValueSet::Top
-                        };
+                    let base = inst.memory_base();
+                    let addr_vs = if inst.is_ip_rel_memory_operand() {
+                        ValueSet::Constant(inst.ip_rel_memory_address() as i64)
+                    } else if inst.memory_index() == Register::None && base != Register::None {
+                        let disp = ValueSet::Constant(inst.memory_displacement64() as i64);
+                        let sum = read_reg(state, base).abstract_add(&disp);
+                        // Address size is independent of the destination register's width.
+                        match base.size() {
+                            8 => sum,
+                            n => sum.low_bits((n * 8) as u32),
+                        }
+                    } else {
+                        ValueSet::Top
+                    };
                     write_reg(&mut out, inst.op0_register(), addr_vs);
                 }
             }

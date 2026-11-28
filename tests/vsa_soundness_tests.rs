@@ -209,3 +209,27 @@ fn memory_address_wraps_at_address_width() {
     let targets = resolved_indirect_targets(&bytes, 0x1000, &tables);
     assert_eq!(targets.jumps[&0x1005], vec![42]);
 }
+
+#[test]
+fn lea_wraps_at_address_width() {
+    let bytes = [
+        0xb8, 0xfc, 0xff, 0xff, 0xff, // mov eax, 0xfffffffc
+        0x67, 0x48, 0x8d, 0x40, 0x08, // lea rax, [eax+8]
+        0xff, 0xe0, // jmp rax
+    ];
+    let targets = resolved_indirect_targets(&bytes, 0x1000, &[]);
+    assert_eq!(targets.jumps[&0x100a], vec![4]);
+}
+
+#[test]
+fn ip_relative_lea_resolves_the_jump_at_the_scan_base() {
+    let bytes = [
+        0x48, 0x8d, 0x05, 0x02, 0x00, 0x00, 0x00, // lea rax, [rip+2]
+        0xff, 0xe0, // jmp rax
+        0xc3, // ret
+    ];
+    for base in [0x1000, 0x1_0000_0000] {
+        let targets = resolved_indirect_targets(&bytes, base, &[]);
+        assert_eq!(targets.jumps[&(base + 7)], vec![base + 9]);
+    }
+}
