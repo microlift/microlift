@@ -25,7 +25,7 @@ use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
     OpKind, Register,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// How far back from an indirect `JMP` to look for its target computation.
 const MAX_LOOKBACK: usize = 32;
@@ -76,6 +76,10 @@ pub fn analyze_jump_tables(
         instructions.push(decoder.decode());
     }
 
+    let branch_targets: BTreeSet<_> = instructions.iter()
+        .filter(|inst| matches!(inst.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64))
+        .map(Instruction::near_branch_target)
+        .collect();
     let mut all_segments = Vec::with_capacity(segments.len() + 1);
     all_segments.push(MemorySegment::new(base, bytes.to_vec(), false));
     all_segments.extend(segments.iter().cloned());
@@ -91,7 +95,7 @@ pub fn analyze_jump_tables(
         if !matches!(inst.op0_kind(), OpKind::Register | OpKind::Memory) {
             continue;
         }
-        if let Some(table) = match_jump_table(&instructions, idx, &all_segments, &region) {
+        if let Some(table) = match_jump_table(&instructions, idx, &all_segments, &region, &branch_targets) {
             out.insert(inst.ip(), table);
         }
     }
@@ -99,6 +103,7 @@ pub fn analyze_jump_tables(
 }
 
 struct TableAccess {
+    load_idx: usize,
     table: u64,
     entry_size: u8,
     index: Register,
@@ -109,6 +114,7 @@ fn match_jump_table(
     jmp_idx: usize,
     segments: &[MemorySegment],
     region: &std::ops::Range<u64>,
+    branch_targets: &BTreeSet<u64>,
 ) -> Option<JumpTable> {
     let jmp = &instrs[jmp_idx];
 
@@ -128,7 +134,7 @@ fn match_jump_table(
         return None;
     }
 
-    let bound = find_bound(instrs, jmp_idx, access.index);
+    let bound = find_bound(instrs, &access, branch_targets);
     let (targets, entries) = read_targets(&access, kind, bound, segments, region)?;
 
     Some(JumpTable {
@@ -213,6 +219,7 @@ fn table_access(instrs: &[Instruction], idx: usize, inst: &Instruction) -> Optio
     };
 
     Some(TableAccess {
+        load_idx: idx,
         table,
         entry_size,
         index,
@@ -249,37 +256,45 @@ fn resolve_const(instrs: &[Instruction], before: usize, reg: Register, depth: u3
 }
 
 /// Finds the entry count from the `cmp idx, N` / `ja default` check, following register copies.
-fn find_bound(instrs: &[Instruction], jmp_idx: usize, index: Register) -> Option<u64> {
-    let mut tracked = index.full_register();
-    let stop = jmp_idx.saturating_sub(MAX_LOOKBACK);
-    let mut i = jmp_idx;
+fn find_bound(instrs: &[Instruction], access: &TableAccess, branch_targets: &BTreeSet<u64>) -> Option<u64> {
+    let mut tracked = access.index;
+    let mut max_index = u64::MAX;
+    let stop = access.load_idx.saturating_sub(MAX_LOOKBACK);
     let mut info = InstructionInfoFactory::new();
-
-    while i > stop {
-        i -= 1;
+    for i in (stop..access.load_idx).rev() {
         let inst = &instrs[i];
-
-        if inst.mnemonic() == Mnemonic::Cmp
-            && inst.op0_kind() == OpKind::Register
-            && inst.op0_register().full_register() == tracked
-            && is_immediate(inst.op1_kind())
-        {
-            // The guarding branch must immediately follow the compare.
-            let imm = inst.immediate(1);
-            return match instrs.get(i + 1)?.mnemonic() {
-                Mnemonic::Ja | Mnemonic::Jg => imm.checked_add(1),
-                Mnemonic::Jae | Mnemonic::Jge => Some(imm),
-                _ => None,
-            };
+        if inst.flow_control() != FlowControl::Next {
+            if !matches!(inst.mnemonic(), Mnemonic::Ja | Mnemonic::Jae)
+                // A branch into the guard or its fallthrough can bypass the comparison.
+                || branch_targets.range(inst.ip()..=instrs[access.load_idx].ip()).next().is_some()
+            {
+                return None;
+            }
+            let cmp = instrs.get(i.checked_sub(1)?)?;
+            if cmp.mnemonic() != Mnemonic::Cmp
+                || cmp.op0_register() != tracked
+                || !is_immediate(cmp.op1_kind())
+            {
+                return None;
+            }
+            let limit = cmp.immediate(1);
+            let count = if inst.mnemonic() == Mnemonic::Ja { limit.checked_add(1)? } else { limit };
+            return (count.saturating_sub(1) <= max_index).then_some(count);
         }
 
-        if writes_reg(&mut info, inst, tracked) {
-            // A copy renames the index; anything else redefines it.
-            if is_reg_copy(inst) {
-                tracked = inst.op1_register().full_register();
-                continue;
+        if writes_reg(&mut info, inst, tracked.full_register()) {
+            // A byte or word write can leave unbounded high bits in the index.
+            if !matches!(inst.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd)
+                || inst.op0_register().size() < 4
+                || inst.op1_kind() != OpKind::Register
+            {
+                return None;
             }
-            return None;
+            tracked = inst.op1_register();
+            if matches!(inst.mnemonic(), Mnemonic::Movsx | Mnemonic::Movsxd) {
+                // A sign-extending copy preserves the guarded index only below its sign bit.
+                max_index = max_index.min((1u64 << (tracked.size() * 8 - 1)) - 1);
+            }
         }
     }
     None
@@ -378,14 +393,6 @@ fn writes_reg(info: &mut InstructionInfoFactory, inst: &Instruction, full: Regis
             OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
         ) && used.register().full_register() == full
     })
-}
-
-fn is_reg_copy(inst: &Instruction) -> bool {
-    matches!(
-        inst.mnemonic(),
-        Mnemonic::Mov | Mnemonic::Movsxd | Mnemonic::Movsx | Mnemonic::Movzx
-    ) && inst.op0_kind() == OpKind::Register
-        && inst.op1_kind() == OpKind::Register
 }
 
 fn is_immediate(kind: OpKind) -> bool {
