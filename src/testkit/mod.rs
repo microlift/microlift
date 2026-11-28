@@ -52,7 +52,11 @@ impl Opt {
 
     /// Backend flags: `use_colocated_libcalls=false`, `is_pic=false`, plus `opt_level`.
     pub fn flags(self) -> settings::Flags {
-        let mut b = settings::builder();
+        self.flags_for(false)
+    }
+
+    fn flags_for(self, pinned: bool) -> settings::Flags {
+        let mut b = crate::backend::flag_builder(target_lexicon::Architecture::host(), pinned);
         b.set("use_colocated_libcalls", "false").unwrap();
         b.set("is_pic", "false").unwrap();
         b.set("opt_level", self.as_str()).unwrap();
@@ -283,9 +287,9 @@ impl<'a> LiftTest<'a> {
     #[cfg(feature = "runtime")]
     pub fn translation(self) -> Result<crate::runtime::Translation, TestError> {
         let image_base = self.image_base;
-        let flags = self.opt.flags();
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
+        let flags = self.opt.flags_for(code.entry_thunk.is_some());
         let backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
         crate::runtime::Translation::compile_with(code, image_base, backend)
             .map_err(TestError::Compile)
@@ -295,8 +299,8 @@ impl<'a> LiftTest<'a> {
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
 
-        let mut backend =
-            CraneliftBackend::with_flags(self.opt.flags(), &[]).map_err(TestError::Compile)?;
+        let flags = self.opt.flags_for(code.entry_thunk.is_some());
+        let mut backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
         let (region, code_map) = backend
             .compile_lifted_region(code)
             .map_err(TestError::Compile)?;

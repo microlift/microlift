@@ -42,7 +42,7 @@ impl PicCompiler {
 
     /// Compiles `code`: the body at offset 0, then the entry thunk if it has one.
     pub fn compile(&self, code: LiftedCode) -> crate::Result<RegionObject> {
-        crate::backend::check_names(&code)?;
+        crate::backend::check_region(&code, self.isa())?;
         let helpers: Vec<(&'static str, Arc<CodeObject>)> = code
             .helpers
             .into_iter()
