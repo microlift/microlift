@@ -112,10 +112,10 @@ impl<'a> Lifter64<'a> {
             self.state.gprs[&num]
         };
         let full = self.builder.use_var(var);
-        if ty == types::I32 {
-            self.builder.ins().ireduce(types::I32, full)
-        } else {
+        if ty == types::I64 {
             full
+        } else {
+            self.builder.ins().ireduce(ty, full)
         }
     }
 
@@ -149,17 +149,29 @@ impl<'a> Lifter64<'a> {
                 .builder
                 .ins()
                 .iconst(ty, ((imm as u64) << shift) as i64)),
-            Operand::RegShift(style, amount, _sz, n) => {
-                let base = self.read_reg_val(n, false, ty);
+            Operand::RegShift(style, amount, sz, n) => {
+                // yaxpeax also spells UXTW as LSL, retaining W as the register size.
+                let src_ty = match style {
+                    ShiftStyle::UXTB | ShiftStyle::SXTB => types::I8,
+                    ShiftStyle::UXTH | ShiftStyle::SXTH => types::I16,
+                    _ => size_ty(sz),
+                };
+                let base = self.read_reg_val(n, false, src_ty);
+                let base = if src_ty == ty {
+                    base
+                } else if matches!(style, ShiftStyle::SXTB | ShiftStyle::SXTH | ShiftStyle::SXTW) {
+                    self.builder.ins().sextend(ty, base)
+                } else {
+                    self.builder.ins().uextend(ty, base)
+                };
                 Ok(match style {
-                    ShiftStyle::LSL => self.builder.ins().ishl_imm_u(base, amount as i64),
                     ShiftStyle::LSR => self.builder.ins().ushr_imm_u(base, amount as i64),
                     ShiftStyle::ASR => self.builder.ins().sshr_imm_u(base, amount as i64),
                     ShiftStyle::ROR => self.builder.ins().rotr_imm_u(base, amount as i64),
-                    _ => {
-                        return Err(MicroliftError::UnsupportedInstruction {
-                            mnemonic: format!("shift-{style:?}"),
-                        });
+                    ShiftStyle::LSL
+                    | ShiftStyle::UXTB | ShiftStyle::UXTH | ShiftStyle::UXTW | ShiftStyle::UXTX
+                    | ShiftStyle::SXTB | ShiftStyle::SXTH | ShiftStyle::SXTW | ShiftStyle::SXTX => {
+                        self.builder.ins().ishl_imm_u(base, amount as i64)
                     }
                 })
             }

@@ -144,6 +144,23 @@ fn add_three_regs() {
 }
 
 #[test]
+fn addsub_extends_register_before_shifting() {
+    for (op, x22, result, carry) in [
+        ([0x20, 0x48, 0x36, 0xAB], 0x1_0000_0003, 22, 0), // adds x0, x1, w22, uxtw #2
+        ([0x20, 0xC4, 0x36, 0xAB], 0xFFFF_FFFD, 4, 1),   // adds x0, x1, w22, sxtw #1
+        ([0x20, 0x84, 0x36, 0x2B], 0x1FD, 4, 1),         // adds w0, w1, w22, sxtb #1
+        ([0x20, 0xE4, 0x36, 0x2B], 0x1_FFFF_FFFD, 4, 1), // adds w0, w1, w22, sxtx #1
+        ([0x20, 0x24, 0x36, 0xEB], 0xFFFF_0003, 4, 1),   // subs x0, x1, w22, uxth #1
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = 10;
+        ctx.x[22] = x22;
+        let ctx = run(&program(&[op, RET]), ctx);
+        assert_eq!((ctx.x[0], ctx.c), (result, carry));
+    }
+}
+
+#[test]
 fn subs_sets_flags() {
     // No borrow: C=1.
     let bytes = program(&[MOVZ_X0_5, MOVZ_X1_3, SUBS_X2_X0_X1, RET]);
