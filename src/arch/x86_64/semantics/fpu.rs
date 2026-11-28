@@ -163,6 +163,18 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /// Return whether to round to nearest and whether directed rounding increases this magnitude.
+    fn fpu_rounding(&mut self, negative: Value) -> (Value, Value) {
+        let ctx = self.fpu_ctx_ptr();
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let rc = self.builder.ins().ushr_imm_u(cw, 10);
+        let rc = self.builder.ins().band_imm_u(rc, 3);
+        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        (nearest, self.builder.ins().select(negative, down, up))
+    }
+
     /// Round once to the memory operand's IEEE format and return its bits.
     fn f80_store_bits(&mut self, mant: Value, se: Value, ty: Type) -> Value {
         let (fraction_bits, max_exp) = if ty == types::I32 { (23, 0xff) } else { (52, 0x7ff) };
@@ -223,16 +235,22 @@ impl<'a> Lifter<'a> {
         let odd = self.builder.ins().band(keep, one);
         let odd = self.builder.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
         let tie_up = self.builder.ins().band(eq, odd);
-        let round_up = self.builder.ins().bor(gt, tie_up);
-        let inc = self.builder.ins().uextend(types::I64, round_up);
-        let keep_r = self.builder.ins().iadd(keep, inc);
+        let nearest_inc = self.builder.ins().bor(gt, tie_up);
         let zero64 = self.builder.ins().iconst(types::I64, 0);
         // At a shift of 64, exactly half ties to zero, and a larger mantissa rounds to one.
         let full_width = self.builder.ins().icmp_imm_s(IntCC::Equal, shift, 64);
         let above_half = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, mant, i64::MIN);
         let round_min = self.builder.ins().band(full_width, above_half);
-        let round_min = self.builder.ins().uextend(types::I64, round_min);
-        let keep_final = self.builder.ins().select(too_small, round_min, keep_r);
+        let nearest_inc = self.builder.ins().select(too_small, round_min, nearest_inc);
+        let kept = self.builder.ins().select(too_small, zero64, keep);
+        let remainder = self.builder.ins().select(too_small, mant, rem);
+        let inexact = self.builder.ins().icmp_imm_s(IntCC::NotEqual, remainder, 0);
+        let is_neg = self.builder.ins().icmp_imm_s(IntCC::NotEqual, sign, 0);
+        let (nearest, away) = self.fpu_rounding(is_neg);
+        let directed_inc = self.builder.ins().band(away, inexact);
+        let round_up = self.builder.ins().select(nearest, nearest_inc, directed_inc);
+        let inc = self.builder.ins().uextend(types::I64, round_up);
+        let keep_final = self.builder.ins().iadd(kept, inc);
 
         // Adding the rounded significand propagates a rounding carry into the exponent.
         let e_minus_1 = self.builder.ins().iadd_imm_s(e, -1);
@@ -245,7 +263,10 @@ impl<'a> Lifter<'a> {
         let frac = self.builder.ins().band_imm_u(frac, (1 << fraction_bits) - 1);
         let special_bits = self.builder.ins().bor(inf_bits, frac);
 
-        let magnitude = self.builder.ins().select(overflow, inf_bits, combined);
+        let to_inf = self.builder.ins().bor(nearest, away);
+        let max_finite = self.builder.ins().iadd_imm_s(inf_bits, -1);
+        let overflow_bits = self.builder.ins().select(to_inf, inf_bits, max_finite);
+        let magnitude = self.builder.ins().select(overflow, overflow_bits, combined);
         let magnitude = self
             .builder
             .ins()
@@ -375,16 +396,9 @@ impl<'a> Lifter<'a> {
             let can_round = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, shift, 64);
             let nearest = self.builder.ins().band(can_round, nearest);
 
-            let ctx = self.fpu_ctx_ptr();
-            let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
-            let rc = self.builder.ins().ushr_imm_u(cw, 10);
-            let rc = self.builder.ins().band_imm_u(rc, 3);
-            let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-            let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
-            let away = self.builder.ins().select(is_neg, down, up);
+            let (use_nearest, away) = self.fpu_rounding(is_neg);
             let fractional = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
             let directed = self.builder.ins().band(away, fractional);
-            let use_nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
             let round_up = self.builder.ins().select(use_nearest, nearest, directed);
             let inc = self.builder.ins().uextend(types::I64, round_up);
             self.builder.ins().iadd(trunc_mag, inc)

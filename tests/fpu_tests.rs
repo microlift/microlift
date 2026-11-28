@@ -615,6 +615,24 @@ fn fst_single_rounds_directly_from_extended_precision() {
 }
 
 #[test]
+fn fst_obeys_directed_rounding_for_normal_tiny_and_overflow() {
+    let bit = 1u64 << 63;
+    for (single, one, inf, sign) in [
+        (true, 0x3f80_0000, 0x7f80_0000, 1 << 31),
+        (false, 1.0f64.to_bits(), f64::INFINITY.to_bits(), bit),
+    ] {
+        // Positive and negative 1 + one extended ulp, then tiny and huge finite magnitudes.
+        for (rc, positive, negative) in [(0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 0, 0)] {
+            assert_eq!(store_extended(bit + 1, 0x3fff, rc, single), one + positive);
+            assert_eq!(store_extended(bit + 1, 0xbfff, rc, single), sign | (one + negative));
+            assert_eq!(store_extended(bit, 1, rc, single), positive);
+            let huge = if rc == 0 || rc == 1 { inf } else { inf - 1 };
+            assert_eq!(store_extended(bit, 0xc400, rc, single), sign | huge);
+        }
+    }
+}
+
+#[test]
 fn test_f80_conversion_roundtrip() {
     use microlift::context::{f64_bits_to_f80, f80_to_f64_bits};
     for &v in &[0.0f64, -0.0, 1.0, -1.0, 2.5, 1234.5, -7.25, 1e300, 1e-300] {
