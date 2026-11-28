@@ -241,6 +241,7 @@ impl<'a> Lifter<'a> {
             OpKind::Memory => {
                 if instruction.memory_base() == Register::RIP
                     && instruction.memory_index() == Register::None
+                    && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
                 {
                     let slot_va = instruction.memory_displacement64();
                     if self.is_import(slot_va) {

@@ -461,3 +461,28 @@ fn test_import_without_stack_rule_is_demoted() {
     );
     assert_eq!(ctx.imported_function_va, IMPORT_VA);
 }
+
+#[test]
+fn segmented_rip_relative_call_reads_the_indirect_slot() {
+    for segment in [0x64, 0x65] {
+        let mut config = LifterConfig::default();
+        config.register_slow_import(IMPORT_VA);
+        let mut bytes = vec![segment, 0xff, 0x15]; // call fs/gs:[rip + disp32]
+        bytes.extend_from_slice(&((IMPORT_VA - (LIFT_BASE + 7)) as i32).to_le_bytes());
+        bytes.push(0xc3);
+        let (_backend, code_ptr) = lift_and_compile(&bytes, config);
+        let (mut ctx, _stack) = make_ctx_and_stack();
+        let target = 0x3456_7890_u64;
+        let segment_base = &target as *const u64 as u64 - IMPORT_VA;
+        if segment == 0x64 {
+            ctx.fs_base = segment_base;
+        } else {
+            ctx.gs_base = segment_base;
+        }
+
+        let f: fn(*mut RegisterContext) = unsafe { std::mem::transmute(code_ptr) };
+        f(&mut ctx);
+        assert_eq!(ctx.exit_reason, ExitReason::IndirectCall as u32);
+        assert_eq!(ctx.imported_function_va, target);
+    }
+}
