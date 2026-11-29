@@ -1930,10 +1930,13 @@ impl<'a> Lifter<'a> {
     /// CMP predicates select signaling comparisons with LT, LE, NLT or NLE.
     pub(super) fn compare_exceptions(&mut self, a: Value, b: Value, signaling: bool) {
         let unordered = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
-        let (snan_a, _) = self.fp_classes(a);
-        let (snan_b, _) = self.fp_classes(b);
+        let (snan_a, denorm_a) = self.fp_classes(a);
+        let (snan_b, denorm_b) = self.fp_classes(b);
         let invalid = if signaling { unordered } else { self.builder.ins().bor(snan_a, snan_b) };
         self.mxcsr_raise(invalid, 1);
+        let denormal = self.builder.ins().bor(denorm_a, denorm_b);
+        let denormal = self.builder.ins().band_not(denormal, unordered);
+        self.mxcsr_raise(denormal, 2);
     }
 
     pub(super) fn signaling_predicate(cc: FloatCC) -> bool {
@@ -1945,18 +1948,8 @@ impl<'a> Lifter<'a> {
         let daz = self.mxcsr_daz();
         let a = fp_input(&mut self.builder, daz, a);
         let b = fp_input(&mut self.builder, daz, b);
-        let (snan_a, denorm_a) = self.fp_classes(a);
-        let (snan_b, denorm_b) = self.fp_classes(b);
+        self.compare_exceptions(a, b, matches!(op, Mnemonic::Comiss | Mnemonic::Comisd));
         let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
-        let invalid = if matches!(op, Mnemonic::Comiss | Mnemonic::Comisd) {
-            unord
-        } else {
-            self.builder.ins().bor(snan_a, snan_b)
-        };
-        self.mxcsr_raise(invalid, 1);
-        let denormal = self.builder.ins().bor(denorm_a, denorm_b);
-        let denormal = self.builder.ins().band_not(denormal, unord);
-        self.mxcsr_raise(denormal, 1 << 1);
         let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
         let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
 

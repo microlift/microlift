@@ -1046,3 +1046,17 @@ fn cmp_masks_use_the_immediate_to_distinguish_quiet_and_signaling_predicates() {
         }
     }
 }
+
+#[test]
+fn cmp_masks_report_only_ordered_denormal_operands() {
+    for v in [false, true] {
+        for (a, csr, expected) in [
+            (0, 0x1f80, 2),
+            (0, 0x1fc0, 0),
+            (0x7ff8000000000000, 0x1f80, 0),
+        ] {
+            let out = numeric_result(&[0x66, 0x0f, 0xc2, 0xc1, 0], [a, 0], [1, 0], csr, v);
+            assert_eq!(out.mxcsr & 63, expected);
+        }
+    }
+}
