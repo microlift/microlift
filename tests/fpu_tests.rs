@@ -2128,3 +2128,14 @@ fn reduced_precision_add_rounds_once_from_the_unrounded_sum() {
         }
     }
 }
+
+#[test]
+fn inexact_additions_publish_precision_and_the_rounded_up_bit() {
+    for (rc, status) in [(0, 0x20), (1, 0x20), (2, 0x220), (3, 0x20)] {
+        let mut c = stack_context(3, true);
+        c.fpr[1] = [1 << 63, 0x3f90];
+        c.fpu_cw = (c.fpu_cw & !0xc20) | rc << 10;
+        let out = run_test(&[0xd8, 0xc1, 0xc3], c);
+        assert_eq!(out.fpu_sw & 0x82a0, status | 0x8080);
+    }
+}

@@ -183,6 +183,17 @@ fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Valu
     (sig, carry, inexact, round_up)
 }
 
+/// Keep status in the spare high bits of the exponent result for the two-register helper ABI.
+fn pack_rounding_status(b: &mut FunctionBuilder, m: Value, se: Value, inexact: Value, round_up: Value) -> (Value, Value) {
+    let up = b.ins().band(inexact, round_up);
+    let precision = b.ins().uextend(types::I32, inexact);
+    let precision = b.ins().ishl_imm_u(precision, 16);
+    let up = b.ins().uextend(types::I32, up);
+    let up = b.ins().ishl_imm_u(up, 17);
+    let status = b.ins().bor(precision, up);
+    (m, b.ins().bor(se, status))
+}
+
 /// Select the special-case result for `a op b` from the normal-path `(nm, nse)` and operand classes; `mode` picks multiply vs divide combinations.
 #[allow(clippy::too_many_arguments)]
 fn apply_specials_mul(
@@ -574,7 +585,8 @@ pub fn emit_f80_add(
     bse: Value,
 ) -> (Value, Value) {
     let cw = b.ins().iconst(types::I32, 0x37f);
-    emit_f80_sum_cw(b, am, ase, bm, bse, cw, false)
+    let (mant, packed) = emit_f80_sum_cw(b, am, ase, bm, bse, cw, false);
+    (mant, b.ins().band_imm_u(packed, 0xffff))
 }
 
 pub(super) fn emit_f80_sum_cw(
@@ -709,7 +721,7 @@ pub(super) fn emit_f80_sum_cw(
     let nearest = b.ins().bor(gt, tie);
     let inexact = b.ins().icmp_imm_s(IntCC::NotEqual, round_bits, 0);
     let negative = b.ins().icmp_imm_s(IntCC::NotEqual, res_sign, 0);
-    let (sig_r, exp_carry, _, _) = round_controlled(b, cw, negative, keep, nearest, inexact);
+    let (sig_r, exp_carry, inexact, round_up) = round_controlled(b, cw, negative, keep, nearest, inexact);
     let final_exp = b.ins().iadd(res_exp, exp_carry);
 
     // At the minimum exponent, an absent integer bit encodes a subnormal or zero.
@@ -743,7 +755,9 @@ pub(super) fn emit_f80_sum_cw(
     let se = b.ins().select(inf_nan, qse, se);
     let m = b.ins().select(any_nan, nan.0, m);
     let se = b.ins().select(any_nan, nan.1, se);
-    (m, se)
+    let special = b.ins().bor(any_inf, any_nan);
+    let inexact = b.ins().band_not(inexact, special);
+    pack_rounding_status(b, m, se, inexact, round_up)
 }
 
 /// Emit `a - b` (implemented as `a + (-b)`).
@@ -904,13 +918,7 @@ pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, c
     let special = b.ins().bor(a_nan, a_inf);
     let excluded = b.ins().bor(special, neg_nonzero);
     let inexact = b.ins().band_not(inexact, excluded);
-    let up = b.ins().band(inexact, round_up);
-    let precision = b.ins().uextend(types::I32, inexact);
-    let precision = b.ins().ishl_imm_u(precision, 16);
-    let up = b.ins().uextend(types::I32, up);
-    let up = b.ins().ishl_imm_u(up, 17);
-    let status = b.ins().bor(precision, up);
-    (m, b.ins().bor(se, status))
+    pack_rounding_status(b, m, se, inexact, round_up)
 }
 
 /// Ordered compare of two raw 80-bit values, returning `(unordered, equal, less_than)` as I8;
