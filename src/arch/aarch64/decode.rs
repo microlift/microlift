@@ -83,6 +83,21 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
 fn correct_instruction(word: u32, inst: &mut RawInst) {
     use Operand::{SIMDRegisterElements, SIMDRegisterElementsLane};
     use SIMDSizeCode::{D, H, Q, S};
+    // The indexed source can name the upper 64 bits even with a 64-bit destination.
+    for operand in &mut inst.operands {
+        if let SIMDRegisterElementsLane(width @ D, _, element, lane) = operand {
+            let low_lanes = match element {
+                SIMDSizeCode::B => 8,
+                H => 4,
+                S => 2,
+                D => 1,
+                Q => continue,
+            };
+            if *lane >= low_lanes {
+                *width = Q;
+            }
+        }
+    }
     match (inst.opcode, inst.operands) {
         (Opcode::AUTIASPPC | Opcode::AUTIBSPPC | Opcode::RETAASPPC | Opcode::RETABSPPC, _) => {
             let imm16 = (word >> 5) & 0xffff;

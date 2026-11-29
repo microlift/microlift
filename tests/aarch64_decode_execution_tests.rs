@@ -206,3 +206,17 @@ fn simd_copy_requires_its_fixed_selector_and_a_vector_destination_for_dup() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn high_simd_source_lanes_fit_the_decoded_register() {
+    use yaxpeax_arm::armv8::a64::{Operand, SIMDSizeCode::*};
+    for (word, slot, element, lane) in [
+        (0x0e1f_0468u32, 1, B, 15), // dup v8.8b, v3.b[15]
+        (0x0f72_8820, 2, H, 7),    // mul v0.4h, v1.4h, v2.h[7]
+    ] {
+        let inst = decode_one(&word.to_le_bytes(), 0).unwrap();
+        assert!(inst.valid);
+        assert!(matches!(inst.inst.operands[slot],
+            Operand::SIMDRegisterElementsLane(Q, _, e, l) if e == element && l == lane));
+    }
+}
