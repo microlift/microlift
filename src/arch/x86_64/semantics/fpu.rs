@@ -1142,7 +1142,9 @@ impl<'a> Lifter<'a> {
         let ctx = self.fpu_ctx_ptr();
         let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
         let cw = self.builder.ins().uextend(types::I32, cw);
-        let (rm, rse) = self.f80_value_kernel(F80Kernel::SqrtControlled, &[m, se, cw]);
+        self.fpu_clear_c1();
+        let (rm, packed) = self.f80_value_kernel(F80Kernel::SqrtControlled, &[m, se, cw]);
+        let rse = self.builder.ins().band_imm_u(packed, 0xffff);
         let nan = self.fpu_is_quiet_nan((rm, rse));
         let quiet = self.fpu_is_quiet_nan((m, se));
         let invalid = self.builder.ins().band_not(nan, quiet);
@@ -1155,6 +1157,11 @@ impl<'a> Lifter<'a> {
         let blocked_de = self.fpu_exception(denormal, 2);
         let blocked = self.builder.ins().bor(blocked, blocked_de);
         let done = self.fpu_begin_result(blocked);
+        let inexact = self.builder.ins().band_imm_u(packed, 1 << 16);
+        let inexact = self.builder.ins().icmp_imm_s(IntCC::NotEqual, inexact, 0);
+        let inexact = self.builder.ins().band_not(inexact, empty);
+        let up = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, packed, 1 << 17);
+        self.fpu_precision(inexact, up);
         self.fpu_write_unary((rm, rse));
         self.fpu_end_result(done);
         Ok(())

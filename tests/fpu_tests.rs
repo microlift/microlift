@@ -1925,3 +1925,15 @@ fn sqrt_observes_single_and_double_significand_precision() {
         }
     }
 }
+
+#[test]
+fn sqrt_reports_exactness_and_whether_the_magnitude_was_incremented() {
+    for (x, rc, want) in [(4., 2, 0), (2., 1, 0x20), (2., 2, 0x220), (-1., 2, 1)] {
+        let mut c = stack_context(1, true);
+        set_phys(&mut c, 0, x);
+        c.fpu_sw = 0x200;
+        c.fpu_cw = (c.fpu_cw & !0xc00) | rc << 10;
+        let out = run_test(&[0xd9, 0xfa, 0xc3], c);
+        assert_eq!(out.fpu_sw & 0x221, want);
+    }
+}

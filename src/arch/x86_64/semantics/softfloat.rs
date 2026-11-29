@@ -775,9 +775,11 @@ fn isqrt128(b: &mut FunctionBuilder, n0: Value) -> (Value, Value) {
 
 pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, Value) {
     let cw = b.ins().iconst(types::I32, 0x37f);
-    emit_f80_sqrt_cw(b, am, ase, cw)
+    let (mant, packed) = emit_f80_sqrt_cw(b, am, ase, cw);
+    (mant, b.ins().band_imm_u(packed, 0xffff))
 }
 
+/// The second result packs the sign/exponent below the inexact and rounded-up bits (16 and 17).
 pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, cw: Value) -> (Value, Value) {
     let sign = sign_of(b, ase);
     let ebiased = exp_of(b, ase);
@@ -876,7 +878,16 @@ pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, c
     let se = b.ins().select(neg_nonzero, qse, se);
     let m = b.ins().select(a_nan, nan_m, m);
     let se = b.ins().select(a_nan, nan_se, se);
-    (m, se)
+    let special = b.ins().bor(a_nan, a_inf);
+    let excluded = b.ins().bor(special, neg_nonzero);
+    let inexact = b.ins().band_not(inexact, excluded);
+    let up = b.ins().band(inexact, round_up);
+    let precision = b.ins().uextend(types::I32, inexact);
+    let precision = b.ins().ishl_imm_u(precision, 16);
+    let up = b.ins().uextend(types::I32, up);
+    let up = b.ins().ishl_imm_u(up, 17);
+    let status = b.ins().bor(precision, up);
+    (m, b.ins().bor(se, status))
 }
 
 /// Ordered compare of two raw 80-bit values, returning `(unordered, equal, less_than)` as I8;
