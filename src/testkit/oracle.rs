@@ -648,8 +648,8 @@ pub mod unicorn {
             let mut rsp = init.gpr[gpr::RSP];
             let mut scratch_stack: Option<Vec<u64>> = None;
             if rsp == 0 {
-                let stack = vec![0u64; self.stack_words];
-                let top = stack.as_ptr() as u64 + (self.stack_words as u64) * 8;
+                let stack = vec![0u64; self.stack_words.max(1)];
+                let top = stack.as_ptr() as u64 + (stack.len() as u64) * 8;
                 rsp = top - 8;
                 scratch_stack = Some(stack);
             }
