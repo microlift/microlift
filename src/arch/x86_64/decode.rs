@@ -151,6 +151,11 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
     let mut reads_memory = false;
     let mut writes_memory = false;
     for mem in info.used_memory() {
+        match mem.segment() {
+            Register::FS => push_unique(&mut reads, "fs_base"),
+            Register::GS => push_unique(&mut reads, "gs_base"),
+            _ => {}
+        }
         match mem.access() {
             OpAccess::Read | OpAccess::CondRead => reads_memory = true,
             OpAccess::Write | OpAccess::CondWrite => writes_memory = true,
@@ -160,6 +165,14 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
             }
             OpAccess::None | OpAccess::NoMemAccess => {}
         }
+    }
+
+    match i.mnemonic() {
+        Mnemonic::Rdfsbase => push_unique(&mut reads, "fs_base"),
+        Mnemonic::Rdgsbase => push_unique(&mut reads, "gs_base"),
+        Mnemonic::Wrfsbase => push_unique(&mut writes, "fs_base"),
+        Mnemonic::Wrgsbase => push_unique(&mut writes, "gs_base"),
+        _ => {}
     }
 
     InstructionEffects {

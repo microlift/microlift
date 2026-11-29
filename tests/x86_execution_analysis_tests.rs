@@ -277,3 +277,29 @@ fn ip_relative_memory_and_lea_depend_on_the_instruction_pointer() {
     let nop = decode_one(&[0x0f, 0x1f, 5, 0, 0, 0, 0], 0).unwrap();
     assert!(instruction_effects(&nop).reads.is_empty());
 }
+
+#[test]
+fn segment_base_writes_feed_segmented_memory_reads() {
+    use microlift::arch::x86_64::decode::{decode_one, instruction_effects};
+    let effects = |bytes: &[u8]| instruction_effects(&decode_one(bytes, 0).unwrap());
+    for (prefix, modrm, base) in [(0x64, 0xd0, "fs_base"), (0x65, 0xd8, "gs_base")] {
+        assert!(
+            effects(&[0xf3, 0x48, 0x0f, 0xae, modrm])
+                .writes
+                .iter()
+                .any(|n| n == base)
+        );
+        assert!(
+            effects(&[prefix, 0x48, 0x8b, 3])
+                .reads
+                .iter()
+                .any(|n| n == base)
+        );
+        assert!(
+            !effects(&[prefix, 0x48, 0x8d, 3])
+                .reads
+                .iter()
+                .any(|n| n == base)
+        );
+    }
+}
