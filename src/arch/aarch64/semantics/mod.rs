@@ -64,6 +64,7 @@ impl<'a> Lifter64<'a> {
             Opcode::ORN => self.handle_logical_neg(op0, op1, op2, LogicOp::Or),
             Opcode::EON => self.handle_logical_neg(op0, op1, op2, LogicOp::Xor),
             Opcode::BIC => self.handle_logical_neg(op0, op1, op2, LogicOp::And),
+            Opcode::CCMP | Opcode::CCMN => self.handle_cond_compare(op0, op1, op2, op3, instr.inst.opcode == Opcode::CCMP),
             Opcode::CSEL => self.handle_csel(op0, op1, op2, op3),
             Opcode::CSINC => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inc),
             Opcode::CSINV => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inv),
@@ -464,6 +465,25 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `CSEL Rd, Rn, Rm, cond`: `Rn` if `cond` holds, else `Rm`.
+    fn handle_cond_compare(&mut self, lhs: Operand, rhs: Operand, nzcv: Operand, cc: Operand, subtract: bool) -> crate::Result<()> {
+        let (_, size, _) = decode_reg(lhs).ok_or_else(|| Self::bad_operand("ccmp", lhs))?;
+        let Operand::Immediate(literal) = nzcv else { return Err(Self::bad_operand("ccmp", nzcv)); };
+        let Operand::ConditionCode(cond) = cc else { return Err(Self::bad_operand("ccmp", cc)); };
+        let ty = size_ty(size);
+        let a = self.read_source(lhs, ty)?;
+        let b = self.read_source(rhs, ty)?;
+        let take = self.eval_condition(cond);
+        let result = if subtract { self.builder.ins().isub(a, b) } else { self.builder.ins().iadd(a, b) };
+        self.set_nzcv(a, b, result, ty, subtract);
+        for (bit, flag) in (0..4).rev().zip(FLAG_ORDER) {
+            let calculated = self.get_flag(flag);
+            let fallback = self.builder.ins().iconst(types::I8, i64::from((literal >> bit) & 1));
+            let selected = self.builder.ins().select(take, calculated, fallback);
+            self.set_flag(flag, selected);
+        }
+        Ok(())
+    }
+
     fn handle_csel(
         &mut self,
         op0: Operand,

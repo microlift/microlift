@@ -831,3 +831,17 @@ fn carry_arithmetic_handles_wrapped_equal_results_and_overflow() {
         assert_eq!((out.n, out.z, out.c, out.vf), flags);
     }
 }
+
+#[test]
+fn conditional_compares_use_the_original_condition_and_fallback_nibble() {
+    for (word, z, a, b, flags) in [
+        (0xfa42_0025, 0, 1, 0, (0, 1, 0, 1)), // literal #5
+        (0xfa42_0025, 1, 1, 1, (0, 1, 1, 0)),
+        (0xba42_0825, 1, i64::MAX as u64, 0, (1, 0, 0, 1)), // x1 + immediate 2
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        (ctx.z, ctx.x[1], ctx.x[2]) = (z, a, b);
+        let out = run(&[word, 0xd65f_03c0], ctx);
+        assert_eq!((out.n, out.z, out.c, out.vf), flags);
+    }
+}
