@@ -993,3 +993,19 @@ fn width_conversions_report_denormal_sources_with_daz_disabled() {
         }
     }
 }
+
+#[test]
+fn round_instructions_respect_the_precision_exception_suppress_bit() {
+    for v in [false, true] {
+        for (imm, expect) in [(0, 32), (8, 0), (4, 32), (12, 0)] {
+            let out = numeric_result(
+                &[0x66, 0x0f, 0x3a, 0x09, 0xc1, imm],
+                [0; 2],
+                [1.25f64.to_bits(), 4.0f64.to_bits()],
+                0x1f80,
+                v,
+            );
+            assert_eq!(out.mxcsr & 63, expect);
+        }
+    }
+}

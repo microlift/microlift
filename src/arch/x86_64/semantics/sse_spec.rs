@@ -39,7 +39,7 @@ impl<'a> Lifter<'a> {
 
         let src = self.read_xmm_src_vec(instruction, 1)?;
         let x = self.vec_bitcast(src, fty);
-        let r = super::sse::round_input(&mut self.builder, mode, daz, x);
+        let r = self.round_fp(mode, daz, x, instruction.immediate8() & 8 != 0);
 
         let r = self.vec_bitcast(r, types::I64X2);
         self.set_xmm_vec(dst_idx, r);

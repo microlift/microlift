@@ -117,11 +117,6 @@ pub(super) fn fp_input(b: &mut FunctionBuilder, daz: Value, x: Value) -> Value {
     b.ins().select(daz, flushed, x)
 }
 
-pub(super) fn round_input(b: &mut FunctionBuilder, mode: RoundMode, daz: Value, x: Value) -> Value {
-    let x = fp_input(b, daz, x);
-    apply_round(b, mode, x)
-}
-
 /// The rounding a `ROUND*` instruction's `imm8` selects.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum RoundMode {
@@ -356,6 +351,9 @@ impl<'a> Lifter<'a> {
     }
 
     pub(super) fn mxcsr_raise(&mut self, event: Value, bits: u32) {
+        let event = if self.builder.func.dfg.value_type(event).is_vector() {
+            self.builder.ins().vany_true(event)
+        } else { event };
         let ctx = self.builder.use_var(self.state.context_ptr);
         let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
         let old = self.ctx_load(types::I32, ctx, off);
@@ -2727,18 +2725,31 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    pub(super) fn round_fp(&mut self, mode: RoundMode, daz: Value, x: Value, suppress: bool) -> Value {
+        let x = fp_input(&mut self.builder, daz, x);
+        let rounded = apply_round(&mut self.builder, mode, x);
+        if !suppress {
+            let below = self.builder.ins().fcmp(FloatCC::LessThan, x, rounded);
+            let above = self.builder.ins().fcmp(FloatCC::LessThan, rounded, x);
+            let changed = self.builder.ins().bor(below, above);
+            self.mxcsr_raise(changed, 1 << 5);
+        }
+        rounded
+    }
+
     /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with an immediate mode or MXCSR.RC;
     /// scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
         let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
         let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = round_input(&mut self.builder, mode, daz, x);
+        let r = self.round_fp(mode, daz, x, suppress);
         let bits = self
             .builder
             .ins()
@@ -2751,13 +2762,14 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_roundss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundss")?;
         let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
         let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "roundss")?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = round_input(&mut self.builder, mode, daz, x);
+        let r = self.round_fp(mode, daz, x, suppress);
         let bits = self
             .builder
             .ins()
@@ -2769,13 +2781,14 @@ impl<'a> Lifter<'a> {
     /// ROUNDPD - both 64-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundpd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
         let mode = self.round_mode(instruction.immediate8());
         if self.try_packed_round_spec(instruction, "roundpd", false, mode, daz)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundpd")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| round_input(&mut s.builder, mode, daz, x);
+        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| s.round_fp(mode, daz, x, suppress);
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &round);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2786,13 +2799,14 @@ impl<'a> Lifter<'a> {
     /// ROUNDPS - all four 32-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
         let mode = self.round_mode(instruction.immediate8());
         if self.try_packed_round_spec(instruction, "roundps", true, mode, daz)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| round_input(&mut s.builder, mode, daz, x);
+        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| s.round_fp(mode, daz, x, suppress);
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &round);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
