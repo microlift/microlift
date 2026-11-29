@@ -63,11 +63,11 @@ impl GuestCodeRange {
     }
 
     pub fn len(&self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.start == self.end
+        self.start >= self.end
     }
 }
 
@@ -213,6 +213,16 @@ mod tests {
         ]);
         assert_eq!(map.lookup(5), Some(0x1000));
         assert_eq!(map.guest_addresses(), [0x1000]);
+    }
+
+    #[test]
+    fn additional_inverted_source_range_does_not_hide_mapped_code() {
+        let bad = GuestCodeRange { start: 7, end: 6, guest_va: 0x88 };
+        let valid = GuestCodeRange { start: 0, end: 10, guest_va: 0x44 };
+        let map = GuestCodeMap::from_ranges(vec![bad, valid]);
+        assert!(bad.is_empty());
+        assert_eq!(bad.len(), 0);
+        assert_eq!(map.lookup(8), Some(0x44));
     }
 
 }
