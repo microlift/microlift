@@ -53,6 +53,13 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (
+            Opcode::ADD | Opcode::SUB | Opcode::ABS | Opcode::NEG |
+            Opcode::CMEQ | Opcode::CMGE | Opcode::CMGT | Opcode::CMHI | Opcode::CMHS |
+            Opcode::CMLE | Opcode::CMLT | Opcode::CMTST |
+            Opcode::SSHL | Opcode::USHL | Opcode::SRSHL | Opcode::URSHL,
+            [Operand::SIMDRegister(..), ..],
+        ) => (word >> 22) & 3 == 3,
         (Opcode::SSHLL | Opcode::SSHLL2 | Opcode::USHLL | Opcode::USHLL2, _) => {
             word & (1 << 22) == 0 // immh<3> would require a 128-bit result element
         }

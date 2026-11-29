@@ -255,3 +255,16 @@ fn long_shifts_require_a_source_that_can_be_widened() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn nonsaturating_scalar_simd_integer_ops_require_doublewords() {
+    for (bad, good) in [
+        (0x5e62_8c20, 0x5ee2_8c20), // CMTST
+        (0x7e36_8d38, 0x7ef6_8d38), // CMEQ
+        (0x5e32_4446, 0x5ef2_4446), // SSHL
+        (0x5e60_b9bb, 0x5ee0_b9bb), // ABS
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
