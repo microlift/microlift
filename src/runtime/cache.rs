@@ -177,8 +177,14 @@ impl Translation {
 
     /// Whether a write to `[start, start + len)` may have changed this translation.
     fn depends_on(&self, start: u64, len: u64) -> bool {
-        let end = start.saturating_add(len);
-        let hit = |r: &Range<u64>| !r.is_empty() && r.start < end && start < r.end;
+        let last = start.wrapping_add(len - 1);
+        let hit = |r: &Range<u64>| {
+            !r.is_empty() && if last < start {
+                start < r.end || r.start <= last
+            } else {
+                start < r.end && r.start <= last
+            }
+        };
         self.covered.iter().any(hit) || self.data_dependencies.iter().any(hit)
     }
 
@@ -450,15 +456,18 @@ impl CodeCache {
         if len == 0 {
             return Vec::new();
         }
-        let end = start.saturating_add(len);
-        let (lo, hi) = (start >> PAGE_SHIFT, (end.saturating_sub(1)) >> PAGE_SHIFT);
-
-        // The page index narrows the sweep; `depends_on` decides.
-        let candidates: Vec<u64> = self
-            .pages
-            .range(lo..=hi)
-            .flat_map(|(_, entries)| entries.iter().copied())
-            .collect();
+        let last = start.wrapping_add(len - 1);
+        let (lo, hi) = (start >> PAGE_SHIFT, last >> PAGE_SHIFT);
+        let mut candidates: Vec<u64> = Vec::new();
+        let mut collect = |first, last| {
+            candidates.extend(self.pages.range(first..=last).flat_map(|(_, entries)| entries));
+        };
+        if last < start {
+            collect(lo, u64::MAX >> PAGE_SHIFT);
+            collect(0, hi);
+        } else {
+            collect(lo, hi);
+        }
 
         let mut unpublished = Vec::new();
         let mut doomed: Vec<Arc<Translation>> = Vec::new();

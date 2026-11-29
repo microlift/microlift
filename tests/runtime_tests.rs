@@ -477,3 +477,11 @@ fn series_thread_publish_reports_zero_sentinel() {
     let mut links = ThreadLinks::new(link_config(), None);
     assert!(!links.publish_at(&translation, 0));
 }
+
+#[test]
+fn series_wrapping_write_retracts_low_guest_pages() {
+    let mut cache = CodeCache::new();
+    cache.insert(caller());
+    assert!(cache.invalidate_range(u64::MAX, DEFAULT_LIFT_BASE + 1).is_empty());
+    assert_eq!(cache.invalidate_range(u64::MAX, DEFAULT_LIFT_BASE + 2), [DEFAULT_LIFT_BASE]);
+}
