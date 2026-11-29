@@ -250,7 +250,8 @@ impl<'a> Lifter<'a> {
         let inexact = self.builder.ins().band_imm_u(packed, 1 << 16);
         let inexact = self.builder.ins().icmp_imm_s(IntCC::NotEqual, inexact, 0);
         let inexact = self.builder.ins().band_not(inexact, empty);
-        let up = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, packed, 1 << 17);
+        let up = self.builder.ins().band_imm_u(packed, 1 << 17);
+        let up = self.builder.ins().icmp_imm_s(IntCC::NotEqual, up, 0);
         self.fpu_precision(inexact, up);
     }
 
@@ -1157,26 +1158,16 @@ impl<'a> Lifter<'a> {
         self.ctx_store(sw, ctx, off);
         let done = self.fpu_begin_result(blocked);
         if matches!(kernel, F80Kernel::AddControlled | F80Kernel::SubControlled) {
+            let overflow = self.builder.ins().band_imm_u(packed, 1 << 18);
+            let overflow = self.builder.ins().icmp_imm_s(IntCC::NotEqual, overflow, 0);
+            let overflow = self.builder.ins().band_not(overflow, empty);
+            self.fpu_exception(overflow, 8);
+            let underflow = self.builder.ins().band_imm_u(packed, 1 << 19);
+            let underflow = self.builder.ins().icmp_imm_s(IntCC::NotEqual, underflow, 0);
+            let underflow = self.builder.ins().band_not(underflow, empty);
+            self.fpu_exception(underflow, 16);
             self.fpu_result_precision(packed, empty);
         }
-        let rse = if matches!(op, FpuOp::Add | FpuOp::Sub | FpuOp::Subr) {
-            let signs = self.builder.ins().bxor(dse, sse);
-            let signs = self.builder.ins().band_imm_u(signs, 0x8000);
-            let cancel = if matches!(op, FpuOp::Add) {
-                self.builder.ins().icmp_imm_s(IntCC::NotEqual, signs, 0)
-            } else {
-                self.builder.ins().icmp_imm_s(IntCC::Equal, signs, 0)
-            };
-            let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, rm, 0);
-            let cancel = self.builder.ins().band(cancel, zero);
-            let rc = self.builder.ins().band_imm_u(cw, 0xc00);
-            let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
-            let neg_zero = self.builder.ins().band(cancel, down);
-            let sign = self.builder.ins().iconst(types::I32, 0x8000);
-            self.builder.ins().select(neg_zero, sign, rse)
-        } else {
-            rse
-        };
         let (rm, rse) = self.fpu_indefinite_if(empty, (rm, rse));
         self.fpu_write_st_raw(dst_idx, rm, rse);
         let phys = self.fpu_phys_index(dst_idx);

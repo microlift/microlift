@@ -144,9 +144,7 @@ fn round_significand(b: &mut FunctionBuilder, sig: Value, inc: Value) -> (Value,
     (sig_final, exp_carry)
 }
 
-/// Round directly from an extended significand and its discarded tail at the guest precision.
-fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Value,
-                    nearest: Value, inexact: Value) -> (Value, Value, Value, Value) {
+fn precision_unit(b: &mut FunctionBuilder, cw: Value) -> Value {
     let pc = b.ins().band_imm_u(cw, 0x300);
     let single = b.ins().icmp_imm_s(IntCC::Equal, pc, 0);
     let double = b.ins().icmp_imm_s(IntCC::Equal, pc, 0x200);
@@ -154,7 +152,13 @@ fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Valu
     let double_unit = b.ins().iconst(types::I64, 1 << 11);
     let one = b.ins().iconst(types::I64, 1);
     let unit = b.ins().select(double, double_unit, one);
-    let unit = b.ins().select(single, single_unit, unit);
+    b.ins().select(single, single_unit, unit)
+}
+
+/// Round directly from an extended significand and its discarded tail at the guest precision.
+fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Value,
+                    nearest: Value, inexact: Value) -> (Value, Value, Value, Value) {
+    let unit = precision_unit(b, cw);
     let mask = b.ins().iadd_imm_s(unit, -1);
     let tail = b.ins().band(q, mask);
     let kept = b.ins().band_not(q, mask);
@@ -166,7 +170,7 @@ fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Valu
     let sticky_or_odd = b.ins().bor(inexact, odd);
     let tie_up = b.ins().band(halfway, sticky_or_odd);
     let reduced_nearest = b.ins().bor(above, tie_up);
-    let reduced = b.ins().bor(single, double);
+    let reduced = b.ins().icmp_imm_s(IntCC::NotEqual, unit, 1);
     let nearest = b.ins().select(reduced, reduced_nearest, nearest);
     let discarded = b.ins().icmp_imm_s(IntCC::NotEqual, tail, 0);
     let inexact = b.ins().bor(inexact, discarded);
@@ -729,13 +733,36 @@ pub(super) fn emit_f80_sum_cw(
     let zero_exp = b.ins().iconst(types::I32, 0);
     let encoded_exp = b.ins().select(normal, final_exp, zero_exp);
     let nse = compose_se(b, res_sign, encoded_exp);
-    let (nm, nse) = clamp_over_under(b, res_sign, final_exp, sig_r, nse);
+    let overflow = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, final_exp, EXP_MAX);
+    let om = b.ins().band_imm_u(cw, 8);
+    let masked = b.ins().icmp_imm_s(IntCC::NotEqual, om, 0);
+    let rc = b.ins().band_imm_u(cw, 0xc00);
+    let nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+    let up = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
+    let down = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
+    let away = b.ins().select(negative, down, up);
+    let to_inf = b.ins().bor(nearest, away);
+    let (im, ise) = inf(b, res_sign);
+    let unit = precision_unit(b, cw);
+    let largest = b.ins().ineg(unit);
+    let max_exp = b.ins().iconst(types::I32, EXP_MAX - 1);
+    let max_se = compose_se(b, res_sign, max_exp);
+    let masked_m = b.ins().select(to_inf, im, largest);
+    let masked_se = b.ins().select(to_inf, ise, max_se);
+    // With overflow unmasked, x87 commits the rounded result with an exponent bias of -24576.
+    let wrapped = b.ins().iadd_imm_s(final_exp, -0x6000);
+    let wrapped_se = compose_se(b, res_sign, wrapped);
+    let overflow_m = b.ins().select(masked, masked_m, sig_r);
+    let overflow_se = b.ins().select(masked, masked_se, wrapped_se);
+    let nm = b.ins().select(overflow, overflow_m, sig_r);
+    let nse = b.ins().select(overflow, overflow_se, nse);
 
-    // Exact cancellation (effective subtraction to zero) -> +0.
+    // Only exact cancellation takes its sign from the rounding direction.
     let not_same = b.ins().bxor_imm_u(same_sign, 1);
     let cancel = b.ins().band(not_same, diff_zero);
     let zero_m = b.ins().iconst(types::I64, 0);
-    let zero_se = b.ins().iconst(types::I32, 0);
+    let cancel_sign = b.ins().uextend(types::I32, down);
+    let zero_se = b.ins().ishl_imm_u(cancel_sign, 15);
     let nm = b.ins().select(cancel, zero_m, nm);
     let nse = b.ins().select(cancel, zero_se, nse);
 
@@ -756,8 +783,58 @@ pub(super) fn emit_f80_sum_cw(
     let m = b.ins().select(any_nan, nan.0, m);
     let se = b.ins().select(any_nan, nan.1, se);
     let special = b.ins().bor(any_inf, any_nan);
+    let overflow = b.ins().band_not(overflow, special);
+    let saturate = b.ins().band(overflow, masked);
+    let round_up = b.ins().select(saturate, to_inf, round_up);
+    let inexact = b.ins().bor(inexact, saturate);
     let inexact = b.ins().band_not(inexact, special);
-    pack_rounding_status(b, m, se, inexact, round_up)
+    let (m, packed) = pack_rounding_status(b, m, se, inexact, round_up);
+    let overflow = b.ins().uextend(types::I32, overflow);
+    let overflow = b.ins().ishl_imm_u(overflow, 18);
+    let packed = b.ins().bor(packed, overflow);
+
+    // Below the minimum normal, extended sums are exact multiples of the smallest
+    // subnormal. At exponent 1, keep is therefore the entire nonzero magnitude.
+    let min_exp = b.ins().icmp_imm_s(IntCC::Equal, res_exp, 1);
+    let subnormal = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, keep, 0);
+    let subnormal = b.ins().band(min_exp, subnormal);
+    let subnormal = b.ins().band_not(subnormal, special);
+    let tiny = b.create_block();
+    let done = b.create_block();
+    b.append_block_param(done, types::I64);
+    b.append_block_param(done, types::I32);
+    b.ins().brif(subnormal, tiny, &[], done, &[m.into(), packed.into()]);
+    b.switch_to_block(tiny);
+    b.seal_block(tiny);
+
+    // Detect tininess after rounding with an unrestricted exponent. A value may
+    // still round up to minimum normal later, on the coarser subnormal grid.
+    let zeros = b.ins().clz(keep);
+    let normalized = b.ins().ishl(keep, zeros);
+    let zeros = b.ins().ireduce(types::I32, zeros);
+    let no_tail = b.ins().iconst(types::I8, 0);
+    let (sig, carry, wrapped_inexact, rounded_up) =
+        round_controlled(b, cw, negative, normalized, no_tail, no_tail);
+    let exp = b.ins().isub(one_exp, zeros);
+    let exp = b.ins().iadd(exp, carry);
+    let underflow = b.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 1);
+    let um = b.ins().band_imm_u(cw, 0x10);
+    let unmasked = b.ins().icmp_imm_s(IntCC::Equal, um, 0);
+    let wrap = b.ins().band(underflow, unmasked);
+    let adjusted = b.ins().iadd_imm_s(exp, 0x6000);
+    let adjusted = compose_se(b, res_sign, adjusted);
+    let (_, adjusted) = pack_rounding_status(b, sig, adjusted, wrapped_inexact, rounded_up);
+    let m = b.ins().select(wrap, sig, m);
+    let packed = b.ins().select(wrap, adjusted, packed);
+    let signal = b.ins().bor(unmasked, inexact);
+    let signal = b.ins().band(signal, underflow);
+    let signal = b.ins().uextend(types::I32, signal);
+    let signal = b.ins().ishl_imm_u(signal, 19);
+    let packed = b.ins().bor(packed, signal);
+    b.ins().jump(done, &[m.into(), packed.into()]);
+    b.switch_to_block(done);
+    b.seal_block(done);
+    (b.block_params(done)[0], b.block_params(done)[1])
 }
 
 /// Emit `a - b` (implemented as `a + (-b)`).

@@ -2139,3 +2139,57 @@ fn inexact_additions_publish_precision_and_the_rounded_up_bit() {
         assert_eq!(out.fpu_sw & 0x82a0, status | 0x8080);
     }
 }
+
+#[test]
+fn addition_overflow_saturates_or_wraps_the_exponent_under_guest_control() {
+    for masked in [true, false] {
+        for rc in 0..4 {
+            for negative in [true, false] {
+                let mut c = stack_context(3, true);
+                let sign = u64::from(negative) << 15;
+                c.fpr[0] = [u64::MAX, 0x7ffe | sign];
+                c.fpr[1] = c.fpr[0];
+                c.fpu_cw = (c.fpu_cw & !0xc08) | rc << 10 | u16::from(masked) << 3;
+                let out = run_test(&[0xde, 0xc1, 0xc3], c);
+                let inf = rc == 0 || rc == if negative { 1 } else { 2 };
+                let (m, e, flags) = if !masked {
+                    (u64::MAX, 0x1fff, 0x8088)
+                } else if inf {
+                    (1 << 63, 0x7fff, 0x228)
+                } else {
+                    (u64::MAX, 0x7ffe, 0x28)
+                };
+                assert_eq!(out.fpr[1], [m, e | sign]);
+                assert_eq!(out.fpu_sw & 0x82a8, flags);
+                assert_eq!(out.fpu_top, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_sums_round_gradually_or_wrap_at_the_guest_precision() {
+    let i = 1u64 << 63;
+    let d = 1u64 << 38; // midpoint for unrestricted PC24 just below minimum normal
+    for (cw, a, b, result, flags) in [
+        (0x007f, [1, 0], [1, 0], [0, 0], 0x0032),
+        (0x006f, [1, 0], [1, 0], [i, 0x5fc3], 0x8092),
+        (0x037f, [1, 0], [1, 0], [2, 0], 0x0002),
+        (0x036f, [1, 0], [1, 0], [i, 0x5fc3], 0x8092),
+        (0x007f, [i - d, 0], [0, 0], [i, 1], 0x0222),
+        (0x007f, [i - d - 1, 0], [0, 0], [i, 1], 0x0232),
+        (0x006f, [i - d - 1, 0], [0, 0], [0xffff_ff00_0000_0000, 0x6000], 0x80b2),
+        // Round a positive, nonzero difference to +0, even in round-down mode.
+        (0x047f, [i + 1, 1], [i, 0x8001], [0, 0], 0x0030),
+        // Exact cancellation still gives -0 in that same mode.
+        (0x047f, [i, 1], [i, 0x8001], [0, 0x8000], 0),
+    ] {
+        let mut c = stack_context(3, true);
+        c.fpu_cw = cw;
+        c.fpr[0] = a;
+        c.fpr[1] = b;
+        let out = run_test(&[0xd8, 0xc1, 0xc3], c);
+        assert_eq!(out.fpr[0], result, "cw={cw:x}, a={a:x?}, b={b:x?}");
+        assert_eq!(out.fpu_sw & 0x82ff, flags, "cw={cw:x}, a={a:x?}, b={b:x?}");
+    }
+}
