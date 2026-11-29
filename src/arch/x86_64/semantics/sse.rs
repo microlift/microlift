@@ -1447,6 +1447,96 @@ impl<'a> Lifter<'a> {
         self.builder.ins().select(down, floor, r)
     }
 
+    /// Decompose |x| as mantissa * 2^(exponent - bias - fraction bits).
+    /// Normalize subnormals so comparisons need at most 106 significand bits.
+    fn fp_parts(&mut self, x: Value, p: i64) -> (Value, Value) {
+        let ty = self.builder.func.dfg.value_type(x).as_int();
+        let abs = self.builder.ins().fabs(x);
+        let bits = self.builder.ins().bitcast(ty, MemFlagsData::new(), abs);
+        let bits = if ty == types::I32 { self.builder.ins().uextend(types::I64, bits) } else { bits };
+        let raw_exp = self.builder.ins().ushr_imm_u(bits, p);
+        let sub = self.builder.ins().icmp_imm_s(IntCC::Equal, raw_exp, 0);
+        let frac = self.builder.ins().band_imm_u(bits, (1i64 << p) - 1);
+        let normal = self.builder.ins().bor_imm_u(frac, 1i64 << p);
+        let lead = self.builder.ins().clz(frac);
+        let shift = self.builder.ins().iadd_imm_s(lead, p - 63);
+        let normalized = self.builder.ins().ishl(frac, shift);
+        let mant = self.builder.ins().select(sub, normalized, normal);
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let sub_exp = self.builder.ins().isub(one, shift);
+        let exp = self.builder.ins().select(sub, sub_exp, raw_exp);
+        (mant, exp)
+    }
+
+    fn fp_muldiv(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(r);
+        if !ty.is_vector() { return self.fp_muldiv_lane(op, a, b, r); }
+        let mut packed = r;
+        for lane in 0..ty.lane_count() as u8 {
+            let a = self.builder.ins().extractlane(a, lane);
+            let b = self.builder.ins().extractlane(b, lane);
+            let x = self.builder.ins().extractlane(r, lane);
+            let x = self.fp_muldiv_lane(op, a, b, x);
+            packed = self.builder.ins().insertlane(packed, x, lane);
+        }
+        packed
+    }
+
+    fn fp_muldiv_lane(&mut self, _op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let single = self.builder.func.dfg.value_type(r) == types::F32;
+        let (p, bias) = if single { (23, 127) } else { (52, 1023) };
+        let (am, ae) = self.fp_parts(a, p);
+        let (bm, be) = self.fp_parts(b, p);
+        let (rm, re) = self.fp_parts(r, p);
+        let extend = |s: &mut Self, x| if single { x } else { s.builder.ins().uextend(types::I128, x) };
+        let am = extend(self, am);
+        let bm = extend(self, bm);
+        let rm = extend(self, rm);
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let one = extend(self, one);
+        // The normalized exact significand is the ratio num / den.
+        let num = self.builder.ins().imul(am, bm);
+        let top = self.builder.ins().ishl_imm_u(one, 2 * p + 1);
+        let high = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, num, top);
+        let carry = self.builder.ins().uextend(types::I64, high);
+        let shift = self.builder.ins().iadd_imm_s(carry, p);
+        let den = self.builder.ins().ishl(one, shift);
+        let exp = self.builder.ins().iadd(ae, be);
+        let exp = self.builder.ins().iadd_imm_s(exp, -bias);
+        let exp = self.builder.ins().iadd(exp, carry);
+        let rounded = self.builder.ins().imul(rm, den);
+        let equal_exp = self.builder.ins().icmp(IntCC::Equal, re, exp);
+        let larger_mant = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rounded, num);
+        let smaller_mant = self.builder.ins().icmp(IntCC::UnsignedLessThan, rounded, num);
+        let larger_exp = self.builder.ins().icmp(IntCC::SignedGreaterThan, re, exp);
+        let smaller_exp = self.builder.ins().icmp(IntCC::SignedLessThan, re, exp);
+        let large = self.builder.ins().select(equal_exp, larger_mant, larger_exp);
+        let small = self.builder.ins().select(equal_exp, smaller_mant, smaller_exp);
+        let ft = self.builder.func.dfg.value_type(r);
+        let zero = self.fp_constant(ft, 0.0);
+        let inf = self.fp_constant(ft, f64::INFINITY);
+        let abs = self.builder.ins().fabs(r);
+        let zero_r = self.builder.ins().fcmp(FloatCC::Equal, abs, zero);
+        let inf_r = self.builder.ins().fcmp(FloatCC::Equal, abs, inf);
+        let large = self.builder.ins().bor(large, inf_r);
+        let large = self.builder.ins().band_not(large, zero_r);
+        let small = self.builder.ins().bor(small, zero_r);
+        let small = self.builder.ins().band_not(small, inf_r);
+        let finite_nonzero = |s: &mut Self, x| {
+            let x = s.builder.ins().fabs(x);
+            let nz = s.builder.ins().fcmp(FloatCC::GreaterThan, x, zero);
+            let finite = s.builder.ins().fcmp(FloatCC::LessThan, x, inf);
+            s.builder.ins().band(nz, finite)
+        };
+        let ordinary_a = finite_nonzero(self, a);
+        let ordinary_b = finite_nonzero(self, b);
+        let ordinary = self.builder.ins().band(ordinary_a, ordinary_b);
+        let large = self.builder.ins().band(large, ordinary);
+        let small = self.builder.ins().band(small, ordinary);
+        let rc = self.mxcsr_rc();
+        self.fp_round_magnitude(r, large, small, rc)
+    }
+
     /// Arithmetic on one lane or a whole vector, including SSE3 reductions.
     pub(super) fn fp_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
         let daz = self.mxcsr_daz();
@@ -1484,7 +1574,7 @@ impl<'a> Lifter<'a> {
         self.mxcsr_raise(denormal, 2);
         let r = if matches!(op, FpOp::Add | FpOp::Sub) {
             self.fp_sum(op, a, b, r)
-        } else { r };
+        } else if op == FpOp::Mul { self.fp_muldiv(op, a, b, r) } else { r };
         let (_, subnormal) = self.fp_classes(r);
         let mxcsr = self.mxcsr_value();
         let mask = (1 << 15) | (1 << 11);

@@ -1234,3 +1234,18 @@ fn sum_overflow_observes_the_rounded_unbounded_exponent() {
         }
     }
 }
+
+#[test]
+fn directed_products_compare_full_precision_significands() {
+    for v in [false, true] {
+        let one = 1f64.to_bits();
+        let out = numeric_result(
+            &[0x66, 0x0f, 0x59, 0xc1],
+            [one + 1, (one + 1) | (1 << 63)],
+            [one + 1; 2],
+            0x5f80,
+            v,
+        );
+        assert_eq!(out.xmm.0[0], [one + 3, (one + 2) | (1 << 63)]);
+    }
+}
