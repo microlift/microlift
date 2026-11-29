@@ -1893,3 +1893,10 @@ fn series_x87_status_seed_is_not_compared_to_a_reset_fpu() {
     let out = LiftTest::new(&[0xdf, 0xe0, 0xc3]).reg(|ctx| ctx.fpu_sw = 1 << 14).run();
     assert_eq!(out.ctx.rax as u16, 1 << 14);
 }
+
+#[test]
+fn series_segment_selector_seed_is_preserved_in_automatic_checks() {
+    // MOV AX,FS reads the selector, independent of FS.base.
+    let out = LiftTest::new(&[0x66, 0x8c, 0xe0, 0xc3]).reg(|ctx| ctx.fs = 0x53).run();
+    assert_eq!(out.ctx.rax, 0x53);
+}

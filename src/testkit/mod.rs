@@ -460,9 +460,10 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
         unknown_control,
         reads_undefined_flags,
         has_vex,
+        uses_selector,
     } = analyze_from(bytes, ip, outcome.harness.initial_pc);
 
-    if has_syscall || unknown_control || reads_undefined_flags || has_vex {
+    if has_syscall || unknown_control || reads_undefined_flags || has_vex || uses_selector {
         return;
     }
 
@@ -509,6 +510,8 @@ struct ProgramFacts {
     unknown_control: bool,
     /// Whether any instruction reads a flag an earlier instruction left undefined.
     reads_undefined_flags: bool,
+    /// Explicit segment-selector operands use state outside CpuState (e.g. the Darwin CS selector).
+    uses_selector: bool,
     /// Unicorn's QEMU core predates AVX: it runs a VEX encoding as its legacy form, ignoring `VEX.vvvv`.
     has_vex: bool,
 }
@@ -556,6 +559,7 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
     let mut unknown_control = false;
     let mut reads_undefined_flags = false;
     let mut has_vex = false;
+    let mut uses_selector = false;
 
     for insn in crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[entry]) {
         if insn.is_invalid() {
@@ -564,6 +568,9 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
         // Unknown destinations could reach code whose effects we cannot check.
         unknown_control |= matches!(insn.flow_control(), FlowControl::IndirectBranch | FlowControl::IndirectCall);
         has_syscall |= insn.mnemonic() == Mnemonic::Syscall;
+        uses_selector |= (0..insn.op_count()).any(|op|
+            insn.op_kind(op) == iced_x86::OpKind::Register && insn.op_register(op).is_segment_register()
+        );
         has_vex |= insn.encoding() != EncodingKind::Legacy;
 
         reads_undefined_flags |= undefined & insn.rflags_read() != 0;
@@ -595,6 +602,7 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
         unknown_control,
         reads_undefined_flags,
         has_vex,
+        uses_selector,
     }
 }
 
