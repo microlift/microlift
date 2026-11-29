@@ -562,3 +562,12 @@ fn bics_updates_destination_and_all_four_flags() {
     assert_eq!(out.x[2], 0x8000_0001);
     assert_eq!((out.n, out.z, out.c, out.vf), (1, 0, 0, 0));
 }
+
+#[test]
+fn user_thread_pointer_is_readable_and_writable() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.tpidr_el0 = 0x1234;
+    ctx.x[1] = 0x1234_5678_9abc_def0;
+    let out = run(&[0xd53b_d040, 0xd51b_d041, 0xd53b_d042, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[2], out.tpidr_el0), (0x1234, ctx.x[1], ctx.x[1]));
+}
