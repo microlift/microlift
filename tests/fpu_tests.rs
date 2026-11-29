@@ -1214,3 +1214,23 @@ fn fptan_pushes_the_exceptional_result_into_both_stack_slots() {
         assert_eq!(out.fpr[7], expected);
     }
 }
+
+#[test]
+fn exact_x87_cancellation_produces_negative_zero_under_round_down() {
+    let one = 1 << 63;
+    for rc in 0..4 {
+        for (op, a, b) in [
+            (0xc1, [one, 0x3fff], [one, 0xbfff]),
+            (0xe1, [one, 0xbfff], [one, 0xbfff]),
+            (0xe9, [0, 0], [0, 0]),
+        ] {
+            let mut ctx = RegisterContext::default();
+            ctx.fpu_tag = 3;
+            ctx.fpu_cw |= rc << 10;
+            ctx.fpr[0] = a;
+            ctx.fpr[1] = b;
+            let out = run_test(&[0xd8, op, 0xc3], ctx);
+            assert_eq!(out.fpr[0], [0, if rc == 1 { 0x8000 } else { 0 }]);
+        }
+    }
+}

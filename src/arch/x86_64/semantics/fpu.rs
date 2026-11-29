@@ -763,6 +763,26 @@ impl<'a> Lifter<'a> {
             FpuOp::Divr => (F80Kernel::Div, [sm, sse, dm, dse]),
         };
         let (rm, rse) = self.f80_value_kernel(kernel, &args);
+        let rse = if matches!(op, FpuOp::Add | FpuOp::Sub | FpuOp::Subr) {
+            let signs = self.builder.ins().bxor(dse, sse);
+            let signs = self.builder.ins().band_imm_u(signs, 0x8000);
+            let cancel = if matches!(op, FpuOp::Add) {
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, signs, 0)
+            } else {
+                self.builder.ins().icmp_imm_s(IntCC::Equal, signs, 0)
+            };
+            let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, rm, 0);
+            let cancel = self.builder.ins().band(cancel, zero);
+            let ctx = self.fpu_ctx_ptr();
+            let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+            let rc = self.builder.ins().band_imm_u(cw, 0xc00);
+            let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
+            let neg_zero = self.builder.ins().band(cancel, down);
+            let sign = self.builder.ins().iconst(types::I32, 0x8000);
+            self.builder.ins().select(neg_zero, sign, rse)
+        } else {
+            rse
+        };
         self.fpu_write_st_raw(dst_idx, rm, rse);
         if pop {
             self.fpu_pop();
