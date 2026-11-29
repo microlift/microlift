@@ -571,3 +571,14 @@ fn user_thread_pointer_is_readable_and_writable() {
     let out = run(&[0xd53b_d040, 0xd51b_d041, 0xd53b_d042, 0xd65f_03c0], ctx);
     assert_eq!((out.x[0], out.x[2], out.tpidr_el0), (0x1234, ctx.x[1], ctx.x[1]));
 }
+
+#[test]
+fn system_register_writes_preserve_high_gprs_and_xzr() {
+    use yaxpeax_arm::armv8::a64::{Operand, SizeCode};
+    for rt in 0..32 {
+        let word = 0xd51b_d040u32 | rt; // msr tpidr_el0, Xt
+        let inst = decode_one(&word.to_le_bytes(), 0).unwrap();
+        assert!(inst.valid);
+        assert_eq!(inst.inst.operands[1], Operand::Register(SizeCode::X, rt as u16));
+    }
+}

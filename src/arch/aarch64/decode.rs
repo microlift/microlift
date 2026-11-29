@@ -180,6 +180,10 @@ fn correct_instruction(word: u32, inst: &mut RawInst) {
         }
     }
     match (inst.opcode, inst.operands) {
+        (Opcode::MSR, [Operand::SystemReg(_), _, ..]) => {
+            // yaxpeax 0.4 truncated Rt to four bits in the register form.
+            inst.operands[1] = Operand::Register(SizeCode::X, (word & 31) as u16);
+        }
         (Opcode::AUTIASPPC | Opcode::AUTIBSPPC | Opcode::RETAASPPC | Opcode::RETABSPPC, _) => {
             let imm16 = (word >> 5) & 0xffff;
             inst.operands[0] = Operand::PCOffset(-4 * i64::from(imm16));
