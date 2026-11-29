@@ -491,3 +491,13 @@ fn scalar_pairwise_half_reductions_reject_reserved_size() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn scalar_bfcvt_converts_single_to_bfloat16() {
+    use yaxpeax_arm::armv8::a64::{Opcode, Operand::SIMDRegister, SIMDSizeCode::{H, S}};
+    let inst = decode_one(&0x1e63_4056u32.to_le_bytes(), 0).unwrap();
+    assert!(inst.valid);
+    assert_eq!(inst.inst.opcode, Opcode::BFCVT);
+    assert_eq!(inst.inst.operands[..2], [SIMDRegister(H, 22), SIMDRegister(S, 2)]);
+    assert!(!valid(0x1ee3_4056));
+}

@@ -57,6 +57,7 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::BFCVT, _) => word & 0xffff_fc00 == 0x1e63_4000,
         (Opcode::FADDP | Opcode::FMAXP | Opcode::FMINP | Opcode::FMAXNMP | Opcode::FMINNMP,
          [Operand::SIMDRegister(SIMDSizeCode::H, _), ..]) => word & (1 << 22) == 0,
         (Opcode::SQRDMLSH, [Operand::SIMDRegister(..), _, Operand::SIMDRegisterElementsLane(..), _])
@@ -223,6 +224,20 @@ fn vector_fp16_long(word: u32) -> Option<RawInst> {
     })
 }
 
+fn decode_missing(word: u32) -> Option<RawInst> {
+    if word & 0xffff_fc00 == 0x1e63_4000 {
+        return Some(RawInst {
+            opcode: Opcode::BFCVT,
+            operands: [
+                Operand::SIMDRegister(SIMDSizeCode::H, (word & 31) as u16),
+                Operand::SIMDRegister(SIMDSizeCode::S, ((word >> 5) & 31) as u16),
+                Operand::Nothing, Operand::Nothing,
+            ],
+        });
+    }
+    vector_fp16_long(word)
+}
+
 pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
     let decoder = InstDecoder::default();
     let mut out = Vec::new();
@@ -232,7 +247,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
         let cur_ip = ip.wrapping_add(offset as u64);
         let mut reader = U8Reader::new(word);
         let bits = u32::from_le_bytes(word.try_into().unwrap());
-        match decoder.decode(&mut reader).ok().or_else(|| vector_fp16_long(bits)) {
+        match decoder.decode(&mut reader).ok().or_else(|| decode_missing(bits)) {
             Some(mut inst) => {
                 correct_instruction(bits, &mut inst);
                 out.push(A64Instr {
