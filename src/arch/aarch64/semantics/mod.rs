@@ -73,6 +73,7 @@ impl<'a> Lifter64<'a> {
             Opcode::LSRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::LSR),
             Opcode::ASRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ASR),
             Opcode::RORV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ROR),
+            Opcode::CLS => self.handle_bit_unary(op0, op1, BitUnary::Cls),
             Opcode::CLZ => self.handle_bit_unary(op0, op1, BitUnary::Clz),
             Opcode::RBIT => self.handle_bit_unary(op0, op1, BitUnary::Rbit),
             Opcode::REV => self.handle_bit_unary(op0, op1, BitUnary::Rev),
@@ -604,6 +605,7 @@ impl<'a> Lifter64<'a> {
         let ty = size_ty(sz);
         let a = self.read_source(op1, ty)?;
         let result = match kind {
+            BitUnary::Cls => self.builder.ins().cls(a),
             BitUnary::Clz => self.builder.ins().clz(a),
             BitUnary::Rbit => self.builder.ins().bitrev(a),
             BitUnary::Rev => self.builder.ins().bswap(a),
@@ -1010,6 +1012,8 @@ enum CsVariant {
 /// Single-source bit-manipulation unary ops.
 #[derive(Clone, Copy)]
 enum BitUnary {
+    /// Count redundant leading sign bits.
+    Cls,
     /// Count leading zeros (CLZ).
     Clz,
     /// Reverse bit order (RBIT).

@@ -759,3 +759,13 @@ fn privileged_calls_and_debug_state_changes_terminate_guest_blocks() {
         assert_eq!(control_flow(&inst).kind, ControlFlowKind::Invalid);
     }
 }
+
+#[test]
+fn cls_excludes_the_sign_bit_and_uses_the_requested_width() {
+    for (input, w, x) in [(0, 31, 63), (u64::MAX, 31, 63), (0x8000_0000, 0, 31)] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = input;
+        let out = run(&[0x5ac0_1420, 0xdac0_1422, 0xd65f_03c0], ctx);
+        assert_eq!((out.x[0], out.x[2]), (w, x));
+    }
+}
