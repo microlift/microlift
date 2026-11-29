@@ -697,10 +697,7 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// PUSHF/PUSHFQ - push RFLAGS built from the tracked flags; untracked bits read 0 except bit 1 (always set).
-    pub(super) fn handle_pushf(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let step = instruction.stack_pointer_increment();
-        let ty = size_to_type((-step) as usize);
+    pub(super) fn packed_rflags(&mut self, ty: Type) -> Value {
         // Bit 1 of RFLAGS is reserved and always reads as 1.
         let mut rflags = self.builder.ins().iconst(ty, 0x2);
         for (flag, bit) in RFLAGS_FLAG_BITS {
@@ -710,6 +707,14 @@ impl<'a> Lifter<'a> {
             let positioned = self.builder.ins().ishl_imm_u(one_bit, bit as i64);
             rflags = self.builder.ins().bor(rflags, positioned);
         }
+        rflags
+    }
+
+    /// PUSHF/PUSHFQ - push RFLAGS built from the tracked flags; untracked bits read 0 except bit 1 (always set).
+    pub(super) fn handle_pushf(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let step = instruction.stack_pointer_increment();
+        let ty = size_to_type((-step) as usize);
+        let rflags = self.packed_rflags(ty);
 
         let rsp = self.get_reg_val(Register::RSP)?;
         let new_rsp = self.builder.ins().iadd_imm_s(rsp, i64::from(step));
