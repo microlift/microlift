@@ -760,6 +760,29 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    pub(super) fn handle_fbld(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let ptr = self.get_mem_ptr(instruction, 0)?;
+        let mut magnitude = self.builder.ins().iconst(types::I64, 0);
+        for byte in (0..9).rev() {
+            let pair = self.builder.ins().load(types::I8, self.guest_flags, ptr, byte);
+            let pair = self.builder.ins().uextend(types::I64, pair);
+            let tens = self.builder.ins().ushr_imm_u(pair, 4);
+            let units = self.builder.ins().band_imm_u(pair, 15);
+            let tens = self.builder.ins().imul_imm_s(tens, 10);
+            let pair = self.builder.ins().iadd(tens, units);
+            magnitude = self.builder.ins().imul_imm_s(magnitude, 100);
+            magnitude = self.builder.ins().iadd(magnitude, pair);
+        }
+        let sign = self.builder.ins().load(types::I8, self.guest_flags, ptr, 9);
+        let sign = self.builder.ins().band_imm_u(sign, 0x80);
+        let sign = self.builder.ins().uextend(types::I32, sign);
+        let sign = self.builder.ins().ishl_imm_u(sign, 8);
+        let (mant, exp) = self.i64_to_f80(magnitude);
+        let se = self.builder.ins().bor(exp, sign);
+        self.fpu_push_raw(mant, se);
+        Ok(())
+    }
+
     /// FILD - convert an integer in memory to 80-bit and push it (exact).
     pub(super) fn handle_fild(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let (mant, se) = self.fpu_load_mem_int_f80(instruction, 0)?;

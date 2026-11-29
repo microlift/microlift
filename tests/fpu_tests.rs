@@ -2045,3 +2045,21 @@ fn frstor_maps_each_saved_register_relative_to_the_restored_top() {
         }
     }
 }
+
+#[test]
+fn fbld_reads_all_eighteen_digits_and_preserves_the_sign_of_packed_zero() {
+    for zero in [false, true] {
+        let mut packed = if zero { [0u8; 10] } else { [0x99; 10] };
+        packed[9] = 0xff;
+        let mut c = stack_context(0, true);
+        c.rax = packed.as_ptr() as u64;
+        let out = run_test(&[0xdf, 0x20, 0xc3], c);
+        let wanted = if zero {
+            [0, 0x8000]
+        } else {
+            [999_999_999_999_999_999 << 4, 0xc03a]
+        };
+        assert_eq!(out.fpr[7], wanted);
+        assert_eq!(out.fpu_tag, 0x80);
+    }
+}
