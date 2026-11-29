@@ -1163,3 +1163,17 @@ fn masked_ftz_discards_even_exact_subnormal_arithmetic_results() {
         }
     }
 }
+
+#[test]
+fn downward_exact_cancellation_has_a_negative_zero_result() {
+    for v in [false, true] {
+        let out = numeric_result(
+            &[0x66, 0x0f, 0x5c, 0xc1],
+            [2f64.to_bits(), 0],
+            [2f64.to_bits(), 1 << 63],
+            0x3f80,
+            v,
+        );
+        assert_eq!(out.xmm.0[0], [1 << 63, 0]);
+    }
+}

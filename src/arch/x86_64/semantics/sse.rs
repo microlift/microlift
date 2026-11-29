@@ -1370,6 +1370,23 @@ impl<'a> Lifter<'a> {
         if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
     }
 
+    fn fp_sum(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(r);
+        let term = if op == FpOp::Sub { self.builder.ins().fneg(b) } else { b };
+        let zero = self.fp_constant(ty, 0.0);
+        let is_zero = self.builder.ins().fcmp(FloatCC::Equal, r, zero);
+        let xor = self.builder.ins().bxor(a, term);
+        let opposite = self.builder.ins().bitcast(ty.as_int(), MemFlagsData::new(), xor);
+        let izero = self.lane_iconst(ty.as_int(), 0);
+        let opposite = self.builder.ins().icmp(IntCC::SignedLessThan, opposite, izero);
+        let cancel = self.builder.ins().band(is_zero, opposite);
+        let minus_zero = self.fp_constant(ty, -0.0);
+        let floor = self.fp_choose(cancel, minus_zero, r);
+        let rc = self.mxcsr_rc();
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        self.builder.ins().select(down, floor, r)
+    }
+
     /// Arithmetic on one lane or a whole vector, including SSE3 reductions.
     pub(super) fn fp_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
         let daz = self.mxcsr_daz();
@@ -1405,6 +1422,9 @@ impl<'a> Lifter<'a> {
             self.builder.ins().band_not(denormal, divzero)
         } else { denormal };
         self.mxcsr_raise(denormal, 2);
+        let r = if matches!(op, FpOp::Add | FpOp::Sub) {
+            self.fp_sum(op, a, b, r)
+        } else { r };
         let (_, subnormal) = self.fp_classes(r);
         let mxcsr = self.mxcsr_value();
         let mask = (1 << 15) | (1 << 11);
