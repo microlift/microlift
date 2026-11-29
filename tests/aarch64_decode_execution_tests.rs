@@ -415,3 +415,14 @@ fn floating_reductions_check_the_precision_selector() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn integer_reciprocal_estimates_are_word_vectors() {
+    for (bad, good) in [
+        (0x4ee1_c828, 0x4ea1_c828), // urecpe v8.4s, v1.4s
+        (0x6ee1_c828, 0x6ea1_c828), // ursqrte v8.4s, v1.4s
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
