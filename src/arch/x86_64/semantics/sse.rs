@@ -101,20 +101,7 @@ pub(super) enum RoundMode {
     Ceil,
     /// Toward zero.
     Trunc,
-}
-
-/// Decode `imm8[2:0]` of a `ROUND*` instruction.
-/// Bit 2 ("use MXCSR") resolves to nearest-even since no arithmetic consults MXCSR; bit 3 (precision exception) is unobservable.
-pub(super) fn round_mode(imm: u8) -> RoundMode {
-    if imm & 0b100 != 0 {
-        return RoundMode::Nearest;
-    }
-    match imm & 0b11 {
-        0b00 => RoundMode::Nearest,
-        0b01 => RoundMode::Floor,
-        0b10 => RoundMode::Ceil,
-        _ => RoundMode::Trunc,
-    }
+    Mxcsr(Value),
 }
 
 /// Apply `mode` to one float value; a free function like [`fp_sqrt_x86`].
@@ -124,6 +111,18 @@ pub(super) fn apply_round(b: &mut FunctionBuilder, mode: RoundMode, x: Value) ->
         RoundMode::Floor => b.ins().floor(x),
         RoundMode::Ceil => b.ins().ceil(x),
         RoundMode::Trunc => b.ins().trunc(x),
+        RoundMode::Mxcsr(rc) => {
+            let nearest = b.ins().nearest(x);
+            let floor = b.ins().floor(x);
+            let ceil = b.ins().ceil(x);
+            let trunc = b.ins().trunc(x);
+            let low = b.ins().band_imm_u(rc, 1);
+            let odd = b.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+            let upper = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, rc, 2);
+            let lower_pair = b.ins().select(odd, floor, nearest);
+            let upper_pair = b.ins().select(odd, trunc, ceil);
+            b.ins().select(upper, upper_pair, lower_pair)
+        }
     }
 }
 
@@ -304,6 +303,25 @@ impl PackedIntOp {
 }
 
 impl<'a> Lifter<'a> {
+    pub(super) fn mxcsr_round_mode(&mut self) -> RoundMode {
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        let mxcsr = self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32);
+        let bits = self.builder.ins().ushr_imm_u(mxcsr, 13);
+        RoundMode::Mxcsr(self.builder.ins().band_imm_u(bits, 3))
+    }
+
+    fn round_mode(&mut self, imm: u8) -> RoundMode {
+        if imm & 4 != 0 {
+            return self.mxcsr_round_mode();
+        }
+        match imm & 3 {
+            0 => RoundMode::Nearest,
+            1 => RoundMode::Floor,
+            2 => RoundMode::Ceil,
+            _ => RoundMode::Trunc,
+        }
+    }
+
     /// Load a 128-bit XMM source as a `(lo, hi)` pair: XMM register, GPR (zero-extended into lo, hi = 0) or memory (two 8-byte loads).
     pub(super) fn read_xmm_src(
         &mut self,
@@ -2509,7 +2527,7 @@ impl<'a> Lifter<'a> {
     /// scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
-        let mode = round_mode(instruction.immediate8());
+        let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
         let x = self
             .builder
@@ -2527,7 +2545,7 @@ impl<'a> Lifter<'a> {
     /// ROUNDSS - see [`Self::handle_roundsd`]; bits[127:32] are preserved.
     pub(super) fn handle_roundss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundss")?;
-        let mode = round_mode(instruction.immediate8());
+        let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "roundss")?;
         let x = self
             .builder
@@ -2544,7 +2562,7 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPD - both 64-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundpd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let mode = round_mode(instruction.immediate8());
+        let mode = self.round_mode(instruction.immediate8());
         if self.try_packed_round_spec(instruction, "roundpd", false, mode)? {
             return Ok(());
         }
@@ -2560,7 +2578,7 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPS - all four 32-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundps(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let mode = round_mode(instruction.immediate8());
+        let mode = self.round_mode(instruction.immediate8());
         if self.try_packed_round_spec(instruction, "roundps", true, mode)? {
             return Ok(());
         }

@@ -497,3 +497,30 @@ mod unicorn {
         agree(&code, &CpuState::zeroed());
     }
 }
+
+#[test]
+fn roundpd_reads_live_mxcsr_only_when_requested() {
+    // LDMXCSR [rsi], ROUNDPD xmm0,xmm1,4, ROUNDPD xmm2,xmm1,2.
+    let code = [
+        0x0f, 0xae, 0x16, 0x66, 0x0f, 0x3a, 0x09, 0xc1, 4, 0x66, 0x0f, 0x3a, 0x09, 0xd1, 2, 0xc3,
+    ];
+    for vector in [false, true] {
+        for (rc, expected) in [
+            (0, [2.0f64, -2.0]),
+            (1, [1.0, -2.0]),
+            (2, [2.0, -1.0]),
+            (3, [1.0, -1.0]),
+        ] {
+            let csr = 0x1f80u32 | rc << 13;
+            let out = LiftTest::new(&code)
+                .with_config(|c| c.use_vector_xmm = vector)
+                .reg(|c| {
+                    c.rsi = &csr as *const u32 as u64;
+                    c.xmm.0[1] = [1.5f64.to_bits(), (-1.5f64).to_bits()];
+                })
+                .run();
+            assert_eq!(out.ctx.xmm.0[0], expected.map(f64::to_bits));
+            assert_eq!(out.ctx.xmm.0[2], [2.0f64.to_bits(), (-1.0f64).to_bits()]);
+        }
+    }
+}
