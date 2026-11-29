@@ -110,6 +110,13 @@ impl<'a> Lifter64<'a> {
                 self.block_terminated = true;
                 Ok(())
             }
+            // The pinned decoder represents CFINV as an MSR immediate.
+            Opcode::MSR if (op0, op1) == (Operand::PstateField(0), Operand::Imm16(0)) => {
+                let carry = self.get_flag(Nzcv::C);
+                let inverted = self.builder.ins().bxor_imm_u(carry, 1);
+                self.set_flag(Nzcv::C, inverted);
+                Ok(())
+            }
             Opcode::MRS if op1 == Operand::SystemReg(0x5a10) => {
                 let mut value = self.builder.ins().iconst(types::I64, 0);
                 for (shift, flag) in (28..=31).rev().zip(FLAG_ORDER) {

@@ -605,3 +605,13 @@ fn nzcv_system_register_only_transfers_the_four_architectural_flag_bits() {
     assert_eq!((out.x[0], out.x[2]), (0xa000_0000, 0x5000_0000));
     assert_eq!((out.n, out.z, out.c, out.vf), (0, 1, 0, 1));
 }
+
+#[test]
+fn cfinv_inverts_only_carry() {
+    for c in [0, 1] {
+        let mut ctx = Aarch64RegisterContext::default();
+        (ctx.n, ctx.z, ctx.c, ctx.vf) = (1, 0, c, 1);
+        let out = run(&[0xd500_401f, 0xd65f_03c0], ctx);
+        assert_eq!((out.n, out.z, out.c, out.vf), (1, 0, c ^ 1, 1));
+    }
+}
