@@ -382,3 +382,14 @@ fn round_to_odd_narrows_doubles_to_singles() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn fixed_width_scalar_rounding_requires_single_or_double_precision() {
+    for (bad, good) in [
+        (0x1ee8_41b7, 0x1e68_41b7), // frint32z d23, d13
+        (0x1ee9_c120, 0x1e69_c120), // frint64x d0, d9
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

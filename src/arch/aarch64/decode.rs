@@ -57,6 +57,8 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::FRINT32Z | Opcode::FRINT32X | Opcode::FRINT64Z | Opcode::FRINT64X,
+         [Operand::SIMDRegister(SIMDSizeCode::H, _), ..]) => false,
         (Opcode::FCVTXN | Opcode::FCVTXN2, _) => word & (1 << 22) != 0,
         (Opcode::PMUL, _) => (word >> 22) & 3 == 0,
         (Opcode::SHA512H | Opcode::SHA512H2 | Opcode::SHA512SU1 | Opcode::RAX1 |
