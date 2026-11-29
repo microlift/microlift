@@ -582,3 +582,15 @@ fn system_register_writes_preserve_high_gprs_and_xzr() {
         assert_eq!(inst.inst.operands[1], Operand::Register(SizeCode::X, rt as u16));
     }
 }
+
+#[test]
+fn direct_branch_with_link_calls_locally_and_exits_to_an_external_callee() {
+    use microlift::core::exit::{ExitReason, TransferKind};
+    // bl +8; brk #0; add x0,x0,#1; ret
+    let out = run(&[0x9400_0002, 0xd420_0000, 0x9100_0400, 0xd65f_03c0], Default::default());
+    assert_eq!((out.x[0], out.x[30], out.pc), (1, 0x1004, 0x1004));
+    assert_eq!(out.exit_reason, ExitReason::Breakpoint as u32);
+    let out = run(&[0x9400_0400], Default::default()); // bl +0x1000
+    assert_eq!((out.x[30], out.pc, out.imported_function_va), (0x1004, 0x2000, 0x2000));
+    assert_eq!((out.exit_reason, out.exit_code), (ExitReason::UnknownJump as u32, TransferKind::DirectCall as u32));
+}

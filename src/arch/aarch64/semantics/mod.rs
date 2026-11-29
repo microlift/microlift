@@ -765,7 +765,7 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    /// `BL label`: direct call. Analysis mode emits a `call` to an external callee; execution mode is unimplemented.
+    /// Direct guest call. X30 holds the rebased address after BL.
     fn handle_bl(&mut self, instr: &A64Instr) -> crate::Result<()> {
         if self.config.analysis_mode {
             let target = self.branch_target(instr)?;
@@ -774,9 +774,25 @@ impl<'a> Lifter64<'a> {
             self.block_terminated = false;
             return Ok(());
         }
-        Err(MicroliftError::UnsupportedInstruction {
-            mnemonic: "bl".into(),
-        })
+        let target = self.branch_target(instr)?;
+        // Host bridge and fast-import ABIs are implemented by the x86 frontend.
+        if self.is_import(target) {
+            return Err(MicroliftError::UnsupportedInstruction { mnemonic: "bl-import".into() });
+        }
+        self.get_block(self.current_ip);
+        let ret = self.runtime_current_ip();
+        self.write_reg_val(30, false, types::I64, ret);
+        if self.in_region(target) {
+            return self.handle_b(instr, TransferKind::DirectCall);
+        }
+        let callee = self.runtime_addr(target);
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        self.ctx_store(callee, ctx, Aarch64::imported_function_va_offset());
+        self.sync_to_context(Some(callee), ExitReason::UnknownJump)?;
+        self.write_exit_code(TransferKind::DirectCall as u32);
+        self.emit_static_exit(target, Some(callee), crate::core::link::LinkSiteKind::StaticEdge);
+        self.block_terminated = true;
+        Ok(())
     }
 
     /// `BLR Rn`: sets X30 to the return address and exits with [`ExitReason::IndirectCall`].
