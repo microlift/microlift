@@ -211,7 +211,7 @@ pub struct CacheStats {
 impl CacheStats {
     /// Fraction of lookups that missed; `None` with no lookups.
     pub fn miss_rate(&self) -> Option<f64> {
-        (self.lookups > 0).then(|| (self.lookups - self.hits) as f64 / self.lookups as f64)
+        (self.lookups > 0).then(|| self.lookups.saturating_sub(self.hits) as f64 / self.lookups as f64)
     }
 }
 

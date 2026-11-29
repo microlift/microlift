@@ -462,3 +462,10 @@ fn harness_translations_publish_points_and_link_sites_in_runtime_coordinates() {
         assert_eq!(t.image_base, DEFAULT_LIFT_BASE + 0x8000);
     }
 }
+
+#[test]
+fn extra_miss_rate_handles_a_hit_recorded_after_the_lookup_snapshot() {
+    use microlift::runtime::CacheStats;
+    let stats = CacheStats { lookups: 9, hits: 10, ..Default::default() };
+    assert_eq!(stats.miss_rate(), Some(0.0));
+}
