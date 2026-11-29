@@ -360,3 +360,14 @@ fn sha512_and_sm_hash_ops_match_their_fixed_encoding_fields() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn pmul_accepts_only_byte_elements() {
+    for (bad, good) in [
+        (0x2e62_9c20, 0x2e22_9c20), // pmul v0.8b, v1.8b, v2.8b
+        (0x6ea2_9c20, 0x6e22_9c20), // pmul v0.16b, v1.16b, v2.16b
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
