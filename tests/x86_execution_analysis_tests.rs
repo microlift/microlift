@@ -60,3 +60,17 @@ fn far_memory_transfers_are_not_near_calls_or_jumps() {
         assert!(lift_to_code::<X86_64>(&bytes, 0x1000, config).is_ok());
     }
 }
+
+#[test]
+fn iret_and_system_returns_end_the_interpreter_run() {
+    use microlift::arch::{
+        ControlFlowKind,
+        x86_64::decode::{control_flow, decode_one},
+    };
+    for code in [&[0x48, 0xcf][..], &[0x48, 0x0f, 0x07], &[0x48, 0x0f, 0x35]] {
+        assert_eq!(
+            control_flow(&decode_one(code, 0).unwrap()).kind,
+            ControlFlowKind::Ret
+        );
+    }
+}

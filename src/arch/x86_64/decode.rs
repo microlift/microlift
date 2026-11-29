@@ -81,6 +81,7 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
             }
         }
         Mnemonic::Ret | Mnemonic::Retf => ControlFlow::ret(),
+        _ if instruction.flow_control() == iced_x86::FlowControl::Return => ControlFlow::ret(),
         _ => ControlFlow::fallthrough(),
     }
 }
