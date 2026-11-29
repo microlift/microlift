@@ -76,6 +76,8 @@ impl<'a> Lifter64<'a> {
             Opcode::CLS => self.handle_bit_unary(op0, op1, BitUnary::Cls),
             Opcode::CLZ => self.handle_bit_unary(op0, op1, BitUnary::Clz),
             Opcode::RBIT => self.handle_bit_unary(op0, op1, BitUnary::Rbit),
+            Opcode::REV16 => self.handle_bit_unary(op0, op1, BitUnary::Rev16),
+            Opcode::REV32 => self.handle_bit_unary(op0, op1, BitUnary::Rev32),
             Opcode::REV => self.handle_bit_unary(op0, op1, BitUnary::Rev),
             Opcode::ADRP => self.handle_adrp(instr, op0),
             Opcode::ADR => self.handle_adr(instr, op0),
@@ -608,6 +610,18 @@ impl<'a> Lifter64<'a> {
             BitUnary::Cls => self.builder.ins().cls(a),
             BitUnary::Clz => self.builder.ins().clz(a),
             BitUnary::Rbit => self.builder.ins().bitrev(a),
+            BitUnary::Rev16 => {
+                let mask = if ty == types::I64 { 0x00ff_00ff_00ff_00ff } else { 0x00ff_00ff };
+                let low = self.builder.ins().band_imm_u(a, mask);
+                let low = self.builder.ins().ishl_imm_u(low, 8);
+                let high = self.builder.ins().ushr_imm_u(a, 8);
+                let high = self.builder.ins().band_imm_u(high, mask);
+                self.builder.ins().bor(low, high)
+            }
+            BitUnary::Rev32 => {
+                let swapped = self.builder.ins().bswap(a);
+                self.builder.ins().rotr_imm_u(swapped, 32)
+            }
             BitUnary::Rev => self.builder.ins().bswap(a),
         };
         self.write_reg_val(d, false, ty, result);
@@ -1018,6 +1032,8 @@ enum BitUnary {
     Clz,
     /// Reverse bit order (RBIT).
     Rbit,
+    Rev16,
+    Rev32,
     /// Reverse byte order (REV).
     Rev,
 }

@@ -769,3 +769,13 @@ fn cls_excludes_the_sign_bit_and_uses_the_requested_width() {
         assert_eq!((out.x[0], out.x[2]), (w, x));
     }
 }
+
+#[test]
+fn rev16_and_rev32_preserve_the_order_of_reversal_groups() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0x0123_4567_89ab_cdef;
+    let out = run(&[0xdac0_0420, 0xdac0_0822, 0x5ac0_0423, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], 0x2301_6745_ab89_efcd);
+    assert_eq!(out.x[2], 0x6745_2301_efcd_ab89);
+    assert_eq!(out.x[3], 0xab89_efcd);
+}
