@@ -659,3 +659,16 @@ fn daz_applies_before_directed_float_to_integer_conversion() {
         }
     }
 }
+
+#[test]
+fn width_conversions_consume_signed_zero_for_daz_inputs() {
+    for v in [false, true] {
+        let mut ctx = RegisterContext::default();
+        ctx.mxcsr |= 1 << 6 | 2 << 13;
+        ctx.xmm.0[1] = [0x8000000100000001, 0];
+        ctx.xmm.0[3] = [1, 1 << 63 | 1];
+        let out = sse_result(&[0x0f, 0x5a, 0xc1, 0x66, 0x0f, 0x5a, 0xd3, 0xc3], ctx, v);
+        assert_eq!(out.xmm.0[0], [0, 1 << 63]);
+        assert_eq!(out.xmm.0[2], [1 << 63, 0]);
+    }
+}

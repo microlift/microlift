@@ -2770,15 +2770,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtss2sd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtss2sd")?;
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "cvtss2sd")?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = self.builder.ins().fpromote(types::F64, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), r);
+        let bits = self.f32_bits_to_f64_bits(src_bits);
         self.set_xmm_lo(dst_idx, bits);
         Ok(())
     }
@@ -2905,6 +2897,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), bits);
+        let x = self.fp_operand(x);
         let r = self.builder.ins().fdemote(types::F32, x);
         let rounded = self.builder.ins().fpromote(types::F64, r);
         let rounded = self.builder.ins().fabs(rounded);
@@ -2922,6 +2915,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), bits);
+        let x = self.fp_operand(x);
         let r = self.builder.ins().fpromote(types::F64, x);
         self.builder
             .ins()
@@ -2991,6 +2985,7 @@ impl<'a> Lifter<'a> {
         if self.vec_mode() {
             let src = self.read_low_qword_src_vec(instruction, "cvtps2pd")?;
             let x = self.vec_bitcast(src, types::F32X4);
+            let x = self.fp_operand(x);
             let f = self.builder.ins().fvpromote_low(x);
             let r = self.vec_bitcast(f, types::I64X2);
             self.set_xmm_vec(dst_idx, r);
