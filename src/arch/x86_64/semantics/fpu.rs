@@ -1977,6 +1977,11 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fldenv(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let wide = Self::fpu_env_is_32bit(instruction, "fldenv")?;
         let ptr = self.get_mem_ptr(instruction, 0)?;
+        self.fpu_load_environment(ptr, wide);
+        Ok(())
+    }
+
+    fn fpu_load_environment(&mut self, ptr: Value, wide: bool) {
         let stride = if wide { 4 } else { 2 };
 
         let cw = self
@@ -2008,6 +2013,22 @@ impl<'a> Lifter<'a> {
         let tw32 = self.builder.ins().uextend(types::I32, tw);
         let abridged = self.fpu_collapse_tag_word(tw32);
         self.fpu_store_tag(abridged);
+    }
+
+    pub(super) fn handle_frstor(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let wide = Self::fpu_env_is_32bit(instruction, "frstor")?;
+        let ptr = self.get_mem_ptr(instruction, 0)?;
+        // Read the complete register image before committing the environment.
+        let registers: [F80; 8] = std::array::from_fn(|i| {
+            let off = (if wide { 28 } else { 14 }) + 10 * i as i32;
+            let mant = self.builder.ins().load(types::I64, self.guest_flags, ptr, off);
+            let se = self.builder.ins().load(types::I16, self.guest_flags, ptr, off + 8);
+            (mant, self.builder.ins().uextend(types::I32, se))
+        });
+        self.fpu_load_environment(ptr, wide);
+        for (i, (mant, se)) in registers.into_iter().enumerate() {
+            self.fpu_write_st_raw(i as u32, mant, se);
+        }
         Ok(())
     }
 

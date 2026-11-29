@@ -2016,3 +2016,32 @@ fn fnsave_writes_logical_slots_at_both_widths_then_resets_the_fpu() {
         );
     }
 }
+
+#[test]
+fn frstor_maps_each_saved_register_relative_to_the_restored_top() {
+    for narrow in [true, false] {
+        let mut image = [0u8; 108];
+        let stride = if narrow { 2 } else { 4 };
+        image[..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        image[stride..stride + 2].copy_from_slice(&(6u16 << 11).to_le_bytes());
+        image[2 * stride..2 * stride + 2].copy_from_slice(&0x3333u16.to_le_bytes());
+        let start = 7 * stride;
+        for i in 0..8 {
+            let j = start + 10 * i;
+            image[j..j + 8].copy_from_slice(&((1u64 << 63) + i as u64).to_le_bytes());
+            image[j + 8..j + 10].copy_from_slice(&0x3fffu16.to_le_bytes());
+        }
+        let mut c = stack_context(0, true);
+        c.rax = image.as_ptr() as u64;
+        let op = if narrow {
+            &[0x66, 0xdd, 0x20, 0xc3][..]
+        } else {
+            &[0xdd, 0x20, 0xc3][..]
+        };
+        let out = run_test(op, c);
+        assert_eq!((out.fpu_top, out.fpu_tag), (6, 0xaa));
+        for i in 0..8 {
+            assert_eq!(out.fpr[(6 + i) % 8], [(1 << 63) + i as u64, 0x3fff]);
+        }
+    }
+}
