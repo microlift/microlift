@@ -404,3 +404,14 @@ fn doubling_long_multiplies_accept_halfword_or_word_inputs() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn floating_reductions_check_the_precision_selector() {
+    for (bad, good) in [
+        (0x0ef0_c873, 0x0eb0_c873), // fminnmv h19, v3.4h
+        (0x4ef0_f820, 0x4eb0_f820), // fminv h0, v1.8h
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
