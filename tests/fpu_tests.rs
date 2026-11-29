@@ -1872,3 +1872,20 @@ fn trig_unmasked_denormals_preserve_all_stack_registers() {
         assert_eq!((out.fpu_tag, out.fpu_top, out.fpr), (1, 0, c.fpr));
     }
 }
+
+#[test]
+fn finite_nonzero_in_range_trig_results_report_precision() {
+    for op in [0xfe, 0xff, 0xfb, 0xf2] {
+        for (m, e, want) in [
+            (0, 0, false),
+            (1 << 63, 0x3fff, true),
+            (1 << 63, 0x403e, false),
+            (1 << 63, 0x7fff, false),
+        ] {
+            let mut c = stack_context(1, true);
+            c.fpr[0] = [m, e];
+            let out = run_test(&[0xd9, op, 0xc3], c);
+            assert_eq!(out.fpu_sw & 32 != 0, want);
+        }
+    }
+}

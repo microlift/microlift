@@ -1198,7 +1198,15 @@ impl<'a> Lifter<'a> {
         let blocked_de = self.fpu_exception(denormal, 2);
         let blocked = self.fpu_exception(invalid, 1);
         let blocked = self.builder.ins().bor(blocked, blocked_de);
-        self.fpu_begin_result(blocked)
+        let done = self.fpu_begin_result(blocked);
+        let range_error = self.fpu_trig_out_of_range(value.0, value.1);
+        let unavailable = self.builder.ins().bor(special, unsupported);
+        let unavailable = self.builder.ins().bor(unavailable, range_error);
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, value.0, 0);
+        let computed = self.builder.ins().band_not(available, unavailable);
+        let inexact = self.builder.ins().band(nonzero, computed);
+        self.fpu_exception(inexact, 1 << 5);
+        done
     }
 
     /// One call into the shared sin/cos kernel; `phase` is [`softfloat::TRIG_PHASE_SIN`] or [`softfloat::TRIG_PHASE_COS`].
