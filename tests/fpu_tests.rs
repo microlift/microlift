@@ -1742,3 +1742,18 @@ fn integer_memory_arithmetic_uses_the_signed_source_and_reverse_operand_order() 
         }
     }
 }
+
+#[test]
+fn integer_memory_compare_uses_full_signed_precision_before_the_optional_pop() {
+    let value = -32769i32;
+    for (op, lt) in [(0xda, false), (0xde, true)] {
+        for p in [0u8, 1] {
+            let mut c = stack_context(1, true);
+            set_phys(&mut c, 0, -1.0);
+            c.rax = (&value as *const i32) as u64;
+            let out = run_test(&[op, 0x10 + (p << 3), 0xc3], c);
+            assert_eq!(out.fpu_sw & 0x4500, if lt { 0x100 } else { 0 });
+            assert_eq!(out.fpu_top, p as u16);
+        }
+    }
+}
