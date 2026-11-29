@@ -1153,3 +1153,14 @@ fn interval_arithmetic_handles_signed_wrap() {
     let all = Interval { min: i64::MIN, max: i64::MAX };
     assert_eq!(all.abstract_add(&all), Top);
 }
+
+#[test]
+fn data_after_an_invalid_instruction_is_unreachable() {
+    // 0x60 is an invalid opcode in long mode.
+    let instructions = decode_at(&[0x60, 0xb8, 42, 0, 0, 0, 0xff, 0xe0], 0x1000);
+    assert!(instructions[0].is_invalid());
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&instructions);
+    assert!(instructions.len() > 1);
+    assert!(!vsa.value_sets.contains_key(&instructions[1].ip()));
+}

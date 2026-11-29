@@ -482,10 +482,8 @@ impl ValueSetAnalyzer {
                 }
                 ControlFlowKind::Ret => {
                 }
-                // A `CALL` returns and an invalid encoding is left to the lifter; both keep the fallthrough.
-                ControlFlowKind::Fallthrough
-                | ControlFlowKind::Call { .. }
-                | ControlFlowKind::Invalid => {
+                ControlFlowKind::Invalid => {}
+                ControlFlowKind::Fallthrough | ControlFlowKind::Call { .. } => {
                     let next = if instructions.get(idx + 1).is_some_and(|i| i.ip() == next_ip) {
                         Some(idx + 1)
                     } else {
