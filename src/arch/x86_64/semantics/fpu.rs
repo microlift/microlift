@@ -924,6 +924,24 @@ impl<'a> Lifter<'a> {
             FpuOp::Div => (F80Kernel::Div, [dm, dse, sm, sse]),
             FpuOp::Divr => (F80Kernel::Div, [sm, sse, dm, dse]),
         };
+        let division = if kernel == F80Kernel::Div {
+            let num_exp = self.builder.ins().band_imm_u(args[1], 0x7fff);
+            let finite = self.builder.ins().icmp_imm_s(IntCC::NotEqual, num_exp, 0x7fff);
+            let nz = self.builder.ins().icmp_imm_s(IntCC::NotEqual, args[0], 0);
+            let valid = self.fpu_invalid_operand((args[0], args[1]));
+            let finite = self.builder.ins().band_not(finite, valid);
+            let numerator = self.builder.ins().band(finite, nz);
+            let de = self.builder.ins().band_imm_u(args[3], 0x7fff);
+            let ez = self.builder.ins().icmp_imm_s(IntCC::Equal, de, 0);
+            let mz = self.builder.ins().icmp_imm_s(IntCC::Equal, args[2], 0);
+            let zero = self.builder.ins().band(ez, mz);
+            let divzero = self.builder.ins().band(numerator, zero);
+            let divzero = self.builder.ins().band_not(divzero, empty);
+            let blocked = self.fpu_exception(divzero, 1 << 2);
+            Some(self.fpu_begin_result(blocked))
+        } else {
+            None
+        };
         let (rm, rse) = self.f80_value_kernel(kernel, &args);
         let rse = if matches!(op, FpuOp::Add | FpuOp::Sub | FpuOp::Subr) {
             let signs = self.builder.ins().bxor(dse, sse);
@@ -952,6 +970,7 @@ impl<'a> Lifter<'a> {
         if pop {
             self.fpu_pop();
         }
+        if let Some(end) = division { self.fpu_end_result(end); }
         self.fpu_end_result(done);
         Ok(())
     }

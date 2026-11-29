@@ -1517,3 +1517,24 @@ fn inexact_integer_stores_publish_rounding_direction_even_with_precision_unmaske
         }
     }
 }
+
+#[test]
+fn floating_division_by_zero_is_pending_or_returns_signed_infinity() {
+    for mask in [0, 4] {
+        let mut ctx = stack_context(3, true);
+        ctx.fpr[0] = [0, 0x8000];
+        ctx.fpr[1] = [1 << 63, 0x4000];
+        ctx.fpu_cw = (ctx.fpu_cw & !4) | mask;
+        let out = run_test(&[0xde, 0xf9, 0xc3], ctx); // fdivp st(1),st(0)
+        assert_eq!(out.fpu_sw & 0x8084, if mask == 0 { 0x8084 } else { 4 });
+        assert_eq!(out.fpu_top, u16::from(mask != 0));
+        assert_eq!(
+            out.fpr[1],
+            if mask == 0 {
+                ctx.fpr[1]
+            } else {
+                [1 << 63, 0xffff]
+            }
+        );
+    }
+}
