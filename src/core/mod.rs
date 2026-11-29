@@ -3209,12 +3209,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let mut switch = Switch::new();
             for offset in arms {
                 if let Some(&block) = self.blocks.get(&offset) {
-                    switch.set_entry(offset.into(), block);
                     // Report only addresses that make progress. Out-of-region targets (exit stubs) and the
                     // instruction cut by [`LifterConfig::region_tail_exit`] leave the PC unchanged, so a
                     // host would spin on them.
                     let in_region = self.in_region(offset);
                     let tail = self.runs_off_region(offset, decoded.get(&offset));
+                    if !self.config.strict_resume || (in_region && !tail) {
+                        switch.set_entry(offset.into(), block);
+                    }
                     if in_region && !tail {
                         self.emitted_resume_points.push(offset);
                     }

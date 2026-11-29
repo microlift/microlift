@@ -343,3 +343,15 @@ fn out_of_region_targets_are_not_reported_as_resume_points() {
         lifted.resume_points
     );
 }
+
+#[test]
+fn strict_dispatch_rejects_an_exit_stub_as_a_resume_point() {
+    let out = LiftTest::new(&[0xeb, 0x0e])
+        .resumption(microlift::core::VmResumptionPoints::All)
+        .with_config(|c| c.strict_resume = true)
+        .reg(|ctx| ctx.rip = BASE + 0x10)
+        .run();
+    assert_eq!(out.exit, ExitReason::UnknownJump);
+    assert_eq!(out.ctx.exit_code, TransferKind::NoResumePoint as u32);
+    assert_eq!(out.ctx.rip, BASE + 0x10);
+}
