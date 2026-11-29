@@ -1406,3 +1406,26 @@ fn paired_trigonometric_stack_faults_take_precedence_over_range_reduction() {
         }
     }
 }
+
+#[test]
+fn empty_comparisons_report_unordered_and_only_pop_when_masked() {
+    for (code, pops) in [
+        ([0xd8, 0xd9, 0xc3], true),
+        ([0xdf, 0xe9, 0xc3], true),
+        ([0xd9, 0xe4, 0xc3], false),
+    ] {
+        for masked in [false, true] {
+            let ctx = stack_context(0, masked);
+            let out = run_test(&code, ctx);
+            assert_eq!(out.fpu_top, u16::from(pops && masked));
+            assert_eq!(out.fpu_sw & 0x41, 0x41);
+            if masked {
+                if code[0] == 0xdf {
+                    assert_eq!((out.cf, out.zf, out.pf()), (1, 1, true));
+                } else {
+                    assert_eq!(out.fpu_sw & 0x4500, 0x4500);
+                }
+            }
+        }
+    }
+}

@@ -1125,7 +1125,11 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
         let b = self.fpu_cmp_src(instruction)?;
+        let empty = self.fpu_operands_empty(instruction);
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
+        let unord = self.builder.ins().bor(unord, empty);
 
         // C3 = ZF-like (equal or unordered), C2 = unordered, C0 = CF-like
         // (less-than or unordered); C1 is cleared.
@@ -1144,6 +1148,7 @@ impl<'a> Lifter<'a> {
         if pop {
             self.fpu_pop();
         }
+        self.fpu_end_result(done);
         Ok(())
     }
 
@@ -1155,7 +1160,11 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
         let b = self.fpu_cmp_src(instruction)?;
+        let empty = self.fpu_operands_empty(instruction);
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
+        let unord = self.builder.ins().bor(unord, empty);
 
         let zf = self.builder.ins().bor(eq, unord);
         let cf = self.builder.ins().bor(lt, unord);
@@ -1170,6 +1179,7 @@ impl<'a> Lifter<'a> {
         if pop {
             self.fpu_pop();
         }
+        self.fpu_end_result(done);
         Ok(())
     }
 
@@ -1178,7 +1188,11 @@ impl<'a> Lifter<'a> {
         let a = self.fpu_read_st_raw(0);
         let zero_mant = self.builder.ins().iconst(types::I64, 0);
         let zero_se = self.builder.ins().iconst(types::I32, 0);
+        let empty = self.fpu_empty(0);
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, (zero_mant, zero_se));
+        let unord = self.builder.ins().bor(unord, empty);
         let c3 = self.builder.ins().bor(eq, unord);
         let c0 = self.builder.ins().bor(lt, unord);
         let c3 = self.builder.ins().uextend(types::I32, c3);
@@ -1190,6 +1204,7 @@ impl<'a> Lifter<'a> {
         let cc = self.builder.ins().bor(c3, c2);
         let cc = self.builder.ins().bor(cc, c0);
         self.fpu_store_cc(cc);
+        self.fpu_end_result(done);
         Ok(())
     }
 
