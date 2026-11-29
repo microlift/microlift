@@ -609,9 +609,9 @@ impl ValueSetAnalyzer {
                     out.set(reg.full_register(), ValueSet::Top);
                 }
             }
-            Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Int3 if self.conservative => {
+            Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Int3 => {
                 // Software interrupt to an unanalysed handler (`int 0x80` returns in EAX):
-                // conservative mode clobbers every GPR; ABI-aware falls to the catch-all.
+                // neither the CALL nor the SYSCALL ABI describes its clobbers.
                 for &reg in ALL_GPRS {
                     out.set(reg, ValueSet::Top);
                 }

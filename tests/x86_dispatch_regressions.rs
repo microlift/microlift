@@ -15,3 +15,12 @@ fn system_entry_continuations_discard_stale_targets() {
         assert_eq!(jump_targets(&code), None);
     }
 }
+
+#[test]
+fn function_call_abi_does_not_preserve_gprs_across_int80() {
+    let mut pre = RegisterValueSet::new();
+    pre.set(Register::RAX, ValueSet::Constant(1));
+    let int = Decoder::new(64, &[0xcd, 0x80], DecoderOptions::NONE).decode();
+    let post = ValueSetAnalyzer::new().with_standard_abi().transfer(&pre, &int);
+    assert_eq!(post.get(Register::RAX), ValueSet::Top);
+}

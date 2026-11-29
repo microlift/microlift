@@ -133,9 +133,9 @@ fn cpuid_clobbers_output_registers() {
 }
 
 #[test]
-fn software_interrupt_clobbers_registers_in_conservative_mode() {
+fn software_interrupt_clobbers_registers_under_both_call_policies() {
     // mov rax, 0x3000 ; int 0x80 ; jmp rax
-    // `int 0x80` may return in RAX but iced reports no GP writes, so only conservative mode catches it.
+    // The interrupt handler may replace RAX even though INT itself has no decoded GPR write.
     let bytes = [
         0x48, 0xC7, 0xC0, 0x00, 0x30, 0x00, 0x00, // mov rax,0x3000  @0x1000
         0xCD, 0x80, // int 0x80        @0x1007
@@ -153,10 +153,10 @@ fn software_interrupt_clobbers_registers_in_conservative_mode() {
         "conservative mode must not carry rax across int 0x80"
     );
 
-    // ABI-aware trusts iced's empty write set and keeps the stale value, which is why conservative is default.
+    // A function-call ABI supplies no preservation guarantee for the interrupt handler.
     let mut precise = ValueSetAnalyzer::new().with_standard_abi();
     precise.analyze(&insts);
-    assert_eq!(precise.indirect_targets(jmp), Some(vec![0x3000]));
+    assert_eq!(precise.indirect_targets(jmp), None);
 }
 
 #[test]
