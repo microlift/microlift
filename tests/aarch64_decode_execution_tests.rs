@@ -280,3 +280,15 @@ fn vector_double_arithmetic_needs_two_lanes() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn four_register_crypto_ops_reject_an_unallocated_opcode_bit() {
+    for (bad, good) in [
+        (0xce16_8bbc, 0xce16_0bbc), // EOR3
+        (0xce3b_a896, 0xce3b_2896), // BCAX
+        (0xce51_f606, 0xce51_7606), // SM3SS1
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

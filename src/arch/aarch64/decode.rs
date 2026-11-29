@@ -53,6 +53,7 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::EOR3 | Opcode::BCAX | Opcode::SM3SS1, _) => word & (1 << 15) == 0,
         (
             Opcode::FADD | Opcode::FSUB | Opcode::FMUL | Opcode::FMULX | Opcode::FDIV |
             Opcode::FMLA | Opcode::FMLS | Opcode::FMAX | Opcode::FMIN | Opcode::FMAXNM |
