@@ -194,3 +194,15 @@ fn scalar_float_compares_reject_reserved_opcode_bits() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn simd_copy_requires_its_fixed_selector_and_a_vector_destination_for_dup() {
+    for (bad, good) in [
+        (0x0e9f_0468, 0x0e1f_0468), // DUP from byte lane 15
+        (0x6e8d_0d23, 0x6e0d_0d23), // INS a byte lane
+        (0x0e18_0420, 0x4e18_0420), // DUP has a 2D encoding, but no 1D encoding
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
