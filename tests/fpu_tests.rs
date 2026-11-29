@@ -1937,3 +1937,26 @@ fn sqrt_reports_exactness_and_whether_the_magnitude_was_incremented() {
         assert_eq!(out.fpu_sw & 0x221, want);
     }
 }
+
+#[test]
+fn fxam_encodes_all_seven_classes_and_the_physical_sign() {
+    let bit = 1 << 63;
+    for (m, e, tag, cc) in [
+        (1, 1, 1, 0),
+        (bit + 1, 0x7fff, 1, 0x100),
+        (bit, 1, 1, 0x400),
+        (bit, 0x7fff, 1, 0x500),
+        (0, 0, 1, 0x4000),
+        (bit, 1, 0, 0x4100),
+        (17, 0, 1, 0x4400),
+        (bit, 0, 1, 0x4400),
+    ] {
+        for negative in [false, true] {
+            let mut c = stack_context(tag, true);
+            c.fpr[0] = [m, e | u64::from(negative) << 15];
+            let out = run_test(&[0xd9, 0xe5, 0xc3], c);
+            assert_eq!(out.fpu_sw, cc | u16::from(negative) << 9);
+            assert_eq!(out.fpr, c.fpr);
+        }
+    }
+}

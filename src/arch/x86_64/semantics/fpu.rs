@@ -1459,6 +1459,36 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// Classify ST(0) without raising exceptions, including empty and unsupported encodings.
+    pub(super) fn handle_fxam(&mut self, _: &Instruction) -> crate::Result<()> {
+        let (mant, se) = self.fpu_read_st_raw(0);
+        let exponent = self.builder.ins().band_imm_u(se, 0x7fff);
+        let tiny = self.builder.ins().icmp_imm_s(IntCC::Equal, exponent, 0);
+        let special = self.builder.ins().icmp_imm_s(IntCC::Equal, exponent, 0x7fff);
+        let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, mant, 0);
+        let integer_bit = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, mant, 0);
+        let infinity = self.builder.ins().icmp_imm_s(IntCC::Equal, mant, i64::MIN);
+        let normal = self.builder.ins().iconst(types::I32, 0x400);
+        let unsupported = self.builder.ins().iconst(types::I32, 0);
+        let nan = self.builder.ins().iconst(types::I32, 0x100);
+        let inf = self.builder.ins().iconst(types::I32, 0x500);
+        let zeros = self.builder.ins().iconst(types::I32, 0x4000);
+        let denormal = self.builder.ins().iconst(types::I32, 0x4400);
+        let empty_class = self.builder.ins().iconst(types::I32, 0x4100);
+        let special_class = self.builder.ins().select(infinity, inf, nan);
+        let class = self.builder.ins().select(special, special_class, normal);
+        let class = self.builder.ins().select(integer_bit, class, unsupported);
+        let tiny_class = self.builder.ins().select(zero, zeros, denormal);
+        let class = self.builder.ins().select(tiny, tiny_class, class);
+        let empty = self.fpu_empty(0);
+        let class = self.builder.ins().select(empty, empty_class, class);
+        let sign = self.builder.ins().band_imm_u(se, 0x8000);
+        let c1 = self.builder.ins().ushr_imm_u(sign, 6);
+        let cc = self.builder.ins().bor(class, c1);
+        self.fpu_store_cc(cc);
+        Ok(())
+    }
+
     /// FTST - compare `ST(0)` with `+0.0`, setting the status-word codes.
     pub(super) fn handle_ftst(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
