@@ -92,6 +92,10 @@ impl<'a> Lifter64<'a> {
             Opcode::CBNZ => self.handle_cb(instr, op0, false),
             Opcode::TBZ => self.handle_tb(instr, op0, op1, true),
             Opcode::TBNZ => self.handle_tb(instr, op0, op1, false),
+            Opcode::BR => {
+                let target = self.read_source(op0, types::I64)?;
+                self.emit_runtime_indirect_jump(target)
+            }
             Opcode::BL => self.handle_bl(instr),
             Opcode::BLR => self.handle_blr(op0),
             Opcode::RET => self.handle_ret(op0),

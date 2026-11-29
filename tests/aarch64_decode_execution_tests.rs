@@ -75,3 +75,16 @@ fn zero_register_branches_do_not_lift_unreachable_instructions() {
         assert_eq!(run(&[branch, ret, unsupported], Default::default()).pc, 0);
     }
 }
+
+#[test]
+fn register_branch_delivers_the_target_without_modifying_lr() {
+    use microlift::context::ExitReason;
+    use microlift::core::exit::TransferKind;
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x9870;
+    ctx.x[30] = 42;
+    let out = run(&[0xd61f_0000], ctx); // br x0
+    assert_eq!((out.pc, out.x[30]), (0x9870, 42));
+    assert_eq!(out.exit_reason, ExitReason::UnknownJump as u32);
+    assert_eq!(out.exit_code, TransferKind::IndirectJump as u32);
+}
