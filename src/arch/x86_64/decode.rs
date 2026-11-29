@@ -83,6 +83,9 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
                 ControlFlow::call(None)
             }
         }
+        // A host-interpreted system entry may transfer control before the next instruction.
+        _ if instruction.flow_control() == iced_x86::FlowControl::Call
+            && instruction.mnemonic() != Mnemonic::Syscall => ControlFlow::call(None),
         Mnemonic::Ret | Mnemonic::Retf => ControlFlow::ret(),
         _ if instruction.flow_control() == iced_x86::FlowControl::Return => ControlFlow::ret(),
         _ => ControlFlow::fallthrough(),

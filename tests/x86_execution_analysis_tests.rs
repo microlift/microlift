@@ -226,3 +226,19 @@ fn explicit_undefined_opcodes_have_no_fallthrough() {
         );
     }
 }
+
+#[test]
+fn system_and_virtual_machine_entry_end_interpreted_batches() {
+    use microlift::arch::{
+        ControlFlowKind,
+        x86_64::decode::{control_flow, decode_one},
+    };
+    for bytes in [&[0x0f, 0x34][..], &[0x0f, 0x01, 0xc2], &[0x0f, 0x01, 0xd8]] {
+        assert_eq!(
+            control_flow(&decode_one(bytes, 0).unwrap()).kind,
+            ControlFlowKind::Call {
+                static_target: None
+            }
+        );
+    }
+}
