@@ -223,6 +223,17 @@ impl<'a> Lifter<'a> {
         self.builder.ins().band(raised, unmasked)
     }
 
+    fn fpu_precision(&mut self, inexact: Value, increased: Value) {
+        self.fpu_exception(inexact, 1 << 5);
+        let rounded_up = self.builder.ins().band(inexact, increased);
+        let ctx = self.fpu_ctx_ptr();
+        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, sw_off);
+        let up = self.builder.ins().bor_imm_u(sw, SW_C1);
+        let sw = self.builder.ins().select(rounded_up, up, sw);
+        self.ctx_store(sw, ctx, sw_off);
+    }
+
     fn fpu_begin_result(&mut self, blocked: Value) -> Block {
         let done = self.builder.create_block();
         self.fpu_skip_result(blocked, done);
@@ -303,7 +314,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// Round once to the memory operand's IEEE format and return its bits.
-    fn f80_store_bits(&mut self, mant: Value, se: Value, ty: Type) -> Value {
+    fn f80_store_bits(&mut self, mant: Value, se: Value, ty: Type) -> (Value, Value, Value) {
         let (fraction_bits, max_exp) = if ty == types::I32 { (23, 0xff) } else { (52, 0x7ff) };
         let sign_shift = i64::from(ty.bits() - 1);
         let drop_bits = 63 - fraction_bits;
@@ -413,7 +424,9 @@ impl<'a> Lifter<'a> {
         let indefinite = (1i64 << sign_shift) | (max_exp << fraction_bits) | quiet_bit;
         let indefinite = self.builder.ins().iconst(types::I64, indefinite);
         let bits = self.builder.ins().select(unsupported, indefinite, bits);
-        self.narrow_to(ty, bits)
+        let finite = self.builder.ins().bor(is_special, unsupported);
+        let inexact = self.builder.ins().band_not(inexact, finite);
+        (self.narrow_to(ty, bits), inexact, round_up)
     }
 
     /// Convert an `f64` to a raw 80-bit value; exact.
@@ -750,7 +763,8 @@ impl<'a> Lifter<'a> {
                         let invalid = self.fpu_invalid_operand((mant, se));
                         let blocked = self.fpu_exception(invalid, 1);
                         self.fpu_skip_result(blocked, done);
-                        let bits = self.f80_store_bits(mant, se, ty);
+                        let (bits, inexact, increased) = self.f80_store_bits(mant, se, ty);
+                        self.fpu_precision(inexact, increased);
                         self.builder.ins().store(self.guest_flags, bits, ptr, 0);
                     }
                     MemorySize::Float80 => {
@@ -818,14 +832,7 @@ impl<'a> Lifter<'a> {
         let blocked_invalid = self.fpu_exception(invalid, 1);
         let blocked = self.builder.ins().bor(blocked_stack, blocked_invalid);
         let inexact = self.builder.ins().band_not(fractional, invalid);
-        self.fpu_exception(inexact, 1 << 5);
-        let rounded_up = self.builder.ins().band(inexact, increased);
-        let ctx = self.fpu_ctx_ptr();
-        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
-        let sw = self.ctx_load(types::I16, ctx, sw_off);
-        let up = self.builder.ins().bor_imm_u(sw, SW_C1);
-        let sw = self.builder.ins().select(rounded_up, up, sw);
-        self.ctx_store(sw, ctx, sw_off);
+        self.fpu_precision(inexact, increased);
         let done = self.fpu_begin_result(blocked);
         let indefinite = self.builder.ins().iconst(ty, (-1i64) << (ty.bits() - 1));
         let result = self.builder.ins().select(invalid, indefinite, value);

@@ -1659,3 +1659,24 @@ fn fstp_handles_signaling_values_before_writing_ieee_memory() {
         }
     }
 }
+
+#[test]
+fn narrowing_stores_leave_precision_and_rounding_direction_in_the_status_word() {
+    for (se, rc, up) in [
+        (0x3fff, 0, false),
+        (0x3fff, 2, true),
+        (0xbfff, 1, true),
+        (0xbfff, 3, false),
+    ] {
+        for op in [0xd9, 0xdd] {
+            let mut data = 0u64;
+            let mut ctx = stack_context(1, true);
+            ctx.fpr[0] = [(1 << 63) + 1, se];
+            ctx.fpu_cw = (ctx.fpu_cw & !0xc20) | rc << 10;
+            ctx.rax = (&mut data as *mut u64) as u64;
+            let out = run_test(&[op, 0x18, 0xc3], ctx);
+            assert_eq!(out.fpu_top, 1);
+            assert_eq!(out.fpu_sw & 0x82a0, 0x80a0 | if up { 0x200 } else { 0 });
+        }
+    }
+}
