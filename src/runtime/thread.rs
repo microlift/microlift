@@ -42,10 +42,9 @@ impl ThreadRuntime {
     /// Allocates and installs a call-return ring; `config` must match the lift.
     /// Without it every `RET` falls through to the probe.
     pub fn with_call_return(mut self, config: CallRetConfig) -> Self {
-        let table = self.links.table().config();
-        self.links = Box::new(ThreadLinks::new(table, Some(config)));
+        self.links.set_call_return(config);
         self.ctx.callret_off = 0;
-        self.attach_table();
+        self.ctx.callret_base = self.links.callret_base_ptr();
         self
     }
 

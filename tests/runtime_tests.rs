@@ -410,3 +410,15 @@ fn invalidating_an_old_region_keeps_replacement_entries_indexed() {
     assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE, 1), [DEFAULT_LIFT_BASE]);
     assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE + 0x40, 1), [DEFAULT_LIFT_BASE + 1]);
 }
+
+#[test]
+fn installing_a_return_ring_preserves_published_rows_and_detachment() {
+    let cache = Arc::new(RwLock::new(CodeCache::new()));
+    let mut runtime = ThreadRuntime::new(link_config(), cache);
+    runtime.publish(&callee());
+    runtime.detach_table();
+    let runtime = runtime.with_call_return(microlift::core::callret::CallRetConfig::new(8));
+    assert!(runtime.table().get(CALLEE).is_some());
+    assert!(runtime.ctx.link_table.is_null());
+    assert!(!runtime.ctx.callret_base.is_null());
+}

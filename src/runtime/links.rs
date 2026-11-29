@@ -31,6 +31,10 @@ impl ThreadLinks {
         &self.table
     }
 
+    pub(super) fn set_call_return(&mut self, config: CallRetConfig) {
+        self.callret = Some(CallRetStack::new(config));
+    }
+
     pub fn call_return(&self) -> Option<&CallRetStack> {
         self.callret.as_ref()
     }
