@@ -81,7 +81,9 @@ impl<'a> Lifter64<'a> {
             Opcode::LDR | Opcode::LDUR => self.handle_ldr(instr.ip, op0, op1, None),
             Opcode::LDRB | Opcode::LDURB => self.handle_ldr(instr.ip, op0, op1, Some(types::I8)),
             Opcode::LDRH | Opcode::LDURH => self.handle_ldr(instr.ip, op0, op1, Some(types::I16)),
-            Opcode::STR | Opcode::STUR => self.handle_str(op0, op1),
+            Opcode::STR | Opcode::STUR => self.handle_str(op0, op1, None),
+            Opcode::STRB | Opcode::STURB => self.handle_str(op0, op1, Some(types::I8)),
+            Opcode::STRH | Opcode::STURH => self.handle_str(op0, op1, Some(types::I16)),
             Opcode::STP | Opcode::STNP => self.handle_stp(op0, op1, op2),
             Opcode::LDP | Opcode::LDNP => self.handle_ldp(op0, op1, op2),
             Opcode::B => self.handle_b(instr, TransferKind::DirectJump),
@@ -686,9 +688,9 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    fn handle_str(&mut self, op0: Operand, op1: Operand) -> crate::Result<()> {
+    fn handle_str(&mut self, op0: Operand, op1: Operand, mem_ty: Option<Type>) -> crate::Result<()> {
         let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("str", op0))?;
-        let ty = size_ty(sz);
+        let ty = mem_ty.unwrap_or(size_ty(sz));
         let val = self.read_reg_val(t, false, ty);
         let (addr, wb) = self.mem_address(op1)?;
         self.builder.ins().store(self.guest_flags, val, addr, 0);

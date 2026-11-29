@@ -708,3 +708,15 @@ fn narrow_unsigned_loads_use_memory_width_and_zero_extend() {
     let out = run(&[0x3940_0420, 0x7840_2422, 0xd65f_03c0], ctx);
     assert_eq!((out.x[0], out.x[2], out.x[1]), (254, 0xfe01, ctx.x[1] + 2));
 }
+
+#[test]
+fn narrow_stores_leave_adjacent_bytes_intact() {
+    let mut bytes = [0x81u8; 5];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x1234_56ab;
+    ctx.x[2] = 0xaabb_ccdd;
+    ctx.x[1] = bytes.as_mut_ptr() as u64 + 1;
+    let out = run(&[0x7800_2422, 0x3900_0020, 0xd65f_03c0], ctx);
+    assert_eq!(bytes, [0x81, 0xdd, 0xcc, 0xab, 0x81]);
+    assert_eq!(out.x[1], ctx.x[1] + 2);
+}
