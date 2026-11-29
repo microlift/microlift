@@ -3239,7 +3239,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 self.emit_host_return();
                 self.visited_blocks.insert(refuse);
             }
-        } else if !self.config.analysis_mode {
+        } else if !self.config.analysis_mode && self.in_region(ip) {
             // [`VmResumptionPoints::None`]: the entry is the only enter point; report it so
             // `resume_points` is always what a host cache consults.
             self.emitted_resume_points.push(ip);

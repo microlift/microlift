@@ -355,3 +355,14 @@ fn strict_dispatch_rejects_an_exit_stub_as_a_resume_point() {
     assert_eq!(out.ctx.exit_code, TransferKind::NoResumePoint as u32);
     assert_eq!(out.ctx.rip, BASE + 0x10);
 }
+
+#[test]
+fn no_dispatch_does_not_publish_an_uncovered_entry() {
+    let cfg = LifterConfig {
+        resumption: microlift::core::VmResumptionPoints::None,
+        block_ranges: vec![BASE + 1..BASE + 2],
+        ..Default::default()
+    };
+    let code = lift_to_code::<X86_64>(&[0x90, 0xc3], BASE, cfg).unwrap();
+    assert!(code.resume_points.is_empty());
+}
