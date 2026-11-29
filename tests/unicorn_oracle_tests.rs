@@ -1823,3 +1823,12 @@ fn additional_budget_stop_is_not_a_completed_oracle_result() {
     assert!(!result.is_halted());
     assert_eq!(result.state().rip, CODE_VA + 1);
 }
+
+#[test]
+fn additional_unicorn_snapshots_keep_both_tls_bases() {
+    let mut init = CpuState::zeroed();
+    init.fs_base = 0x10000;
+    init.gs_base = 0x20000;
+    let out = UnicornOracle::new().run(&[0xc3], CODE_VA, &init, &[], BUDGET);
+    assert_eq!((out.state().fs_base, out.state().gs_base), (init.fs_base, init.gs_base));
+}

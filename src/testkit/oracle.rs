@@ -540,6 +540,8 @@ pub mod unicorn {
             for (i, &reg) in GPR_REG.iter().enumerate() {
                 st.gpr[i] = uc.reg_read(reg).unwrap_or(0);
             }
+            st.fs_base = uc.reg_read(RegisterX86::FS_BASE).unwrap_or(0);
+            st.gs_base = uc.reg_read(RegisterX86::GS_BASE).unwrap_or(0);
             st.rip = uc.reg_read(RegisterX86::RIP).unwrap_or(0);
             st.rflags = uc.reg_read(RegisterX86::EFLAGS).unwrap_or(0) & RFLAGS_MASK;
             for (i, &reg) in XMM_REG.iter().enumerate() {
