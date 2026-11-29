@@ -1115,3 +1115,24 @@ fn arithmetic_invalid_accounts_for_live_lanes_and_signaling_nans() {
         }
     }
 }
+
+#[test]
+fn divide_by_zero_excludes_infinite_numerators_and_invalid_divisions() {
+    for v in [false, true] {
+        for (num, expected) in [
+            (0, 1),
+            (f64::INFINITY.to_bits(), 0),
+            (1.0f64.to_bits(), 4),
+            (0x7ff8000000000001, 0),
+        ] {
+            let out = numeric_result(
+                &[0xf2, 0x0f, 0x5e, 0xc1],
+                [num, 0],
+                [1u64 << 63, 0],
+                0x1f80,
+                v,
+            );
+            assert_eq!(out.mxcsr & 7, expected);
+        }
+    }
+}

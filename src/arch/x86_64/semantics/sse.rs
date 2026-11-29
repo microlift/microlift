@@ -1354,6 +1354,13 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    fn fp_constant(&mut self, ty: Type, value: f64) -> Value {
+        let scalar = if ty.lane_type() == types::F32 {
+            self.builder.ins().f32const(value as f32)
+        } else { self.builder.ins().f64const(value) };
+        if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
+    }
+
     /// Arithmetic on one lane or a whole vector, including SSE3 reductions.
     pub(super) fn fp_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
         let daz = self.mxcsr_daz();
@@ -1374,6 +1381,17 @@ impl<'a> Lifter<'a> {
         let signaling = self.builder.ins().bor(snan_a, snan_b);
         let exception = self.builder.ins().bor(signaling, invalid);
         self.mxcsr_raise(exception, 1);
+        if op == FpOp::Div {
+            let zero = self.fp_constant(ty, 0.0);
+            let inf = self.fp_constant(ty, f64::INFINITY);
+            let abs_a = self.builder.ins().fabs(a);
+            let nonzero = self.builder.ins().fcmp(FloatCC::LessThan, zero, abs_a);
+            let finite = self.builder.ins().fcmp(FloatCC::LessThan, abs_a, inf);
+            let numerator = self.builder.ins().band(nonzero, finite);
+            let zero_b = self.builder.ins().fcmp(FloatCC::Equal, b, zero);
+            let divzero = self.builder.ins().band(numerator, zero_b);
+            self.mxcsr_raise(divzero, 4);
+        }
         if self.generated_nan() == GeneratedNan::HostDefault { return r; }
         let indefinite = if ty.lane_type() == types::F32 {
             self.builder.ins().f32const(F32_INDEFINITE)
