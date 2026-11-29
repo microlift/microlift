@@ -674,3 +674,15 @@ fn flag_conversion_aliases_have_no_immediate_operand() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn unscaled_integer_memory_operands_use_signed_byte_offsets() {
+    let mut bytes = [0u8; 12];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x1122_3344_5566_7788;
+    ctx.x[1] = bytes.as_mut_ptr() as u64 + 2;
+    let out = run(&[0xf81f_f020, 0xf85f_f022, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[2], ctx.x[0]);
+    assert_eq!(&bytes[1..9], &ctx.x[0].to_le_bytes());
+    assert_eq!(out.x[1], ctx.x[1]);
+}
