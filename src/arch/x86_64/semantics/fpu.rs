@@ -1322,7 +1322,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fcom(
         &mut self,
         instruction: &Instruction,
-        pop: bool,
+        pops: u8,
     ) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
         let b = self.fpu_cmp_src(instruction)?;
@@ -1350,7 +1350,7 @@ impl<'a> Lifter<'a> {
         let cc = self.builder.ins().bor(cc, c0);
 
         self.fpu_store_cc(cc);
-        if pop {
+        for _ in 0..pops {
             self.fpu_pop();
         }
         self.fpu_end_result(done);

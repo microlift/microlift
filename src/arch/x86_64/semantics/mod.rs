@@ -835,10 +835,11 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fptan => |this, i| this.handle_fptan(i),
 
         // x87 FPU - comparisons
-        Mnemonic::Fcom => |this, i| this.handle_fcom(i, false),
-        Mnemonic::Fcomp => |this, i| this.handle_fcom(i, true),
-        Mnemonic::Fucom => |this, i| this.handle_fcom(i, false),
-        Mnemonic::Fucomp => |this, i| this.handle_fcom(i, true),
+        Mnemonic::Fcom => |this, i| this.handle_fcom(i, 0),
+        Mnemonic::Fcomp => |this, i| this.handle_fcom(i, 1),
+        Mnemonic::Fucom => |this, i| this.handle_fcom(i, 0),
+        Mnemonic::Fucomp => |this, i| this.handle_fcom(i, 1),
+        Mnemonic::Fcompp | Mnemonic::Fucompp => |this, i| this.handle_fcom(i, 2),
         Mnemonic::Ftst => |this, i| this.handle_ftst(i),
         Mnemonic::Fcomi => |this, i| this.handle_fcomi(i, false),
         Mnemonic::Fcomip => |this, i| this.handle_fcomi(i, true),

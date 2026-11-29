@@ -1703,3 +1703,21 @@ fn ieee_stores_handle_exact_tiny_results_and_overflow_before_committing() {
         assert_eq!(mem != 0x12345678, write);
     }
 }
+
+#[test]
+fn double_pop_comparisons_advance_twice_only_when_the_result_commits() {
+    for (op, invalid) in [([0xde, 0xd9, 0xc3], true), ([0xda, 0xe9, 0xc3], false)] {
+        for masked in [false, true] {
+            let mut ctx = stack_context(3, masked);
+            ctx.fpr[0] = [0xc000000000000001, 0x7fff];
+            let out = run_test(&op, ctx);
+            let pops = masked || !invalid;
+            assert_eq!(out.fpu_top, if pops { 2 } else { 0 });
+            assert_eq!(out.fpu_tag, if pops { 0 } else { 3 });
+            assert_eq!(out.fpu_sw & 1, u16::from(invalid));
+            if pops {
+                assert_eq!(out.fpu_sw & 0x4500, 0x4500);
+            }
+        }
+    }
+}
