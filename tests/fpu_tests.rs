@@ -1177,3 +1177,24 @@ fn unary_x87_operations_quiet_nan_operands_without_losing_sign_or_payload() {
         }
     }
 }
+
+#[test]
+fn binary_x87_nan_selection_uses_class_payload_and_original_sign() {
+    let pos = [0xc000_0000_0000_0002, 0x7fff];
+    let neg = [0xc000_0000_0000_0003, 0xffff];
+    let sig = [0x8000_0000_0000_0007, 0x7fff];
+    let one = [1 << 63, 0x3fff];
+    for op in [0xc1, 0xe1, 0xc9, 0xf1] { // FADD, FSUB, FMUL, FDIV
+        for (a, b, expected) in [
+            (pos, neg, neg), (neg, pos, neg), (one, neg, neg), (one, sig, [sig[0] | 1 << 62, sig[1]]),
+            (sig, pos, pos), (pos, [pos[0], 0xffff], pos),
+            ([1, 1], pos, [0xc000_0000_0000_0000, 0xffff]),
+        ] {
+            let mut ctx = RegisterContext::default();
+            ctx.fpu_tag = 3;
+            ctx.fpr[0] = a;
+            ctx.fpr[1] = b;
+            assert_eq!(run_test(&[0xd8, op, 0xc3], ctx).fpr[0], expected);
+        }
+    }
+}

@@ -93,6 +93,32 @@ fn quiet_operand(b: &mut FunctionBuilder, mant: Value, se: Value) -> (Value, Val
     (b.ins().select(valid, quiet, qm), b.ins().select(valid, se, qse))
 }
 
+// x87 prefers a quiet over a signaling NaN, then the larger significand.
+fn binary_nan(
+    b: &mut FunctionBuilder, am: Value, ase: Value, bm: Value, bse: Value,
+    a_nan: Value, b_nan: Value,
+) -> (Value, Value) {
+    let larger = b.ins().icmp(IntCC::UnsignedGreaterThan, am, bm);
+    let equal = b.ins().icmp(IntCC::Equal, am, bm);
+    let a_positive = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, ase, 0x8000);
+    let tie = b.ins().band(equal, a_positive);
+    let prefer_a = b.ins().bor(larger, tie);
+    let prefer_a = b.ins().bor_not(prefer_a, b_nan);
+    let choose_a = b.ins().band(a_nan, prefer_a);
+    let mant = b.ins().select(choose_a, am, bm);
+    let se = b.ins().select(choose_a, ase, bse);
+    let mant = b.ins().bor_imm_u(mant, 1 << 62);
+
+    // An unsupported extended encoding makes the result indefinite even with a NaN peer.
+    let a_bad = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, am, 0);
+    let b_bad = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bm, 0);
+    let a_bad = b.ins().band(a_nan, a_bad);
+    let b_bad = b.ins().band(b_nan, b_bad);
+    let bad = b.ins().bor(a_bad, b_bad);
+    let (qm, qse) = qnan(b);
+    (b.ins().select(bad, qm, mant), b.ins().select(bad, qse, se))
+}
+
 fn inf(b: &mut FunctionBuilder, sign: Value) -> (Value, Value) {
     let m = b.ins().iconst(types::I64, INT_BIT);
     let e = b.ins().iconst(types::I32, EXP_MAX);
@@ -131,6 +157,7 @@ fn apply_specials_mul(
     b_inf: Value,
     a_zero: Value,
     b_zero: Value,
+    nan: (Value, Value),
 ) -> (Value, Value) {
     let (zm, zse) = signed_zero(b, sign);
     let (im, ise) = inf(b, sign);
@@ -160,8 +187,8 @@ fn apply_specials_mul(
         b.ins().select(inf_x_zero, qse, se),
     );
     (m, se) = (
-        b.ins().select(any_nan, qm, m),
-        b.ins().select(any_nan, qse, se),
+        b.ins().select(any_nan, nan.0, m),
+        b.ins().select(any_nan, nan.1, se),
     );
     (m, se)
 }
@@ -239,6 +266,7 @@ pub fn emit_f80_mul(
 
     let a_nan = is_nan(b, am, ase);
     let b_nan = is_nan(b, bm, bse);
+    let nan = binary_nan(b, am, ase, bm, bse, a_nan, b_nan);
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
     let a_zero = is_zero(b, am, ase);
@@ -288,7 +316,7 @@ pub fn emit_f80_mul(
     let esum = b.ins().iadd_imm_s(esum, -BIAS);
     let exp = b.ins().iadd(esum, top);
     let (nm, nse) = pack_product(b, sign, exp, sig, round_up, sticky);
-    apply_specials_mul(b, nm, nse, sign, a_nan, b_nan, a_inf, b_inf, a_zero, b_zero)
+    apply_specials_mul(b, nm, nse, sign, a_nan, b_nan, a_inf, b_inf, a_zero, b_zero, nan)
 }
 
 /// Unsigned 128-bit division by restoring shift/subtract, returning `(quotient, remainder)`; the backend has no `udiv.i128`.
@@ -377,6 +405,7 @@ pub fn emit_f80_div(
 
     let a_nan = is_nan(b, am, ase);
     let b_nan = is_nan(b, bm, bse);
+    let nan = binary_nan(b, am, ase, bm, bse, a_nan, b_nan);
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
     let a_zero = is_zero(b, am, ase);
@@ -475,8 +504,8 @@ pub fn emit_f80_div(
     // NaN operand
     let any_nan = b.ins().bor(a_nan, b_nan);
     (m, se) = (
-        b.ins().select(any_nan, qm, m),
-        b.ins().select(any_nan, qse, se),
+        b.ins().select(any_nan, nan.0, m),
+        b.ins().select(any_nan, nan.1, se),
     );
     (m, se)
 }
@@ -512,6 +541,7 @@ pub fn emit_f80_add(
 
     let a_nan = is_nan(b, am, ase);
     let b_nan = is_nan(b, bm, bse);
+    let nan = binary_nan(b, am, ase, bm, bse, a_nan, b_nan);
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
 
@@ -658,8 +688,8 @@ pub fn emit_f80_add(
     let se = b.ins().select(any_inf, ise, nse);
     let m = b.ins().select(inf_nan, qm, m);
     let se = b.ins().select(inf_nan, qse, se);
-    let m = b.ins().select(any_nan, qm, m);
-    let se = b.ins().select(any_nan, qse, se);
+    let m = b.ins().select(any_nan, nan.0, m);
+    let se = b.ins().select(any_nan, nan.1, se);
     (m, se)
 }
 
@@ -672,7 +702,9 @@ pub fn emit_f80_sub(
     bse: Value,
 ) -> (Value, Value) {
     let neg_bse = b.ins().bxor_imm_u(bse, 0x8000);
-    emit_f80_add(b, am, ase, bm, neg_bse)
+    let b_nan = is_nan(b, bm, bse);
+    let signed_bse = b.ins().select(b_nan, bse, neg_bse);
+    emit_f80_add(b, am, ase, bm, signed_bse)
 }
 
 /// Integer square root of a 128-bit value as `(floor_sqrt, remainder)` (`remainder = n - floor_sqrt^2`); bit-by-bit restoring.
