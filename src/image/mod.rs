@@ -122,6 +122,10 @@ pub fn link(
 ) -> crate::Result<()> {
     for reference in refs {
         let at = reference.offset as usize;
+        let width = if reference.kind == GotRefKind::Riscv64HiLo { 8 } else { 4 };
+        if text.len().saturating_sub(at) < width {
+            return Err(malformed("GOT reference extends past text"));
+        }
         let site = text_va.wrapping_add(u64::from(reference.offset));
         let entry = slot(reference.target);
         let word = |text: &[u8], at: usize| {
@@ -282,6 +286,14 @@ mod tests {
         let reference = GotRef { kind: GotRefKind::X86PcRel32, offset: 4, target: 0, addend: -4 };
         link(&mut text, &[reference], u64::MAX - 3, |_| 12).unwrap();
         assert_eq!(&text[4..], &8_i32.to_le_bytes());
+    }
+
+    #[test]
+    fn additional_truncated_riscv_pair_returns_a_link_error() {
+        let mut text = [0; 4];
+        let reference = GotRef { kind: GotRefKind::Riscv64HiLo, offset: 0, target: 0, addend: 0 };
+        assert!(link(&mut text, &[reference], 0x1000, |_| 0x2000).is_err());
+        assert_eq!(text, [0; 4]);
     }
 
 }
