@@ -66,3 +66,14 @@ fn narrow_pointer_writes_keep_the_untouched_bits() {
     assert_eq!(jump_targets(&[0xb8, 0x78, 0x56, 0x34, 0x12, 0xb4, 0xab]), Some(vec![0x1234_ab78]));
     assert_eq!(jump_targets(&[0xb4, 0xab]), None);
 }
+
+#[test]
+fn a_bridge_register_must_hold_its_declared_integer_type() {
+    use microlift::{arch::x86_64::abi::abi_bridge_effects, core::abi::CallAbi, function_traits::FunctionArgumentType as F};
+    let mut abi = CallAbi::sysv_amd64();
+    abi.int_arg_regs[0] = Register::AL.into();
+    abi.int_ret_reg = Register::AX.into();
+    assert!(abi_bridge_effects(&abi, &[F::None, F::Pointer]).is_none());
+    assert!(abi_bridge_effects(&abi, &[F::UnsignedWord]).is_none());
+    assert!(abi_bridge_effects(&abi, &[F::UnsignedHalfword, F::UnsignedByte]).is_some());
+}

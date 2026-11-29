@@ -58,10 +58,10 @@ pub fn abi_bridge_effects(
     arg_types: &[FunctionArgumentType],
 ) -> Option<BridgeEffects> {
     let mut reads = RegMask::NONE;
-    for (_, loc) in abi.place_args(arg_types)? {
+    for (ty, loc) in abi.place_args(arg_types)? {
         match loc {
             ArgLocation::IntReg(r) => {
-                reads = reads.with_gpr(gpr_index(x86_reg(r).ok()?)?);
+                reads = reads.with_gpr(abi_gpr_index(r, ty)?);
             }
             ArgLocation::FpReg(i) if i < 16 => reads = reads.with_vec(i),
             ArgLocation::FpReg(_) => return None,
@@ -70,14 +70,12 @@ pub fn abi_bridge_effects(
         }
     }
     let mut writes = RegMask::NONE.with_flags();
-    if let Some(ret) = arg_types
-        .first()
-        .copied()
-        .and_then(|t| abi.return_location(t))
+    if let Some(&ty) = arg_types.first()
+        && let Some(ret) = abi.return_location(ty)
     {
         match ret {
             ArgLocation::IntReg(r) => {
-                writes = writes.with_gpr(gpr_index(x86_reg(r).ok()?)?);
+                writes = writes.with_gpr(abi_gpr_index(r, ty)?);
             }
             ArgLocation::FpReg(i) if i < 16 => writes = writes.with_vec(i),
             ArgLocation::FpReg(_) => return None,
@@ -85,6 +83,14 @@ pub fn abi_bridge_effects(
         }
     }
     Some(BridgeEffects::new(reads, writes))
+}
+
+fn abi_gpr_index(reg: GuestReg, ty: FunctionArgumentType) -> Option<u8> {
+    let reg = x86_reg(reg).ok()?;
+    if reg.size() < crate::core::fat_to_cl_type(ty)?.bytes() as usize {
+        return None;
+    }
+    gpr_index(reg)
 }
 
 /// Spilled arguments use 8-byte stack slots in both ABIs.
