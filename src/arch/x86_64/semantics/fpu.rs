@@ -612,6 +612,11 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         op_index: u32,
     ) -> crate::Result<(F80, Value)> {
+        if matches!(instruction.memory_size(), MemorySize::Int16 | MemorySize::Int32) {
+            let integer = self.fpu_load_mem_int_f80(instruction, op_index)?;
+            let normal = self.builder.ins().iconst(types::I8, 0);
+            return Ok((integer, normal));
+        }
         let ptr = self.get_mem_ptr(instruction, op_index)?;
         match instruction.memory_size() {
             MemorySize::Float32 | MemorySize::Float64 => {

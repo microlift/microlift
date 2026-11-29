@@ -1721,3 +1721,24 @@ fn double_pop_comparisons_advance_twice_only_when_the_result_commits() {
         }
     }
 }
+
+#[test]
+fn integer_memory_arithmetic_uses_the_signed_source_and_reverse_operand_order() {
+    let source = -2i32;
+    for width in [0xda, 0xde] {
+        for (extension, expected) in [
+            (0, 6.),
+            (1, -16.),
+            (4, 10.),
+            (5, -10.),
+            (6, -4.),
+            (7, -0.25),
+        ] {
+            let mut ctx = stack_context(1, true);
+            set_phys(&mut ctx, 0, 8.0);
+            ctx.rax = (&source as *const i32) as u64;
+            let out = run_test(&[width, extension << 3, 0xc3], ctx);
+            assert_eq!(st(&out, 0), expected);
+        }
+    }
+}
