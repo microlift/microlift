@@ -355,7 +355,9 @@ impl CodeCache {
             slot.sort_unstable();
             slot.dedup();
         }
-        self.install_cells(&translation);
+        if !translation.resume_points.is_empty() {
+            self.install_cells(&translation);
+        }
         bump(&self.stats.inserts, 1);
         translation
     }
