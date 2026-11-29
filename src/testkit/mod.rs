@@ -279,7 +279,11 @@ impl<'a> LiftTest<'a> {
         } else {
             self.init.image_base
         };
-        self.config.address_mode == AddressMode::ImageBaseRelative && effective != self.ip
+        match self.config.address_mode {
+            AddressMode::Direct => false,
+            AddressMode::ImageBaseRelative => effective != self.ip,
+            AddressMode::Relocated => self.config.guest_slide != 0,
+        }
     }
 
     /// Lifts and compiles into a [`Translation`] for the [`runtime`](crate::runtime) module;
@@ -656,4 +660,12 @@ pub mod prelude {
     pub use crate::context::{ExitReason, RegisterContext};
     pub use crate::core::specialize::{Spec, SpecTarget, Specialization};
     pub use crate::core::{AddressMode, Atomic128Mode, GeneratedNan, VmResumptionPoints};
+}
+
+#[cfg(all(test, feature = "unicorn-oracle"))]
+#[test]
+fn additional_relocated_guest_slide_skips_unrelocated_oracle() {
+    let test = LiftTest::new(&[0xc3]).address_mode(AddressMode::Relocated)
+        .with_config(|cfg| cfg.guest_slide = 0x8000);
+    assert!(test.image_is_relocated());
 }
