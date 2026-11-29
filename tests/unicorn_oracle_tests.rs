@@ -1886,3 +1886,10 @@ fn extra_unicorn_check_starts_at_the_dispatched_resume_instruction() {
         .reg(|ctx| { ctx.rip = CODE_VA + 5; ctx.rax = 40; }).run();
     assert_eq!(out.ctx.rax, 41);
 }
+
+#[test]
+fn series_x87_status_seed_is_not_compared_to_a_reset_fpu() {
+    // FNSTSW AX exposes the seeded x87 condition code through a GPR.
+    let out = LiftTest::new(&[0xdf, 0xe0, 0xc3]).reg(|ctx| ctx.fpu_sw = 1 << 14).run();
+    assert_eq!(out.ctx.rax as u16, 1 << 14);
+}

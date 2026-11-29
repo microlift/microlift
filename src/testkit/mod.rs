@@ -387,7 +387,11 @@ impl<'a> LiftTest<'a> {
             && self.config.exit_trampoline_address == Some(EXIT_TRAMPOLINE)
             && !self.config.analysis_mode
             && self.config.execution_mode == ExecutionMode::Jit
-            && !self.image_is_relocated())
+            && !self.image_is_relocated()
+            // CpuState carries no x87 seed; Unicorn starts with a reset FPU.
+            && self.init.fpu_top == 0 && self.init.fpu_sw == 0 && self.init.fpu_tag == 0
+            && self.init.fpu_cw == crate::context::X87_CW_RESET
+            && self.init.fpr == [[0; 2]; 8])
         .then(|| {
             (
                 self.bytes.to_vec(),
