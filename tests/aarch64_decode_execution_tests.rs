@@ -182,3 +182,15 @@ fn fixed_point_gpr_conversions_validate_scale_and_rounding() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn scalar_float_compares_reject_reserved_opcode_bits() {
+    for (bad, good) in [
+        (0x1e21_2021, 0x1e21_2020), // FCMP S1, S1
+        (0x1e60_202c, 0x1e60_2028), // FCMP D1, #0.0
+        (0x1e60_2032, 0x1e60_2030), // FCMPE D1, D0
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

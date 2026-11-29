@@ -49,6 +49,7 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::FCMP | Opcode::FCMPE, _) => word & 7 == 0,
         (Opcode::AUTIASPPC | Opcode::AUTIBSPPC, _) => word & 31 == 31,
         // Interleaving two or more structures requires multiple lanes.
         (
