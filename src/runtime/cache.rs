@@ -332,9 +332,15 @@ impl CodeCache {
                 displaced.entry(Arc::as_ptr(&old)).or_insert(old);
             }
         }
-        for old in displaced.values() {
+        for old in displaced.into_values() {
             if old.covered != translation.covered || old.data_dependencies != translation.data_dependencies {
-                self.prune_pages(old);
+                self.prune_pages(&old);
+            }
+            if !old.resume_points.iter().any(|pc| {
+                self.by_resume_point.get(pc).is_some_and(|t| Arc::ptr_eq(t, &old))
+            }) {
+                self.forget_cells_of(&old);
+                self.retired.push(old);
             }
         }
         // Every resume point, so the sweep finds this after earlier invalidations removed some.
@@ -562,6 +568,18 @@ mod page_index_tests {
             link_cells: std::ptr::null_mut(),
         };
         Translation::from_owned(compiled, 0, points.to_vec(), vec![code], vec![], vec![], Arc::new(Owner))
+    }
+
+    #[test]
+    fn a_displaced_region_remains_mapped_until_the_safepoint() {
+        let mut cache = CodeCache::new();
+        let old = Arc::downgrade(&cache.insert(region(&[10, 20], 10..21)));
+        cache.insert(region(&[10], 10..11));
+        assert_eq!(cache.retired_count(), 0);
+        cache.insert(region(&[20], 20..21));
+        assert!(old.upgrade().is_some());
+        assert_eq!(cache.reclaim(), 1);
+        assert!(old.upgrade().is_none());
     }
 
     #[test]
