@@ -501,3 +501,20 @@ fn scalar_bfcvt_converts_single_to_bfloat16() {
     assert_eq!(inst.inst.operands[..2], [SIMDRegister(H, 22), SIMDRegister(S, 2)]);
     assert!(!valid(0x1ee3_4056));
 }
+
+#[test]
+fn vector_exact_integer_rounding_keeps_arrangement_and_precision() {
+    use yaxpeax_arm::armv8::a64::{Opcode, Operand::SIMDRegisterElements, SIMDSizeCode::{D, Q, S}};
+    for (bits, width, element) in [(0, D, S), (1 << 30, Q, S), (0x4040_0000, Q, D)] {
+        for (op, opcode) in [(0, Opcode::FRINT32X), (1 << 12, Opcode::FRINT64X)] {
+            let word = 0x2e21_e981u32 | bits | op;
+            let inst = decode_one(&word.to_le_bytes(), 0).unwrap();
+            assert!(inst.valid);
+            assert_eq!(inst.inst.opcode, opcode);
+            assert_eq!(inst.inst.operands[..2], [
+                SIMDRegisterElements(width, 1, element), SIMDRegisterElements(width, 12, element),
+            ]);
+        }
+    }
+    assert!(!valid(0x2e61_e981)); // .1d is unavailable
+}

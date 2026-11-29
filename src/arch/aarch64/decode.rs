@@ -235,6 +235,17 @@ fn decode_missing(word: u32) -> Option<RawInst> {
             ],
         });
     }
+    // FRINT32X/64X share registers and arrangement with their round-to-zero forms.
+    if word & 0xbfbf_ec00 == 0x2e21_e800 {
+        let z_form = (word & !(1 << 29)).to_le_bytes();
+        let mut inst = InstDecoder::default().decode(&mut U8Reader::new(&z_form[..])).ok()?;
+        inst.opcode = match inst.opcode {
+            Opcode::FRINT32Z => Opcode::FRINT32X,
+            Opcode::FRINT64Z => Opcode::FRINT64X,
+            _ => return None,
+        };
+        return Some(inst);
+    }
     vector_fp16_long(word)
 }
 
