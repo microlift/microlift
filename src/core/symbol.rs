@@ -136,7 +136,7 @@ impl ImportDecision {
                 name: import.symbol.name.to_string(),
                 abi: format!(
                     "{:?} {:?} variadic={}",
-                    import.symbol.arg_types, import.abi, import.symbol.is_ellipsis_function
+                    import.symbol.arg_types, import.abi.cache_layout(), import.symbol.is_ellipsis_function
                 ),
             },
             Some(ImportKind::Bridge(bridge)) => Self::ConfiguredBridge {

@@ -601,3 +601,15 @@ fn a_jit_body_stays_aligned_after_an_odd_number_of_got_slots() {
     let region = jit.compile(code).unwrap().region;
     assert!((region.link_target as u64).is_multiple_of(microlift::image::TEXT_ALIGN));
 }
+
+#[test]
+fn series_fast_import_diagnostic_name_does_not_invalidate_saved_code() {
+    use microlift::core::{FastImport, bridge::ImportKind, symbol::ImportDecision};
+    let decision = |name| {
+        let mut abi = CallAbi::sysv_amd64();
+        abi.name = name;
+        let import = FastImport::new("lib", fake_symbol("lookup", 0), abi);
+        ImportDecision::of(Some(&ImportKind::Fast(import)))
+    };
+    assert_eq!(decision("system-default"), decision("named-by-embedder"));
+}
