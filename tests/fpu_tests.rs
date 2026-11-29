@@ -1960,3 +1960,26 @@ fn fxam_encodes_all_seven_classes_and_the_physical_sign() {
         }
     }
 }
+
+#[test]
+fn frndint_retains_negative_zero_and_can_round_up_to_positive_two_to_63() {
+    for (m, e, rc, expected, status) in [
+        (1 << 63, 0xbffd, 3, [0, 0x8000], 0x20),
+        (u64::MAX, 0x403d, 0, [1 << 63, 0x403e], 0x220),
+        (1 << 63, 0x403f, 1, [1 << 63, 0x403f], 0),
+        (
+            0x8000000000000001,
+            0x7fff,
+            0,
+            [0xc000000000000001, 0x7fff],
+            1,
+        ),
+    ] {
+        let mut c = stack_context(1, true);
+        c.fpr[0] = [m, e];
+        c.fpu_cw = (c.fpu_cw & !0xc00) | rc << 10;
+        let out = run_test(&[0xd9, 0xfc, 0xc3], c);
+        assert_eq!(out.fpr[0], expected);
+        assert_eq!(out.fpu_sw & 0x221, status);
+    }
+}

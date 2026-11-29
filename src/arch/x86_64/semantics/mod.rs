@@ -842,6 +842,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fucomp => |this, i| this.handle_fcom(i, 1),
         Mnemonic::Fcompp | Mnemonic::Fucompp => |this, i| this.handle_fcom(i, 2),
         Mnemonic::Fxam => |this, i| this.handle_fxam(i),
+        Mnemonic::Frndint => |this, i| this.handle_frndint(i),
         Mnemonic::Ftst => |this, i| this.handle_ftst(i),
         Mnemonic::Fcomi => |this, i| this.handle_fcomi(i, false),
         Mnemonic::Fcomip => |this, i| this.handle_fcomi(i, true),

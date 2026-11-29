@@ -1136,6 +1136,43 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    pub(super) fn handle_frndint(&mut self, _: &Instruction) -> crate::Result<()> {
+        let (mant, se) = self.fpu_read_st_raw(0);
+        let empty = self.fpu_empty(0);
+        self.fpu_clear_c1();
+        let invalid = self.fpu_invalid_operand((mant, se));
+        let invalid = self.builder.ins().band_not(invalid, empty);
+        let denormal = self.fpu_denormal((mant, se));
+        let denormal = self.builder.ins().band_not(denormal, empty);
+        let blocked_ie = self.fpu_exception(invalid, 1);
+        let blocked_de = self.fpu_exception(denormal, 2);
+        let blocked = self.builder.ins().bor(blocked_ie, blocked_de);
+        let done = self.fpu_begin_result(blocked);
+
+        let (integer, _, fractional, increased) = self.f80_to_i64(mant, se, false);
+        let (rounded, magnitude_se) = self.i64_to_f80(integer);
+        let sign = self.builder.ins().band_imm_u(se, 0x8000);
+        let exp = self.builder.ins().band_imm_u(se, 0x7fff);
+        let exp_rounded = self.builder.ins().band_imm_u(magnitude_se, 0x7fff);
+        let signed_se = self.builder.ins().bor(exp_rounded, sign);
+        // Larger finite inputs are already integral. Retain infinities and quiet NaNs.
+        let small = self.builder.ins().icmp_imm_s(IntCC::UnsignedLessThan, exp, 0x403e);
+        let result_m = self.builder.ins().select(small, rounded, mant);
+        let result_se = self.builder.ins().select(small, signed_se, se);
+        let signaling_result = self.builder.ins().bor_imm_u(mant, 1 << 62);
+        let unsupported = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
+        let invalid_result = self.fpu_indefinite_if(unsupported, (signaling_result, se));
+        let result_m = self.builder.ins().select(invalid, invalid_result.0, result_m);
+        let result_se = self.builder.ins().select(invalid, invalid_result.1, result_se);
+        let unavailable = self.builder.ins().bor(empty, invalid);
+        let inexact = self.builder.ins().band(small, fractional);
+        let inexact = self.builder.ins().band_not(inexact, unavailable);
+        self.fpu_precision(inexact, increased);
+        self.fpu_write_unary((result_m, result_se));
+        self.fpu_end_result(done);
+        Ok(())
+    }
+
     /// FSQRT - square root of `ST(0)` (bit-exact 80-bit).
     pub(super) fn handle_fsqrt(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
