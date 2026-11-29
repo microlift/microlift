@@ -1354,6 +1354,15 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// Choose per lane for vector masks and normally for scalar predicates.
+    fn fp_choose(&mut self, mask: Value, yes: Value, no: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(yes);
+        if ty.is_vector() {
+            let mask = self.vec_bitcast(mask, ty);
+            self.builder.ins().bitselect(mask, yes, no)
+        } else { self.builder.ins().select(mask, yes, no) }
+    }
+
     fn fp_constant(&mut self, ty: Type, value: f64) -> Value {
         let scalar = if ty.lane_type() == types::F32 {
             self.builder.ins().f32const(value as f32)
@@ -1396,6 +1405,19 @@ impl<'a> Lifter<'a> {
             self.builder.ins().band_not(denormal, divzero)
         } else { denormal };
         self.mxcsr_raise(denormal, 2);
+        let (_, subnormal) = self.fp_classes(r);
+        let mxcsr = self.mxcsr_value();
+        let mask = (1 << 15) | (1 << 11);
+        let fm = self.builder.ins().band_imm_u(mxcsr, mask);
+        let ftz = self.builder.ins().icmp_imm_s(IntCC::Equal, fm, mask);
+        let r = {
+            let zeros = self.lane_iconst(self.builder.func.dfg.value_type(subnormal), 0);
+            let event = self.builder.ins().select(ftz, subnormal, zeros);
+            self.mxcsr_raise(event, 0x30);
+            let abs = self.builder.ins().fabs(r);
+            let signed_zero = self.builder.ins().bxor(r, abs);
+            self.fp_choose(event, signed_zero, r)
+        };
         if self.generated_nan() == GeneratedNan::HostDefault { return r; }
         let indefinite = if ty.lane_type() == types::F32 {
             self.builder.ins().f32const(F32_INDEFINITE)
@@ -1892,7 +1914,7 @@ impl<'a> Lifter<'a> {
     fn fp_classes(&mut self, x: Value) -> (Value, Value) {
         let fty = self.builder.func.dfg.value_type(x);
         let ty = fty.as_int();
-        let (exp, quiet, normal) = if fty.lane_type() == types::F32 {
+        let (exp, quiet, normal): (i64, i64, i64) = if fty.lane_type() == types::F32 {
             (0x7f80_0000, 1 << 22, 1 << 23)
         } else {
             (0x7ff0_0000_0000_0000, 1 << 51, 1 << 52)
@@ -1901,13 +1923,13 @@ impl<'a> Lifter<'a> {
         let bits = self.builder.ins().bitcast(ty, MemFlagsData::new(), abs);
         let inf = self.lane_iconst(ty, exp);
         let quiet = self.lane_iconst(ty, exp | quiet);
-        let smallest = self.lane_iconst(ty, normal);
-        let zero = self.lane_iconst(ty, 0);
+        let smallest = self.fp_constant(fty, if normal == 1 << 23 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE });
+        let zero = self.fp_constant(fty, 0.0);
         let nan = self.builder.ins().icmp(IntCC::SignedGreaterThan, bits, inf);
         let low = self.builder.ins().icmp(IntCC::SignedLessThan, bits, quiet);
         let signaling = self.builder.ins().band(nan, low);
-        let nonzero = self.builder.ins().icmp(IntCC::NotEqual, bits, zero);
-        let tiny = self.builder.ins().icmp(IntCC::SignedLessThan, bits, smallest);
+        let nonzero = self.builder.ins().fcmp(FloatCC::GreaterThan, abs, zero);
+        let tiny = self.builder.ins().fcmp(FloatCC::LessThan, abs, smallest);
         let denormal = self.builder.ins().band(nonzero, tiny);
         (signaling, denormal)
     }

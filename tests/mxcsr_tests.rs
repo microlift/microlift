@@ -1146,3 +1146,20 @@ fn arithmetic_denormal_exception_obeys_nan_and_zero_division_precedence() {
         }
     }
 }
+
+#[test]
+fn masked_ftz_discards_even_exact_subnormal_arithmetic_results() {
+    for v in [false, true] {
+        for (csr, res, status) in [(0x1f80, 0x0008000000000000, 0), (0x9f80, 0, 0x30)] {
+            let out = numeric_result(
+                &[0x66, 0x0f, 0x59, 0xc1],
+                [f64::MIN_POSITIVE.to_bits(), (-f64::MIN_POSITIVE).to_bits()],
+                [0.5f64.to_bits(); 2],
+                csr,
+                v,
+            );
+            assert_eq!(out.xmm.0[0], [res, res | 1 << 63]);
+            assert_eq!(out.mxcsr & 63, status);
+        }
+    }
+}
