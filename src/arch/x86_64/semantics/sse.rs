@@ -1810,6 +1810,25 @@ impl<'a> Lifter<'a> {
         self.packed_single_arith(instruction, "mulps", fmul_x86(nan))
     }
 
+    fn signed_to_float_bits(&mut self, src: Value, float: Type, rc: Value) -> Value {
+        let ity = self.builder.func.dfg.value_type(src);
+        let converted = self.builder.ins().fcvt_from_sint(float, src);
+        let out_type = if float == types::F64 { types::I64 } else { types::I32 };
+        let bits = self.builder.ins().bitcast(out_type, MemFlagsData::new(), converted);
+        if ity == types::I32 && float == types::F64 {
+            return bits;
+        }
+        // The rounded magnitude can be 2^63. Compare unsigned to preserve that endpoint.
+        let mag = self.builder.ins().iabs(src);
+        let mag = if ity == types::I32 { self.builder.ins().uextend(types::I64, mag) } else { mag };
+        let rounded = self.builder.ins().fabs(converted);
+        let rounded = self.builder.ins().fcvt_to_uint_sat(types::I64, rounded);
+        let large = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rounded, mag);
+        let small = self.builder.ins().icmp(IntCC::UnsignedLessThan, rounded, mag);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, src, 0);
+        self.directed_float_bits(bits, rc, neg, large, small)
+    }
+
     /// CVTSI2SS - convert a signed integer to a scalar single-precision float.
     ///
     /// - `CVTSI2SS xmm, r/m32`: `dst[31:0] = (f32)(i32)src`
@@ -1819,11 +1838,8 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsi2ss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2ss")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2ss")?;
-        let f = self.builder.ins().fcvt_from_sint(types::F32, src);
-        let bits32 = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), f);
+        let rc = self.mxcsr_rc();
+        let bits32 = self.signed_to_float_bits(src, types::F32, rc);
         self.merge_xmm_dword0(dst_idx, bits32);
         Ok(())
     }
@@ -2696,11 +2712,8 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsi2sd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2sd")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2sd")?;
-        let f = self.builder.ins().fcvt_from_sint(types::F64, src);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), f);
+        let rc = self.mxcsr_rc();
+        let bits = self.signed_to_float_bits(src, types::F64, rc);
         self.set_xmm_lo(dst_idx, bits);
         Ok(())
     }
@@ -2964,36 +2977,20 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtdq2ps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtdq2ps")?;
 
-        if self.vec_mode() {
-            let src = self.read_xmm_src_vec(instruction, 1)?;
-            let a = self.vec_bitcast(src, types::I32X4);
-            let f = self.builder.ins().fcvt_from_sint(types::F32X4, a);
-            let r = self.vec_bitcast(f, types::I64X2);
-            self.set_xmm_vec(dst_idx, r);
-            return Ok(());
-        }
-
+        let rc = self.mxcsr_rc();
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
         let mut halves = [src_lo, src_hi];
         for half in &mut halves {
             let (a, b) = self.split_dwords(*half);
-            let a = self.sint32_to_f32_bits(a);
-            let b = self.sint32_to_f32_bits(b);
+            let a = self.signed_to_float_bits(a, types::F32, rc);
+            let b = self.signed_to_float_bits(b, types::F32, rc);
             *half = self.pack_dwords(a, b);
         }
 
         self.set_xmm_lo(dst_idx, halves[0]);
         self.set_xmm_hi(dst_idx, halves[1]);
         Ok(())
-    }
-
-    /// Convert the signed `I32` in `v` to an `f32`, returning its `I32` bits.
-    fn sint32_to_f32_bits(&mut self, v: Value) -> Value {
-        let f = self.builder.ins().fcvt_from_sint(types::F32, v);
-        self.builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), f)
     }
 
     /// CVTPS2DQ / CVTTPS2DQ - convert four packed singles to four signed dwords,

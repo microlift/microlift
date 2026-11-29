@@ -592,3 +592,26 @@ fn narrowing_doubles_obeys_guest_rounding_at_ties_and_range_limits() {
         }
     }
 }
+
+#[test]
+fn signed_integer_to_float_uses_guest_rounding_in_scalar_and_packed_forms() {
+    for (rc, pos, neg, top) in [
+        (0, 16_777_216f32, -16_777_216f32, (1u64 << 63) as f64),
+        (1, 16_777_216f32, -16_777_218f32, f64::from_bits(0x43df_ffff_ffff_ffff)),
+        (2, 16_777_218f32, -16_777_216f32, (1u64 << 63) as f64),
+        (3, 16_777_216f32, -16_777_216f32, f64::from_bits(0x43df_ffff_ffff_ffff)),
+    ] {
+        for vector in [false, true] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= rc << 13;
+            ctx.rax = 16_777_217;
+            ctx.rdx = i64::MAX as u64;
+            ctx.xmm.0[1] = [0xfeff_ffff_0100_0001; 2];
+            let code = [0x0f, 0x5b, 0xc1, 0xf3, 0x0f, 0x2a, 0xd0, 0xf2, 0x48, 0x0f, 0x2a, 0xda, 0xc3];
+            let out = LiftTest::new(&code).with_config(|c| c.use_vector_xmm = vector).ctx(ctx).run().ctx;
+            assert_eq!(out.xmm.0[0], [u64::from(neg.to_bits()) << 32 | u64::from(pos.to_bits()); 2]);
+            assert_eq!(out.xmm.0[2][0], u64::from(pos.to_bits()));
+            assert_eq!(out.xmm.0[3][0], top.to_bits());
+        }
+    }
+}
