@@ -63,6 +63,10 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::LDXR | Opcode::LDXRB | Opcode::LDXRH |
+         Opcode::LDAXR | Opcode::LDAXRB | Opcode::LDAXRH, _) => {
+            word & 0x001f_7c00 == 0x001f_7c00
+        }
         (Opcode::LDAR | Opcode::LDARB | Opcode::LDARH | Opcode::LDLAR |
          Opcode::LDLARB | Opcode::LDLARH | Opcode::STLR | Opcode::STLRB |
          Opcode::STLRH | Opcode::STLLR | Opcode::STLLRB | Opcode::STLLRH, _) => {

@@ -628,3 +628,15 @@ fn ordered_scalar_transfers_require_the_fixed_register_fields() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn single_exclusive_loads_require_fixed_status_and_pair_registers() {
+    for (bad, good) in [
+        (0xc85e_7c20, 0xc85f_7c20), // ldxr x0, [x1]
+        (0x085f_f820, 0x085f_fc20), // ldaxrb w0, [x1]
+        (0x485f_7820, 0x485f_7c20), // ldxrh w0, [x1]
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
