@@ -371,6 +371,7 @@ impl<'a> LiftTest<'a> {
         // Captured before `compile` consumes `self`; only for plain executable JIT configs.
         #[cfg(feature = "unicorn-oracle")]
         let xcheck = (self.unicorn_check
+            && self.config.exit_trampoline_address == Some(EXIT_TRAMPOLINE)
             && !self.config.analysis_mode
             && self.config.execution_mode == ExecutionMode::Jit
             && !self.image_is_relocated())

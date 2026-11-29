@@ -1847,3 +1847,13 @@ fn additional_x87_control_word_survives_an_import_service() {
     assert!(out.is_halted());
     assert_eq!(out.state().gpr[gpr::RAX], 0x077f);
 }
+
+#[test]
+fn additional_cross_check_preserves_a_custom_return_sentinel() {
+    let mut stack = [0u64; 16];
+    let rsp = (&mut stack[15] as *mut u64) as u64;
+    let outcome = LiftTest::new(&[0xc3]).exit_trampoline(Some(0x7000))
+        .reg(|c| c.rsp = rsp).run();
+    assert_eq!(outcome.exit, microlift::context::ExitReason::Return);
+    assert_eq!(stack[15], 0x7000);
+}
