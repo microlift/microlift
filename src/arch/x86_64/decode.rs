@@ -132,6 +132,12 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
         }
     }
 
+    // iced has already folded the instruction pointer into its reported displacement.
+    if i.is_ip_rel_memory_operand() && (i.mnemonic() == Mnemonic::Lea || !info.used_memory().is_empty()) {
+        let pc = if i.memory_base() == Register::EIP { "eip" } else { "rip" };
+        push_unique(&mut reads, pc);
+    }
+
     // Status flags are folded in as pseudo-registers (`cf`, `zf`, ...).
     for (bit, name) in RFLAG_NAMES {
         if i.rflags_read() & bit != 0 {

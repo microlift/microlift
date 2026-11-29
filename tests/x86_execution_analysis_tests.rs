@@ -263,3 +263,17 @@ fn bridge_effects_require_representable_argument_and_return_registers() {
     abi.fp_ret_reg = 16;
     assert!(abi_bridge_effects(&abi, &[DoublePrecisionFp]).is_none());
 }
+
+#[test]
+fn ip_relative_memory_and_lea_depend_on_the_instruction_pointer() {
+    use microlift::arch::x86_64::decode::{decode_one, instruction_effects};
+    for (code, reg) in [
+        (&[0x48, 0x8b, 5, 0, 0, 0, 0][..], "rip"),
+        (&[0x67, 0x48, 0x8d, 5, 0, 0, 0, 0][..], "eip"),
+    ] {
+        let effects = instruction_effects(&decode_one(code, 0x1000).unwrap());
+        assert!(effects.reads.iter().any(|name| name == reg));
+    }
+    let nop = decode_one(&[0x0f, 0x1f, 5, 0, 0, 0, 0], 0).unwrap();
+    assert!(instruction_effects(&nop).reads.is_empty());
+}
