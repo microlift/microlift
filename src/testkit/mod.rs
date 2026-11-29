@@ -324,6 +324,12 @@ impl<'a> LiftTest<'a> {
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
 
+        #[cfg(feature = "unicorn-oracle")]
+        let initial_pc = if code.resume_points.contains(&self.init.rip) {
+            self.init.rip
+        } else {
+            self.ip
+        };
         let flags = self.opt.flags_for(code.entry_thunk.is_some());
         let mut backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
         let (region, code_map) = backend
@@ -357,6 +363,8 @@ impl<'a> LiftTest<'a> {
         Ok(Harness {
             ctx,
             initial_rsp,
+            #[cfg(feature = "unicorn-oracle")]
+            initial_pc,
             code_ptr,
             link_target: region.link_target,
             code_map,
@@ -448,7 +456,7 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
         unknown_control,
         reads_undefined_flags,
         has_vex,
-    } = analyze_program(bytes, ip);
+    } = analyze_from(bytes, ip, outcome.harness.initial_pc);
 
     if has_syscall || unknown_control || reads_undefined_flags || has_vex {
         return;
@@ -462,6 +470,7 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
     // Share Microlift's stack so stack contents and pointers match.
     let mut uinit = *init;
     uinit.gpr[oracle::gpr::RSP] = outcome.initial_rsp;
+    uinit.rip = outcome.harness.initial_pc;
 
     let mut uc = oracle::unicorn::UnicornOracle::new();
     let out = uc.run(bytes, ip, &uinit, &[], 1 << 20);
@@ -502,7 +511,7 @@ struct ProgramFacts {
 
 /// Decode reachable instructions from `ip` to derive [`ProgramFacts`].
 #[cfg(feature = "unicorn-oracle")]
-fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
+fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
     use iced_x86::{
         EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register,
     };
@@ -544,7 +553,7 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
     let mut reads_undefined_flags = false;
     let mut has_vex = false;
 
-    for insn in crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[ip]) {
+    for insn in crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[entry]) {
         if insn.is_invalid() {
             continue;
         }
@@ -591,6 +600,8 @@ pub struct Harness {
     pub ctx: RegisterContext,
     /// `rsp` at first entry.
     pub initial_rsp: u64,
+    #[cfg(feature = "unicorn-oracle")]
+    initial_pc: u64,
     /// Callable host entry. For source-map offsets use [`Self::link_target`].
     pub code_ptr: *const u8,
     /// Address a link row must name: [`code_ptr`](Self::code_ptr), except under a pinned ABI where
@@ -719,9 +730,9 @@ fn additional_source_map_base_points_at_the_pinned_body() {
 #[test]
 fn extra_static_checker_skips_embedded_data_before_a_reachable_syscall() {
     // Jump over four data bytes beginning with an invalid EVEX prefix to a real syscall.
-    let facts = analyze_program(&[0xeb, 4, 0x62, 0, 0, 0, 0x0f, 0x05, 0xc3], 0x1000);
+    let facts = analyze_from(&[0xeb, 4, 0x62, 0, 0, 0, 0x0f, 0x05, 0xc3], 0x1000, 0x1000);
     assert!(facts.has_syscall);
     // Conversely, unreachable data that spells SYSCALL cannot veto a real comparison.
-    let facts = analyze_program(&[0xeb, 2, 0x0f, 0x05, 0xc3], 0x1000);
+    let facts = analyze_from(&[0xeb, 2, 0x0f, 0x05, 0xc3], 0x1000, 0x1000);
     assert!(!facts.has_syscall);
 }

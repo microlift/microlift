@@ -661,7 +661,11 @@ pub mod unicorn {
 
             let mut seed = *init;
             seed.gpr[gpr::RSP] = rsp;
-            seed.rip = code_va;
+            seed.rip = if init.rip.wrapping_sub(code_va) < code.len() as u64 {
+                init.rip
+            } else {
+                code_va
+            };
             if let Err(e) = Self::write_state(&mut uc, &seed) {
                 let _ = scratch_stack;
                 bail!(e);
@@ -686,7 +690,7 @@ pub mod unicorn {
             } else {
                 usize::try_from(max_insns).unwrap_or(usize::MAX)
             };
-            let mut pc = code_va;
+            let mut pc = seed.rip;
             let result = loop {
                 pending.set(None);
                 let result = uc.emu_start(pc, EXIT_TRAMPOLINE, 0, count);

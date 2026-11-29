@@ -1876,3 +1876,13 @@ fn additional_automatic_comparison_replays_the_initial_stack() {
     let out = LiftTest::new(&[0xff,0x44,0x24,0xf0, 0x8b,0x44,0x24,0xf0, 0xc3]).run();
     assert_eq!(out.ctx.rax, 1);
 }
+
+#[test]
+fn extra_unicorn_check_starts_at_the_dispatched_resume_instruction() {
+    use microlift::core::VmResumptionPoints;
+    // mov eax,9; inc eax; ret. Resume at inc, with eax = 40.
+    let bytes = [0xb8, 9, 0, 0, 0, 0xff, 0xc0, 0xc3];
+    let out = LiftTest::new(&bytes).at(CODE_VA).resumption(VmResumptionPoints::All)
+        .reg(|ctx| { ctx.rip = CODE_VA + 5; ctx.rax = 40; }).run();
+    assert_eq!(out.ctx.rax, 41);
+}
