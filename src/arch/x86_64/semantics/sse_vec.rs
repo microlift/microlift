@@ -284,10 +284,12 @@ impl<'a> Lifter<'a> {
             }
             PackedFpOp::Rcp { sqrt } => {
                 // Through `vec_fp_sqrt_x86`: a negative lane must give x86's sign-set indefinite.
+                let b = super::sse::flush_f32_subnormal(&mut self.builder, b);
                 let y = if sqrt { self.vec_fp_sqrt_x86(b) } else { b };
                 let one = self.builder.ins().f32const(1.0);
                 let one = self.builder.ins().splat(fty, one);
-                self.builder.ins().fdiv(one, y)
+                let result = self.builder.ins().fdiv(one, y);
+                if sqrt { result } else { super::sse::flush_f32_subnormal(&mut self.builder, result) }
             }
         };
 

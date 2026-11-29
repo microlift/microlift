@@ -90,6 +90,23 @@ pub(super) fn fdiv_x86<'a>(
     move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fdiv(x, y))
 }
 
+/// RCP and RSQRT treat single-precision denormals as signed zero regardless of MXCSR.
+pub(super) fn flush_f32_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
+    let ty = b.func.dfg.value_type(value);
+    let min = b.ins().f32const(f32::MIN_POSITIVE);
+    let min = if ty.is_vector() { b.ins().splat(ty, min) } else { min };
+    let mag = b.ins().fabs(value);
+    let tiny = b.ins().fcmp(FloatCC::LessThan, mag, min);
+    // The sign bit is the only bit that differs between x and abs(x).
+    let signed_zero = b.ins().bxor(value, mag);
+    if ty.is_vector() {
+        let mask = b.ins().bitcast(ty, MemFlagsData::new(), tiny);
+        b.ins().bitselect(mask, signed_zero, value)
+    } else {
+        b.ins().select(tiny, signed_zero, value)
+    }
+}
+
 /// The rounding a `ROUND*` instruction's `imm8` selects.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum RoundMode {
@@ -3274,9 +3291,11 @@ impl<'a> Lifter<'a> {
         sqrt: bool,
     ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
         move |b, _x, y| {
+            let y = flush_f32_subnormal(b, y);
             let y = if sqrt { fp_sqrt_x86(nan, b, y) } else { y };
             let one = b.ins().f32const(1.0);
-            b.ins().fdiv(one, y)
+            let result = b.ins().fdiv(one, y);
+            if sqrt { result } else { flush_f32_subnormal(b, result) }
         }
     }
 

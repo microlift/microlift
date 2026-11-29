@@ -547,3 +547,24 @@ fn cvt_to_integers_obeys_mxcsr_and_cvtt_still_truncates() {
         assert_eq!(out.ctx.rax, 0xffff_fffe);
     }
 }
+
+#[test]
+fn approximate_reciprocals_flush_denormals_with_mxcsr_at_reset() {
+    let lo = 0x807f_ffff_007f_ffff; // negative and positive subnormals
+    let hi = 0xff7f_ffff_7f7f_ffff; // large normal inputs, reciprocal is tiny
+    for vector in [false, true] {
+        // RCPPS xmm0,xmm1; RSQRTPS xmm2,xmm1; RCPSS xmm3,xmm1.
+        let out = LiftTest::new(&[
+            0x0f, 0x53, 0xc1, 0x0f, 0x52, 0xd1, 0xf3, 0x0f, 0x53, 0xd9, 0xc3,
+        ])
+        .with_config(|c| c.use_vector_xmm = vector)
+        .reg(|c| c.xmm.0[1] = [lo, hi])
+        .run();
+        assert_eq!(
+            out.ctx.xmm.0[0],
+            [0xff80_0000_7f80_0000, 0x8000_0000_0000_0000]
+        );
+        assert_eq!(out.ctx.xmm.0[2][0], 0xff80_0000_7f80_0000);
+        assert_eq!(out.ctx.xmm.0[3][0] as u32, 0x7f80_0000);
+    }
+}
