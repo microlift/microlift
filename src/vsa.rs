@@ -867,19 +867,6 @@ impl ValueSetAnalyzer {
 
             // Memory: resolve if it points into a read-only segment.
             OpKind::Memory => {
-                let addr = inst.virtual_address(op_index, 0, |reg, _, _| match reg {
-                    Register::CS | Register::DS | Register::ES | Register::SS => Some(0),
-                    reg if reg.is_gpr() => match read_reg(state, reg) {
-                        ValueSet::Constant(c) => Some(c as u64),
-                        _ => None,
-                    },
-                    // FS and GS have runtime bases.
-                    _ => None,
-                });
-                let Some(addr) = addr else {
-                    return ValueSet::Top;
-                };
-
                 let size = match inst.memory_size() {
                     MemorySize::UInt8 | MemorySize::Int8 => 1,
                     MemorySize::UInt16 | MemorySize::Int16 => 2,
@@ -887,22 +874,30 @@ impl ValueSetAnalyzer {
                     MemorySize::UInt64 | MemorySize::Int64 | MemorySize::QwordOffset => 8,
                     _ => return ValueSet::Top,
                 };
-                // Any relocated byte makes the whole operand runtime-dependent.
-                if !self.relocation_addresses.is_empty() && (0..size).any(|i| {
-                    self.relocation_addresses.contains(&addr.wrapping_add(i as u64))
-                }) {
+                let addresses = self.effective_addresses(state, inst, op_index);
+                if !addresses.is_resolvable() {
                     return ValueSet::Top;
                 }
-
-                let Some(val) = MemorySegment::read_immutable(&self.segments, addr, size) else {
-                    return ValueSet::Top;
-                };
-                ValueSet::Constant(match inst.memory_size() {
-                    MemorySize::Int8 => val as i8 as i64,
-                    MemorySize::Int16 => val as i16 as i64,
-                    MemorySize::Int32 => val as i32 as i64,
-                    _ => val as i64,
-                })
+                let mut values = ValueSet::Empty;
+                for addr in addresses.targets() {
+                    // One writable, missing or relocated entry makes this read unknown.
+                    if !self.relocation_addresses.is_empty() && (0..size).any(|i| {
+                        self.relocation_addresses.contains(&addr.wrapping_add(i as u64))
+                    }) {
+                        return ValueSet::Top;
+                    }
+                    let Some(val) = MemorySegment::read_immutable(&self.segments, addr, size) else {
+                        return ValueSet::Top;
+                    };
+                    let value = match inst.memory_size() {
+                        MemorySize::Int8 => val as i8 as i64,
+                        MemorySize::Int16 => val as i16 as i64,
+                        MemorySize::Int32 => val as i32 as i64,
+                        _ => val as i64,
+                    };
+                    values = values.join(&ValueSet::Constant(value));
+                }
+                values
             }
 
             _ => ValueSet::Top,

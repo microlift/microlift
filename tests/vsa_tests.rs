@@ -1329,3 +1329,14 @@ fn series_lea_preserves_two_scaled_index_destinations() {
                 0x8d, 0x04, 0x8d, 0, 0x10, 0, 0];
     assert_eq!(dispatch_after(&code), Some(vec![0x1004, 0x1008]));
 }
+
+#[test]
+fn series_indirect_jump_reads_every_possible_readonly_table_slot() {
+    // mov ecx, 0; je +5; mov ecx, 1; jmp [rcx*8+0x2000]
+    let code = [0xb9, 0, 0, 0, 0, 0x74, 5, 0xb9, 1, 0, 0, 0, 0xff, 0x24, 0xcd, 0, 0x20, 0, 0];
+    let table = [0x3000u64.to_le_bytes(), 0x4000u64.to_le_bytes()].concat();
+    let resolve = |data| microlift::vsa::resolved_indirect_targets(&code, 0x1000,
+        &[MemorySegment::new(0x2000, data, false)]).jumps.remove(&0x100c);
+    assert_eq!(resolve(table.clone()), Some(vec![0x3000, 0x4000]));
+    assert_eq!(resolve(table[..8].to_vec()), None);
+}
