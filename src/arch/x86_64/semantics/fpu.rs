@@ -783,6 +783,47 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    pub(super) fn handle_fbstp(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let ptr = self.get_mem_ptr(instruction, 0)?;
+        let (mant, se) = self.fpu_read_st_raw(0);
+        let (integer, overflow, fractional, increased) = self.f80_to_i64(mant, se, false);
+        let mut magnitude = self.builder.ins().iabs(integer);
+        let too_large = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, magnitude, 999_999_999_999_999_999);
+        let invalid = self.builder.ins().bor(overflow, too_large);
+        let empty = self.fpu_empty(0);
+        self.fpu_clear_c1();
+        let blocked_stack = self.fpu_exception(empty, 0x41);
+        let invalid = self.builder.ins().bor(invalid, empty);
+        let blocked_invalid = self.fpu_exception(invalid, 1);
+        let blocked = self.builder.ins().bor(blocked_stack, blocked_invalid);
+        let done = self.fpu_begin_result(blocked);
+        let inexact = self.builder.ins().band_not(fractional, invalid);
+        self.fpu_precision(inexact, increased);
+        let ten = self.builder.ins().iconst(types::I64, 10);
+        for byte in 0..9 {
+            let low = self.builder.ins().urem(magnitude, ten);
+            magnitude = self.builder.ins().udiv(magnitude, ten);
+            let high = self.builder.ins().urem(magnitude, ten);
+            magnitude = self.builder.ins().udiv(magnitude, ten);
+            let high = self.builder.ins().ishl_imm_u(high, 4);
+            let pair = self.builder.ins().bor(high, low);
+            let pair = self.builder.ins().ireduce(types::I8, pair);
+            // Packed BCD indefinite, little endian: 00 ... 00 C0 FF FF.
+            let indefinite = self.builder.ins().iconst(types::I8, match byte { 7 => 0xc0, 8 => 0xff, _ => 0 });
+            let value = self.builder.ins().select(invalid, indefinite, pair);
+            self.builder.ins().store(self.guest_flags, value, ptr, byte);
+        }
+        let sign = self.builder.ins().ushr_imm_u(se, 8);
+        let sign = self.builder.ins().ireduce(types::I8, sign);
+        let sign = self.builder.ins().band_imm_u(sign, 0x80);
+        let indefinite = self.builder.ins().iconst(types::I8, 0xff);
+        let sign = self.builder.ins().select(invalid, indefinite, sign);
+        self.builder.ins().store(self.guest_flags, sign, ptr, 9);
+        self.fpu_pop();
+        self.fpu_end_result(done);
+        Ok(())
+    }
+
     /// FILD - convert an integer in memory to 80-bit and push it (exact).
     pub(super) fn handle_fild(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let (mant, se) = self.fpu_load_mem_int_f80(instruction, 0)?;

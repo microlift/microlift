@@ -2063,3 +2063,28 @@ fn fbld_reads_all_eighteen_digits_and_preserves_the_sign_of_packed_zero() {
         assert_eq!(out.fpu_tag, 0x80);
     }
 }
+
+#[test]
+fn fbstp_rounds_before_range_checking_and_stores_decimal_indefinite() {
+    for (x, masked, want, status) in [
+        (
+            -12345.75,
+            true,
+            [0x46, 0x23, 1, 0, 0, 0, 0, 0, 0, 0x80],
+            0x220,
+        ),
+        (-0.25, true, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80], 0x20),
+        (1e18, true, [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff], 1),
+        (1e18, false, [0xa5; 10], 0x8081),
+    ] {
+        let mut image = [0xa5u8; 11];
+        let mut c = stack_context(1, masked);
+        set_phys(&mut c, 0, x);
+        c.rax = image.as_mut_ptr() as u64;
+        let out = run_test(&[0xdf, 0x30, 0xc3], c);
+        assert_eq!(image[..10], want);
+        assert_eq!(image[10], 0xa5);
+        assert_eq!(out.fpu_top, u16::from(masked));
+        assert_eq!(out.fpu_sw & 0x82a1, status);
+    }
+}
