@@ -53,3 +53,9 @@ fn relative_offsets_are_extended_at_the_source_width() {
     code.extend([0x0f, 0xb7, 0xc3]); // movzx eax,bx
     assert_eq!(jump_targets(&code), Some(vec![0xff80]));
 }
+
+#[test]
+fn a_high_byte_source_keeps_its_own_address_bits() {
+    // mov ebx,0x1234; mov al,bh via MOVZX (full destination)
+    assert_eq!(jump_targets(&[0xbb, 0x34, 0x12, 0, 0, 0x0f, 0xb6, 0xc7]), Some(vec![0x12]));
+}

@@ -315,14 +315,13 @@ impl RegisterValueSet {
 
 /// Reads a possibly sub-width register from its 64-bit container, masked to the operand width.
 fn read_reg(state: &RegisterValueSet, reg: Register) -> ValueSet {
-    // AH/BH/CH/DH alias bits 8..15, not the low byte; read them as `Top`.
+    let vs = state.get(reg.full_register());
     if matches!(
         reg,
         Register::AH | Register::BH | Register::CH | Register::DH
     ) {
-        return ValueSet::Top;
+        return vs.map_finite(|v| (v >> 8) & 0xff);
     }
-    let vs = state.get(reg.full_register());
     match reg.size() {
         0 | 8 => vs,
         n => vs.low_bits(n as u32 * 8),
@@ -879,14 +878,13 @@ mod read_reg_tests {
     use super::*;
 
     #[test]
-    fn low_byte_read_is_exact_but_high_byte_read_is_conservative() {
+    fn high_and_low_byte_reads_select_their_respective_bits() {
         let mut state = RegisterValueSet::new();
         state.set(Register::RAX, ValueSet::Constant(0x1234));
 
         assert_eq!(read_reg(&state, Register::AL), ValueSet::Constant(0x34));
         assert_eq!(read_reg(&state, Register::EAX), ValueSet::Constant(0x1234));
-        // AH aliases untracked bits 8..15: must be `Top`, not the low byte.
-        assert_eq!(read_reg(&state, Register::AH), ValueSet::Top);
+        assert_eq!(read_reg(&state, Register::AH), ValueSet::Constant(0x12));
         assert_eq!(read_reg(&state, Register::BH), ValueSet::Top);
     }
 }
