@@ -100,7 +100,7 @@ Optimizations are held to the same standard. A target specialization may not cha
 
 ## Known limitations
 
-* MXCSR rounding control is honored by SSE4.1 rounding and by conversions from floating point to signed integers. Other lifted arithmetic does not generally model MXCSR rounding, FZ/DAZ or sticky exception flags. Do not use Microlift for scientific work, and expect adversarial guests to detect it.
+* MXCSR rounding control is honored by SSE4.1 rounding and by conversions from double to single precision or from floating point to signed integers. Other lifted arithmetic does not generally model MXCSR rounding, FZ/DAZ or sticky exception flags. Do not use Microlift for scientific work, and expect adversarial guests to detect it.
 * x87 is software. Cranelift has no 80-bit float, so the FPU is pure IR, apfloat-verified. Transcendentals share an outlined kernel that is faithful to about 1 ulp, not bit-exact. `FPATAN`, `F2XM1`, `FYL2X` and `FYL2XP1` are unimplemented.
 * NaN emulation overhead. Hosts whose NaN rules differ from x86 (such as AArch64) pay extra comparisons in vectorized floating point.
 * AES-NI is not constant time. Do not rely on guest AES-NI for timing-attack resistance.

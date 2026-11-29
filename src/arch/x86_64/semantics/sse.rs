@@ -321,10 +321,14 @@ impl PackedIntOp {
 
 impl<'a> Lifter<'a> {
     pub(super) fn mxcsr_round_mode(&mut self) -> RoundMode {
+        RoundMode::Mxcsr(self.mxcsr_rc())
+    }
+
+    fn mxcsr_rc(&mut self) -> Value {
         let ctx = self.builder.use_var(self.state.context_ptr);
         let mxcsr = self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32);
         let bits = self.builder.ins().ushr_imm_u(mxcsr, 13);
-        RoundMode::Mxcsr(self.builder.ins().band_imm_u(bits, 3))
+        self.builder.ins().band_imm_u(bits, 3)
     }
 
     fn round_mode(&mut self, imm: u8) -> RoundMode {
@@ -2737,15 +2741,8 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsd2ss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsd2ss")?;
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = self.builder.ins().fdemote(types::F32, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r);
+        let rc = self.mxcsr_rc();
+        let bits = self.f64_bits_to_f32_bits(src_bits, rc);
         self.merge_xmm_dword0(dst_idx, bits);
         Ok(())
     }
@@ -2834,16 +2831,41 @@ impl<'a> Lifter<'a> {
         self.set_reg_val(dst_reg, res)
     }
 
+    /// Correct a nearest conversion by one representable magnitude for directed rounding.
+    /// The sign bit is unchanged, including when a tiny negative value rounds to zero.
+    fn directed_float_bits(
+        &mut self, bits: Value, rc: Value, negative: Value, too_large: Value, too_small: Value,
+    ) -> Value {
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let trunc = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 3);
+        let away = self.builder.ins().select(negative, down, up);
+        let toward = self.builder.ins().select(negative, up, down);
+        let toward = self.builder.ins().bor(toward, trunc);
+        let increment = self.builder.ins().band(too_small, away);
+        let decrement = self.builder.ins().band(too_large, toward);
+        let ty = self.builder.func.dfg.value_type(bits);
+        let increment = self.builder.ins().uextend(ty, increment);
+        let decrement = self.builder.ins().uextend(ty, decrement);
+        let larger = self.builder.ins().iadd(bits, increment);
+        self.builder.ins().isub(larger, decrement)
+    }
+
     /// Convert the `f64` in `bits` (`I64`) to an `f32`'s `I32` bit pattern.
-    fn f64_bits_to_f32_bits(&mut self, bits: Value) -> Value {
+    fn f64_bits_to_f32_bits(&mut self, bits: Value, rc: Value) -> Value {
         let x = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), bits);
         let r = self.builder.ins().fdemote(types::F32, x);
-        self.builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r)
+        let rounded = self.builder.ins().fpromote(types::F64, r);
+        let rounded = self.builder.ins().fabs(rounded);
+        let magnitude = self.builder.ins().fabs(x);
+        let large = self.builder.ins().fcmp(FloatCC::GreaterThan, rounded, magnitude);
+        let small = self.builder.ins().fcmp(FloatCC::LessThan, rounded, magnitude);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0);
+        let bits = self.builder.ins().bitcast(types::I32, MemFlagsData::new(), r);
+        self.directed_float_bits(bits, rc, neg, large, small)
     }
 
     /// Convert the `f32` in `bits` (`I32`) to an `f64`'s `I64` bit pattern.
@@ -2900,20 +2922,11 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtpd2ps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtpd2ps")?;
 
-        if self.vec_mode() {
-            // `fvdemote` narrows into the low two lanes and zeroes the upper half.
-            let src = self.read_xmm_src_vec(instruction, 1)?;
-            let x = self.vec_bitcast(src, types::F64X2);
-            let f = self.builder.ins().fvdemote(x);
-            let r = self.vec_bitcast(f, types::I64X2);
-            self.set_xmm_vec(dst_idx, r);
-            return Ok(());
-        }
-
+        let rc = self.mxcsr_rc();
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
-        let d0 = self.f64_bits_to_f32_bits(src_lo);
-        let d1 = self.f64_bits_to_f32_bits(src_hi);
+        let d0 = self.f64_bits_to_f32_bits(src_lo, rc);
+        let d1 = self.f64_bits_to_f32_bits(src_hi, rc);
         let res_lo = self.pack_dwords(d0, d1);
         let zero = self.builder.ins().iconst(types::I64, 0);
 

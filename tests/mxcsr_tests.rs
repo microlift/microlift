@@ -568,3 +568,27 @@ fn approximate_reciprocals_flush_denormals_with_mxcsr_at_reset() {
         assert_eq!(out.ctx.xmm.0[3][0] as u32, 0x7f80_0000);
     }
 }
+
+#[test]
+fn narrowing_doubles_obeys_guest_rounding_at_ties_and_range_limits() {
+    let midpoint = 1.0 + 2.0f64.powi(-24);
+    let tiny = 2.0f64.powi(-150);
+    for (x, lower, upper, nearest) in [
+        (midpoint, 0x3f80_0000u32, 0x3f80_0001u32, 0x3f80_0000u32),
+        (tiny, 0, 1, 0),
+        (f64::MAX, f32::MAX.to_bits(), f32::INFINITY.to_bits(), f32::INFINITY.to_bits()),
+    ] {
+        for (rc, (positive, negative)) in [(nearest, nearest), (lower, upper), (upper, lower), (lower, lower)].into_iter().enumerate() {
+            for vector in [false, true] {
+                let mut ctx = RegisterContext::default();
+                ctx.mxcsr |= (rc as u32) << 13;
+                ctx.xmm.0[1] = [x.to_bits(), (-x).to_bits()];
+                ctx.xmm.0[2] = [u64::MAX; 2];
+                let out = LiftTest::new(&[0x66, 0x0f, 0x5a, 0xc1, 0xf2, 0x0f, 0x5a, 0xd1, 0xc3])
+                    .with_config(|c| c.use_vector_xmm = vector).ctx(ctx).run().ctx;
+                assert_eq!(out.xmm.0[0], [u64::from(negative | 1 << 31) << 32 | u64::from(positive), 0]);
+                assert_eq!(out.xmm.0[2], [0xffff_ffff_0000_0000 | u64::from(positive), u64::MAX]);
+            }
+        }
+    }
+}
