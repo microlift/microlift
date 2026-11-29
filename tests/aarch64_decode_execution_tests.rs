@@ -811,3 +811,23 @@ fn long_multiply_uses_w_sources_and_x_accumulator_for_every_sign() {
     let product = u64::from(u32::MAX - 1) * 3;
     assert_eq!((out.x[4], out.x[6]), (10 + product, 10u64.wrapping_sub(product)));
 }
+
+#[test]
+fn carry_arithmetic_handles_wrapped_equal_results_and_overflow() {
+    for (word, a, b, carry, result, flags) in [
+        (0xba02_0020, 0, u64::MAX, 1, 0, (0, 1, 1, 0)),
+        (0xba02_0020, i64::MAX as u64, 0, 1, 1 << 63, (1, 0, 0, 1)),
+        (0xfa02_0020, 4, 5, 0, u64::MAX - 1, (1, 0, 0, 0)),
+        (0x7a02_0020, 0x8000_0000, 1, 1, 0x7fff_ffff, (0, 0, 1, 1)),
+        (0x9a02_0020, 9, 3, 1, 13, (1, 1, 1, 1)),
+        (0xda02_0020, 9, 3, 0, 5, (1, 1, 0, 1)),
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = a;
+        ctx.x[2] = b;
+        (ctx.n, ctx.z, ctx.c, ctx.vf) = (1, 1, carry, 1);
+        let out = run(&[word, 0xd65f_03c0], ctx);
+        assert_eq!(out.x[0], result);
+        assert_eq!((out.n, out.z, out.c, out.vf), flags);
+    }
+}

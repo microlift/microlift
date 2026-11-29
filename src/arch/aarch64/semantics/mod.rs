@@ -49,6 +49,9 @@ impl<'a> Lifter64<'a> {
             Opcode::MOVZ => self.handle_movz(op0, op1),
             Opcode::MOVN => self.handle_movn(op0, op1),
             Opcode::MOVK => self.handle_movk(op0, op1),
+            Opcode::ADC | Opcode::ADCS | Opcode::SBC | Opcode::SBCS => {
+                self.handle_carry(op0, op1, op2, instr.inst.opcode)
+            }
             Opcode::ADD => self.handle_addsub(op0, op1, op2, false, false),
             Opcode::ADDS => self.handle_addsub(op0, op1, op2, false, true),
             Opcode::SUB => self.handle_addsub(op0, op1, op2, true, false),
@@ -368,6 +371,29 @@ impl<'a> Lifter64<'a> {
         let insert = self.builder.ins().iconst(ty, (imm << shift) as i64);
         let new = self.builder.ins().bor(cleared, insert);
         self.write_reg_val(d, false, ty, new);
+        Ok(())
+    }
+
+    fn handle_carry(&mut self, dst: Operand, lhs: Operand, rhs: Operand, opcode: Opcode) -> crate::Result<()> {
+        let (rd, size, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("carry", dst))?;
+        let ty = size_ty(size);
+        let a = self.read_source(lhs, ty)?;
+        let b = self.read_source(rhs, ty)?;
+        let b = if matches!(opcode, Opcode::SBC | Opcode::SBCS) { self.builder.ins().bnot(b) } else { b };
+        let carry = self.get_flag(Nzcv::C);
+        let carry_wide = self.builder.ins().uextend(ty, carry);
+        let partial = self.builder.ins().iadd(a, b);
+        let result = self.builder.ins().iadd(partial, carry_wide);
+        if matches!(opcode, Opcode::ADCS | Opcode::SBCS) {
+            self.set_nzcv(a, b, result, ty, false);
+            // Adding an all-ones operand with carry wraps back to a.
+            let same = self.builder.ins().icmp(IntCC::Equal, result, a);
+            let wrapped_equal = self.builder.ins().band(same, carry);
+            let wrapped_less = self.get_flag(Nzcv::C);
+            let out = self.builder.ins().bor(wrapped_less, wrapped_equal);
+            self.set_flag(Nzcv::C, out);
+        }
+        self.write_reg_val(rd, false, ty, result);
         Ok(())
     }
 
