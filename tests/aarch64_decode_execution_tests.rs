@@ -615,3 +615,16 @@ fn cfinv_inverts_only_carry() {
         assert_eq!((out.n, out.z, out.c, out.vf), (1, 0, c ^ 1, 1));
     }
 }
+
+#[test]
+fn ordered_scalar_transfers_require_the_fixed_register_fields() {
+    for (bad, good) in [
+        (0xc89e_fc20, 0xc89f_fc20), // stlr x0, [x1]
+        (0x08df_f820, 0x08df_fc20), // ldarb w0, [x1]
+        (0xc89e_7c20, 0xc89f_7c20), // stllr x0, [x1]
+        (0x48df_7820, 0x48df_7c20), // ldlarh w0, [x1]
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
