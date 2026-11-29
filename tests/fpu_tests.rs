@@ -1332,3 +1332,19 @@ fn fstp_of_an_empty_slot_uses_the_destination_format_and_honors_the_invalid_mask
         }
     }
 }
+
+#[test]
+fn fcmov_checks_both_stack_operands_even_when_the_condition_is_false() {
+    for tag in 0..3 {
+        for masked in [false, true] {
+            for carry in [0, 1] {
+                let mut ctx = stack_context(tag, masked);
+                ctx.cf = carry;
+                let out = run_test(&[0xda, 0xc1, 0xc3], ctx); // fcmovb st(0),st(1)
+                assert_eq!(out.fpu_sw & 0x41, 0x41);
+                assert_eq!(out.fpr[0], if masked { INDEFINITE } else { ctx.fpr[0] });
+                assert_eq!(out.fpu_tag, if masked { tag | 1 } else { tag });
+            }
+        }
+    }
+}

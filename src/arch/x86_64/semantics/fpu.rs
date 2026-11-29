@@ -174,6 +174,7 @@ impl<'a> Lifter<'a> {
         let sw = self.ctx_load(types::I16, ctx, off);
         let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
         let set = self.builder.ins().bor_imm_u(sw, flags);
+        let set = if flags & 0x40 != 0 { self.builder.ins().band_imm_u(set, !SW_C1) } else { set };
         let set = self.fpu_pending_status(set, cw);
         let status = self.builder.ins().select(raised, set, sw);
         self.ctx_store(status, ctx, off);
@@ -1153,9 +1154,18 @@ impl<'a> Lifter<'a> {
         let i = self.fpu_st_index(instruction, op_index)?;
         let (cur_mant, cur_se) = self.fpu_read_st_raw(0);
         let (new_mant, new_se) = self.fpu_read_st_raw(i);
+        let dst_empty = self.fpu_empty(0);
+        let src_empty = self.fpu_empty(i);
+        let empty = self.builder.ins().bor(dst_empty, src_empty);
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
         let sel_mant = self.builder.ins().select(cond, new_mant, cur_mant);
         let sel_se = self.builder.ins().select(cond, new_se, cur_se);
-        self.fpu_write_st_raw(0, sel_mant, sel_se);
+        let (mant, se) = self.fpu_indefinite_if(empty, (sel_mant, sel_se));
+        self.fpu_write_st_raw(0, mant, se);
+        let top = self.fpu_load_top();
+        self.fpu_set_tag_phys(top, true);
+        self.fpu_end_result(done);
         Ok(())
     }
 
