@@ -486,3 +486,38 @@ fn segmented_rip_relative_call_reads_the_indirect_slot() {
         assert_eq!(ctx.imported_function_va, target);
     }
 }
+
+#[test]
+fn fixed_address_eip_relative_imports_intercept_the_registered_slot() {
+    use microlift::core::AddressMode;
+    let bytes = [0x67, 0xff, 0x15, 0xf9, 0x0f, 0, 0, 0xc3]; // call [eip+0xff9]
+    let mut config = LifterConfig {
+        address_mode: AddressMode::Direct,
+        ..Default::default()
+    };
+    config.register_slow_import(IMPORT_VA);
+    let ir = microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(
+        &bytes, LIFT_BASE, config,
+    )
+    .unwrap()
+    .display()
+    .to_string();
+    // The intercepted call does not load a callee address from guest memory.
+    let mut ordinary = LifterConfig {
+        address_mode: AddressMode::Direct,
+        ..Default::default()
+    };
+    ordinary.register_slow_import(IMPORT_VA);
+    let reference = microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(
+        &[0x2e, 0xff, 0x15, 0xf9, 0x0f, 0, 0, 0xc3],
+        LIFT_BASE,
+        ordinary,
+    )
+    .unwrap()
+    .display()
+    .to_string();
+    assert_eq!(
+        ir.matches("load.i64").count(),
+        reference.matches("load.i64").count()
+    );
+}

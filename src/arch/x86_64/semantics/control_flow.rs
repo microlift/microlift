@@ -239,7 +239,9 @@ impl<'a> Lifter<'a> {
                 self.emit_indirect_call_exit(target_val)
             }
             OpKind::Memory => {
-                if instruction.memory_base() == Register::RIP
+                if (instruction.memory_base() == Register::RIP
+                    || (instruction.memory_base() == Register::EIP
+                        && self.config.address_mode == crate::core::AddressMode::Direct))
                     && instruction.memory_index() == Register::None
                     && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
                 {
