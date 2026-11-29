@@ -154,3 +154,14 @@ fn a_writable_overlay_invalidates_a_read_only_table_entry() {
     let overlay = MemorySegment::new(0x2003, vec![0], true);
     assert!(analyze_jump_tables(&code, 0x1000, &[word, overlay]).is_empty());
 }
+
+#[test]
+fn a_table_pointer_can_be_formed_by_eip_relative_lea() {
+    let code = [
+        0x67, 0x48, 0x8d, 0x0d, 0xf8, 0x0f, 0, 0, // lea rcx,[eip+0xff8]
+        0xff, 0x24, 0xc1, // jmp [rcx+rax*8]
+    ];
+    let data = MemorySegment::new(0x2000, 0x1000u64.to_le_bytes().to_vec(), false);
+    let tables = analyze_jump_tables(&code, 0x1000, &[data]);
+    assert_eq!(tables[&0x1008].table, 0x2000);
+}

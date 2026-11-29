@@ -247,7 +247,7 @@ fn resolve_const(instrs: &[Instruction], before: usize, reg: Register, depth: u3
         return None;
     }
     let value = match def.mnemonic() {
-        Mnemonic::Lea if def.memory_base() == Register::RIP => Some(def.memory_displacement64()),
+        Mnemonic::Lea if def.is_ip_rel_memory_operand() => Some(def.ip_rel_memory_address()),
         Mnemonic::Lea if def.memory_base() == Register::None && def.memory_index() == Register::None => {
             Some(def.memory_displacement64())
         }
