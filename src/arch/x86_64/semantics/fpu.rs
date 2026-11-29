@@ -152,6 +152,51 @@ impl<'a> Lifter<'a> {
         self.builder.seal_block(done);
     }
 
+    fn fpu_empty(&mut self, index: u32) -> Value {
+        let phys = self.fpu_phys_index(index);
+        let tag = self.fpu_load_tag();
+        let tag = self.builder.ins().ushr(tag, phys);
+        let live = self.builder.ins().band_imm_u(tag, 1);
+        self.builder.ins().icmp_imm_s(IntCC::Equal, live, 0)
+    }
+
+    fn fpu_indefinite_if(&mut self, fault: Value, (mant, se): F80) -> F80 {
+        let indefinite = self.builder.ins().iconst(types::I64, 0xc000_0000_0000_0000u64 as i64);
+        let special = self.builder.ins().iconst(types::I32, 0xffff);
+        (self.builder.ins().select(fault, indefinite, mant),
+         self.builder.ins().select(fault, special, se))
+    }
+
+    /// Record a sticky exception and return whether it blocks the normal result.
+    fn fpu_exception(&mut self, raised: Value, flags: i64) -> Value {
+        let ctx = self.fpu_ctx_ptr();
+        let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, off);
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let set = self.builder.ins().bor_imm_u(sw, flags);
+        let set = self.fpu_pending_status(set, cw);
+        let status = self.builder.ins().select(raised, set, sw);
+        self.ctx_store(status, ctx, off);
+        let mask = self.builder.ins().band_imm_u(cw, flags & 0x3f);
+        let unmasked = self.builder.ins().icmp_imm_s(IntCC::Equal, mask, 0);
+        self.builder.ins().band(raised, unmasked)
+    }
+
+    fn fpu_begin_result(&mut self, blocked: Value) -> Block {
+        let write = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.ins().brif(blocked, done, &[], write, &[]);
+        self.builder.switch_to_block(write);
+        self.builder.seal_block(write);
+        done
+    }
+
+    fn fpu_end_result(&mut self, done: Block) {
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
+    }
+
     /// Pop: mark `ST(0)` empty in the tag word and increment `TOP`.
     fn fpu_pop(&mut self) {
         let top = self.fpu_load_top();
@@ -684,9 +729,21 @@ impl<'a> Lifter<'a> {
         };
         let (a_mant, a_se) = self.fpu_read_st_raw(0);
         let (b_mant, b_se) = self.fpu_read_st_raw(i);
+        let a_empty = self.fpu_empty(0);
+        let b_empty = self.fpu_empty(i);
+        let fault = self.builder.ins().bor(a_empty, b_empty);
+        self.fpu_clear_c1();
+        let blocked = self.fpu_exception(fault, 0x41);
+        let done = self.fpu_begin_result(blocked);
+        let (a_mant, a_se) = self.fpu_indefinite_if(a_empty, (a_mant, a_se));
+        let (b_mant, b_se) = self.fpu_indefinite_if(b_empty, (b_mant, b_se));
         self.fpu_write_st_raw(0, b_mant, b_se);
         self.fpu_write_st_raw(i, a_mant, a_se);
-        self.fpu_clear_c1();
+        let top = self.fpu_phys_index(0);
+        let other = self.fpu_phys_index(i);
+        self.fpu_set_tag_phys(top, true);
+        self.fpu_set_tag_phys(other, true);
+        self.fpu_end_result(done);
         Ok(())
     }
 

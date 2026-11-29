@@ -18,6 +18,7 @@ fn set_phys(ctx: &mut RegisterContext, phys: usize, v: f64) {
     use microlift::context::f64_bits_to_f80;
     let (mant, se) = f64_bits_to_f80(v.to_bits());
     ctx.fpr[phys] = [mant, se as u64];
+    ctx.fpu_tag |= 1 << phys;
 }
 
 fn check_fxsave_image(bytes: &[u8], seed: u8) {
@@ -1251,4 +1252,39 @@ fn x87_load_checks_the_destination_tag_and_reports_stack_overflow() {
     let ctx = RegisterContext { fpu_sw: 0x200, ..Default::default() };
     let out = run_test(&[0xd9, 0xe8, 0xc3], ctx);
     assert_eq!(out.fpu_sw & 0x200, 0);
+}
+
+fn stack_context(tag: u16, masked: bool) -> RegisterContext {
+    let mut ctx = RegisterContext::default();
+    ctx.fpu_tag = tag;
+    ctx.fpu_cw = (ctx.fpu_cw & !1) | u16::from(masked);
+    ctx.fpr[0] = [1 << 63, 0x3fff];
+    ctx.fpr[1] = [1 << 63, 0x4000];
+    ctx
+}
+const INDEFINITE: [u64; 2] = [0xc000_0000_0000_0000, 0xffff];
+
+#[test]
+fn fxch_substitutes_only_the_empty_stack_slots() {
+    for tag in 0..4 {
+        for masked in [false, true] {
+            let ctx = stack_context(tag, masked);
+            let out = run_test(&[0xd9, 0xc9, 0xc3], ctx);
+            if tag == 3 || masked {
+                assert_eq!(out.fpu_tag, 3);
+                assert_eq!(
+                    out.fpr[0],
+                    if tag & 2 == 0 { INDEFINITE } else { ctx.fpr[1] }
+                );
+                assert_eq!(
+                    out.fpr[1],
+                    if tag & 1 == 0 { INDEFINITE } else { ctx.fpr[0] }
+                );
+            } else {
+                assert_eq!(out.fpr, ctx.fpr);
+                assert_eq!(out.fpu_tag, tag);
+            }
+            assert_eq!(out.fpu_sw & 0x41, if tag == 3 { 0 } else { 0x41 });
+        }
+    }
 }
