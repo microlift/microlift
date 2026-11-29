@@ -1179,3 +1179,37 @@ fn resolved_indirect_transfers_reach_the_target_block() {
         assert_eq!(vsa.indirect_targets(instructions.last().unwrap()), Some(vec![0x1008]));
     }
 }
+
+#[test]
+fn a_writable_subrange_overrides_an_immutable_jump_slot_in_either_order() {
+    use microlift::context::MemorySegment;
+    let slot = MemorySegment::new(0x2000, 42u64.to_le_bytes().to_vec(), false);
+    let instructions = decode_at(&[0xff, 0x25, 0xfa, 0x0f, 0, 0], 0x1000);
+    for (at, expected) in [
+        (0x1fff, Some(vec![42])),
+        (0x2000, None),
+        (0x2007, None),
+        (0x2008, Some(vec![42])),
+    ] {
+        let writable = MemorySegment::new(at, vec![0], true);
+        for segments in [
+            vec![slot.clone(), writable.clone()],
+            vec![writable.clone(), slot.clone()],
+        ] {
+            let mut vsa = ValueSetAnalyzer::with_segments(segments);
+            vsa.analyze(&instructions);
+            assert_eq!(vsa.indirect_targets(&instructions[0]), expected);
+        }
+    }
+}
+
+#[test]
+fn a_relocation_inside_a_wider_load_invalidates_its_value() {
+    use microlift::context::MemorySegment;
+    let instructions = decode_at(&[0xff, 0x25, 0xfa, 0x0f, 0, 0], 0x1000); // jmp [0x2000]
+    let mut vsa = ValueSetAnalyzer::with_segments(vec![
+        MemorySegment::new(0x2000, 42u64.to_le_bytes().to_vec(), false),
+    ]).with_relocation_addresses([0x2004].into_iter().collect());
+    vsa.analyze(&instructions);
+    assert_eq!(vsa.indirect_targets(&instructions[0]), None);
+}

@@ -677,38 +677,29 @@ impl ValueSetAnalyzer {
                     return ValueSet::Top;
                 };
 
-                // Relocation slot: Top, never the pre-relocation value.
-                if self.relocation_addresses.contains(&addr) {
+                let size = match inst.memory_size() {
+                    MemorySize::UInt8 | MemorySize::Int8 => 1,
+                    MemorySize::UInt16 | MemorySize::Int16 => 2,
+                    MemorySize::UInt32 | MemorySize::Int32 | MemorySize::DwordOffset => 4,
+                    MemorySize::UInt64 | MemorySize::Int64 | MemorySize::QwordOffset => 8,
+                    _ => return ValueSet::Top,
+                };
+                // Any relocated byte makes the whole operand runtime-dependent.
+                if !self.relocation_addresses.is_empty() && (0..size).any(|i| {
+                    self.relocation_addresses.contains(&addr.wrapping_add(i as u64))
+                }) {
                     return ValueSet::Top;
                 }
 
-                for segment in &self.segments {
-                    if segment.contains(addr) {
-                        if segment.writable {
-                            return ValueSet::Top; // Writable is unpredictable
-                        }
-
-                        let size = match inst.memory_size() {
-                            MemorySize::UInt8 | MemorySize::Int8 => 1,
-                            MemorySize::UInt16 | MemorySize::Int16 => 2,
-                            MemorySize::UInt32 | MemorySize::Int32 | MemorySize::DwordOffset => 4,
-                            MemorySize::UInt64 | MemorySize::Int64 | MemorySize::QwordOffset => 8,
-                            _ => return ValueSet::Top,
-                        };
-
-                        if let Some(val) = segment.read(addr, size) {
-                            let val = match inst.memory_size() {
-                                MemorySize::Int8 => val as i8 as i64,
-                                MemorySize::Int16 => val as i16 as i64,
-                                MemorySize::Int32 => val as i32 as i64,
-                                _ => val as i64,
-                            };
-                            return ValueSet::Constant(val);
-                        }
-                    }
-                }
-
-                ValueSet::Top
+                let Some(val) = MemorySegment::read_immutable(&self.segments, addr, size) else {
+                    return ValueSet::Top;
+                };
+                ValueSet::Constant(match inst.memory_size() {
+                    MemorySize::Int8 => val as i8 as i64,
+                    MemorySize::Int16 => val as i16 as i64,
+                    MemorySize::Int32 => val as i32 as i64,
+                    _ => val as i64,
+                })
             }
 
             _ => ValueSet::Top,
