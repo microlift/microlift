@@ -1264,3 +1264,17 @@ fn directed_quotients_use_an_exact_remainder() {
         assert_eq!(out.xmm.0[0], [third + 1, third | (1 << 63)]);
     }
 }
+
+#[test]
+fn products_and_quotients_set_precision_only_for_inexact_results() {
+    for v in [false, true] {
+        for (op, a, b, pe) in [
+            (0x59, 0x3f800001, 0x3f800001, 32),
+            (0x5e, 0x3f800000, 0x40400000, 32),
+            (0x5e, 0x3f800000, 0x40000000, 0),
+        ] {
+            let out = numeric_result(&[0xf3, 0x0f, op, 0xc1], [a, 0], [b, 0], 0x1f80, v);
+            assert_eq!(out.mxcsr & 32, pe);
+        }
+    }
+}

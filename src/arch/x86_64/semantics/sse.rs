@@ -1545,6 +1545,8 @@ impl<'a> Lifter<'a> {
         let ordinary = self.builder.ins().band(ordinary_a, ordinary_b);
         let large = self.builder.ins().band(large, ordinary);
         let small = self.builder.ins().band(small, ordinary);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 0x20);
         let rc = self.mxcsr_rc();
         self.fp_round_magnitude(r, large, small, rc)
     }
