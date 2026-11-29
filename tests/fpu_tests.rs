@@ -1538,3 +1538,29 @@ fn floating_division_by_zero_is_pending_or_returns_signed_infinity() {
         );
     }
 }
+
+#[test]
+fn invalid_arithmetic_distinguishes_nan_propagation_from_generated_invalids() {
+    let inf = [1 << 63, 0x7fff];
+    let qnan = [0xc000000000000042, 0x7fff];
+    let snan = [0x8000000000000042, 0x7fff];
+    for (op, a, b, invalid) in [
+        (0xc1, inf, [1 << 63, 0xffff], true),
+        (0xc9, inf, [0, 0], true),
+        (0xf1, [0, 0], [0, 0], true),
+        (0xc1, qnan, inf, false),
+        (0xc1, snan, qnan, true),
+    ] {
+        for masked in [true, false] {
+            let mut ctx = stack_context(3, masked);
+            ctx.fpr[0] = a;
+            ctx.fpr[1] = b;
+            let out = run_test(&[0xd8, op, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 1, u16::from(invalid));
+            if invalid && !masked {
+                assert_eq!(out.fpr[0], a);
+                assert_eq!(out.fpu_sw & 0x8080, 0x8080);
+            }
+        }
+    }
+}

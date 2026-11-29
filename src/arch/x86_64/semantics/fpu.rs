@@ -178,6 +178,13 @@ impl<'a> Lifter<'a> {
         empty
     }
 
+    fn fpu_is_quiet_nan(&mut self, (mant, se): F80) -> Value {
+        let exp = self.builder.ins().band_imm_u(se, 0x7fff);
+        let special = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0x7fff);
+        let quiet = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, mant, 0xc000_0000_0000_0000u64 as i64);
+        self.builder.ins().band(special, quiet)
+    }
+
     /// A signaling NaN or an unsupported explicit-integer-bit encoding.
     fn fpu_invalid_operand(&mut self, (mant, se): F80) -> Value {
         let exp = self.builder.ins().band_imm_u(se, 0x7fff);
@@ -913,8 +920,6 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<()> {
         let (dst_idx, (dm, dse), (sm, sse)) = self.fpu_binop_operands_raw(instruction)?;
         let empty = self.fpu_operands_empty(instruction);
-        let blocked = self.fpu_exception(empty, 0x41);
-        let done = self.fpu_begin_result(blocked);
         // Reverse forms swap operands and share one helper.
         let (kernel, args) = match op {
             FpuOp::Add => (F80Kernel::Add, [dm, dse, sm, sse]),
@@ -924,25 +929,56 @@ impl<'a> Lifter<'a> {
             FpuOp::Div => (F80Kernel::Div, [dm, dse, sm, sse]),
             FpuOp::Divr => (F80Kernel::Div, [sm, sse, dm, dse]),
         };
-        let division = if kernel == F80Kernel::Div {
+        let divzero = if kernel == F80Kernel::Div {
             let num_exp = self.builder.ins().band_imm_u(args[1], 0x7fff);
             let finite = self.builder.ins().icmp_imm_s(IntCC::NotEqual, num_exp, 0x7fff);
             let nz = self.builder.ins().icmp_imm_s(IntCC::NotEqual, args[0], 0);
-            let valid = self.fpu_invalid_operand((args[0], args[1]));
-            let finite = self.builder.ins().band_not(finite, valid);
             let numerator = self.builder.ins().band(finite, nz);
             let de = self.builder.ins().band_imm_u(args[3], 0x7fff);
             let ez = self.builder.ins().icmp_imm_s(IntCC::Equal, de, 0);
             let mz = self.builder.ins().icmp_imm_s(IntCC::Equal, args[2], 0);
             let zero = self.builder.ins().band(ez, mz);
-            let divzero = self.builder.ins().band(numerator, zero);
-            let divzero = self.builder.ins().band_not(divzero, empty);
-            let blocked = self.fpu_exception(divzero, 1 << 2);
-            Some(self.fpu_begin_result(blocked))
+            Some(self.builder.ins().band(numerator, zero))
         } else {
             None
         };
         let (rm, rse) = self.f80_value_kernel(kernel, &args);
+        let lhs = (dm, dse);
+        let rhs = (sm, sse);
+        let q1 = self.fpu_is_quiet_nan(lhs);
+        let q2 = self.fpu_is_quiet_nan(rhs);
+        let propagated = self.builder.ins().bor(q1, q2);
+        let bad1 = self.fpu_invalid_operand(lhs);
+        let bad2 = self.fpu_invalid_operand(rhs);
+        let operand_invalid = self.builder.ins().bor(bad1, bad2);
+        let nan = self.fpu_is_quiet_nan((rm, rse));
+        let generated = self.builder.ins().band_not(nan, propagated);
+        let invalid = self.builder.ins().bor(generated, operand_invalid);
+        // Stack underflow, invalid arithmetic, then divide by zero. Record just
+        // the highest-priority exception and decide writeback once per site.
+        let mut flags = self.builder.ins().iconst(types::I16, 0);
+        if let Some(divzero) = divzero {
+            let ze = self.builder.ins().iconst(types::I16, 4);
+            flags = self.builder.ins().select(divzero, ze, flags);
+        }
+        let ie = self.builder.ins().iconst(types::I16, 1);
+        let sf = self.builder.ins().iconst(types::I16, 0x41);
+        let flags = self.builder.ins().select(invalid, ie, flags);
+        let flags = self.builder.ins().select(empty, sf, flags);
+        let ctx = self.fpu_ctx_ptr();
+        let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let sw = self.ctx_load(types::I16, ctx, off);
+        let cleared = self.builder.ins().band_imm_u(sw, !SW_C1);
+        let sw = self.builder.ins().select(empty, cleared, sw);
+        let unmasked = self.builder.ins().band_not(flags, cw);
+        let unmasked = self.builder.ins().band_imm_u(unmasked, 0x3f);
+        let blocked = self.builder.ins().icmp_imm_s(IntCC::NotEqual, unmasked, 0);
+        let sw = self.builder.ins().bor(sw, flags);
+        let pending = self.builder.ins().bor_imm_u(sw, 0x8080);
+        let sw = self.builder.ins().select(blocked, pending, sw);
+        self.ctx_store(sw, ctx, off);
+        let done = self.fpu_begin_result(blocked);
         let rse = if matches!(op, FpuOp::Add | FpuOp::Sub | FpuOp::Subr) {
             let signs = self.builder.ins().bxor(dse, sse);
             let signs = self.builder.ins().band_imm_u(signs, 0x8000);
@@ -970,7 +1006,6 @@ impl<'a> Lifter<'a> {
         if pop {
             self.fpu_pop();
         }
-        if let Some(end) = division { self.fpu_end_result(end); }
         self.fpu_end_result(done);
         Ok(())
     }
