@@ -1429,3 +1429,48 @@ fn empty_comparisons_report_unordered_and_only_pop_when_masked() {
         }
     }
 }
+
+#[test]
+fn ordered_and_quiet_x87_compares_distinguish_signaling_from_quiet_nan() {
+    for (ins, quiet) in [
+        ([0xd8, 0xd9, 0xc3], false),
+        ([0xdd, 0xe9, 0xc3], true),
+        ([0xdf, 0xf1, 0xc3], false),
+        ([0xdf, 0xe9, 0xc3], true),
+        ([0xd9, 0xe4, 0xc3], false), // FTST tests ST(0) against zero.
+    ] {
+        for (mant, snan) in [(0xc000000000000123, false), (0x8000000000000123, true)] {
+            for masked in [true, false] {
+                let mut ctx = stack_context(3, masked);
+                let ftst = ins[0] == 0xd9;
+                let eflags = ins[0] == 0xdf;
+                ctx.fpr[usize::from(!ftst)] = [mant, 0x7fff];
+                ctx.fpu_sw = 0x4200; // Preserve a distinguishable relation and test C1.
+                ctx.zf = 1;
+                ctx.cf = 0;
+                ctx.set_pf(false);
+                ctx.of = 1;
+                ctx.sf = 1;
+                ctx.set_af(true);
+                let out = run_test(&ins, ctx);
+                let invalid = snan || !quiet;
+                assert_eq!(out.fpu_sw & 1, u16::from(invalid));
+                let completed = masked || !invalid;
+                assert_eq!(out.fpu_top, u16::from(!ftst && completed));
+                let expected_cc = if !eflags && completed { 0x4500 } else { 0x4000 };
+                assert_eq!(out.fpu_sw & 0x4700, expected_cc);
+                if eflags {
+                    assert_eq!((out.zf, out.pf(), out.cf), (1, completed, u8::from(completed)));
+                    assert_eq!((out.of, out.sf, out.af()), (0, 0, false));
+                } else {
+                    assert_eq!((out.zf, out.pf(), out.cf), (1, false, 0));
+                    assert_eq!((out.of, out.sf, out.af()), (1, 1, true));
+                }
+                assert_eq!(
+                    out.fpu_sw & 0x8080,
+                    if invalid && !masked { 0x8080 } else { 0 }
+                );
+            }
+        }
+    }
+}

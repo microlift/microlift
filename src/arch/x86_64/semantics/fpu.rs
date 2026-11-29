@@ -178,6 +178,21 @@ impl<'a> Lifter<'a> {
         empty
     }
 
+    /// A signaling NaN or an unsupported explicit-integer-bit encoding.
+    fn fpu_invalid_operand(&mut self, (mant, se): F80) -> Value {
+        let exp = self.builder.ins().band_imm_u(se, 0x7fff);
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exp, 0);
+        let missing_bit = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
+        let unsupported = self.builder.ins().band(nonzero, missing_bit);
+        let special = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0x7fff);
+        let signaling = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, mant, i64::MIN);
+        let quiet_bit = self.builder.ins().band_imm_u(mant, 1 << 62);
+        let not_quiet = self.builder.ins().icmp_imm_s(IntCC::Equal, quiet_bit, 0);
+        let signaling = self.builder.ins().band(signaling, not_quiet);
+        let signaling = self.builder.ins().band(special, signaling);
+        self.builder.ins().bor(unsupported, signaling)
+    }
+
     fn fpu_indefinite_if(&mut self, fault: Value, (mant, se): F80) -> F80 {
         let indefinite = self.builder.ins().iconst(types::I64, 0xc000_0000_0000_0000u64 as i64);
         let special = self.builder.ins().iconst(types::I32, 0xffff);
@@ -1096,6 +1111,17 @@ impl<'a> Lifter<'a> {
         (r[0], r[1], r[2])
     }
 
+    fn fpu_compare_invalid(&mut self, inst: &Instruction, a: F80, b: F80, unordered: Value) -> Value {
+        use iced_x86::Mnemonic::*;
+        if matches!(inst.mnemonic(), Fucom | Fucomp | Fucompp | Fucomi | Fucomip) {
+            let first = self.fpu_invalid_operand(a);
+            let second = self.fpu_invalid_operand(b);
+            self.builder.ins().bor(first, second)
+        } else {
+            unordered
+        }
+    }
+
     /// Resolve a compare's raw 80-bit source (and stack index): `FCOM`/`FUCOM` take `ST(i)` or memory; the `...I` forms two `ST` operands.
     fn fpu_cmp_src(&mut self, instruction: &Instruction) -> crate::Result<(Value, Value)> {
         if instruction.op_count() == 0 {
@@ -1117,7 +1143,6 @@ impl<'a> Lifter<'a> {
     }
 
     /// FCOM/FCOMP/FUCOM/FUCOMP/FTST - compare `ST(0)` and set C0/C2/C3; `pop` selects the popping variant.
-    /// Ordered and unordered forms lift identically; their exception differences are not modelled.
     pub(super) fn handle_fcom(
         &mut self,
         instruction: &Instruction,
@@ -1127,8 +1152,12 @@ impl<'a> Lifter<'a> {
         let b = self.fpu_cmp_src(instruction)?;
         let empty = self.fpu_operands_empty(instruction);
         let blocked = self.fpu_exception(empty, 0x41);
-        let done = self.fpu_begin_result(blocked);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
+        let invalid = self.fpu_compare_invalid(instruction, a, b, unord);
+        let blocked_invalid = self.fpu_exception(invalid, 1);
+        let blocked = self.builder.ins().bor(blocked, blocked_invalid);
+        self.fpu_clear_c1();
+        let done = self.fpu_begin_result(blocked);
         let unord = self.builder.ins().bor(unord, empty);
 
         // C3 = ZF-like (equal or unordered), C2 = unordered, C0 = CF-like
@@ -1162,8 +1191,16 @@ impl<'a> Lifter<'a> {
         let b = self.fpu_cmp_src(instruction)?;
         let empty = self.fpu_operands_empty(instruction);
         let blocked = self.fpu_exception(empty, 0x41);
-        let done = self.fpu_begin_result(blocked);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
+        let invalid = self.fpu_compare_invalid(instruction, a, b, unord);
+        let blocked_invalid = self.fpu_exception(invalid, 1);
+        let blocked = self.builder.ins().bor(blocked, blocked_invalid);
+        self.fpu_clear_c1();
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.set_flag(X86Flag::Overflow, zero)?;
+        self.set_flag(X86Flag::Sign, zero)?;
+        self.set_flag(X86Flag::Auxiliary, zero)?;
+        let done = self.fpu_begin_result(blocked);
         let unord = self.builder.ins().bor(unord, empty);
 
         let zf = self.builder.ins().bor(eq, unord);
@@ -1171,10 +1208,6 @@ impl<'a> Lifter<'a> {
         self.set_flag(X86Flag::Zero, zf)?;
         self.set_flag(X86Flag::Parity, unord)?;
         self.set_flag(X86Flag::Carry, cf)?;
-        let zero = self.builder.ins().iconst(types::I8, 0);
-        self.set_flag(X86Flag::Overflow, zero)?;
-        self.set_flag(X86Flag::Sign, zero)?;
-        self.set_flag(X86Flag::Auxiliary, zero)?;
 
         if pop {
             self.fpu_pop();
@@ -1184,14 +1217,18 @@ impl<'a> Lifter<'a> {
     }
 
     /// FTST - compare `ST(0)` with `+0.0`, setting the status-word codes.
-    pub(super) fn handle_ftst(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    pub(super) fn handle_ftst(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
         let zero_mant = self.builder.ins().iconst(types::I64, 0);
         let zero_se = self.builder.ins().iconst(types::I32, 0);
         let empty = self.fpu_empty(0);
         let blocked = self.fpu_exception(empty, 0x41);
-        let done = self.fpu_begin_result(blocked);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, (zero_mant, zero_se));
+        let invalid = self.fpu_compare_invalid(instruction, a, (zero_mant, zero_se), unord);
+        let blocked_invalid = self.fpu_exception(invalid, 1);
+        let blocked = self.builder.ins().bor(blocked, blocked_invalid);
+        self.fpu_clear_c1();
+        let done = self.fpu_begin_result(blocked);
         let unord = self.builder.ins().bor(unord, empty);
         let c3 = self.builder.ins().bor(eq, unord);
         let c0 = self.builder.ins().bor(lt, unord);
