@@ -2587,11 +2587,13 @@ impl<'a> Lifter<'a> {
     pub(super) fn round_sqrt(&mut self, x: Value, nearest: Value) -> Value {
         let ty = self.builder.func.dfg.value_type(x);
         let int = if ty == types::F32 { types::I32 } else { types::I64 };
-        let (signaling, _) = self.fp_classes(x);
+        let (signaling, denormal) = self.fp_classes(x);
         let zero = if ty == types::F32 { self.builder.ins().f32const(0.0) } else { self.builder.ins().f64const(0.0) };
         let negative = self.builder.ins().fcmp(FloatCC::LessThan, x, zero);
         let invalid = self.builder.ins().bor(negative, signaling);
         self.mxcsr_raise(invalid, 1);
+        let denormal = self.builder.ins().band_not(denormal, invalid);
+        self.mxcsr_raise(denormal, 2);
         let b = &mut self.builder;
         let rbits = b.ins().bitcast(int, MemFlagsData::new(), nearest);
         let (above, below) = if ty == types::F32 {

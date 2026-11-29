@@ -930,3 +930,17 @@ fn sqrt_signals_invalid_for_negative_inputs_and_signaling_nans() {
         }
     }
 }
+
+#[test]
+fn sqrt_denormal_exception_follows_input_sign_and_daz() {
+    for v in [false, true] {
+        for (x, csr, expect) in [
+            (1, 0x1f80, 2),
+            ((1u64 << 63) | 1, 0x1f80, 1),
+            ((1u64 << 63) | 1, 0x1fc0, 0),
+        ] {
+            let out = numeric_result(&[0x66, 0x0f, 0x51, 0xc1], [0; 2], [x, 0], csr, v);
+            assert_eq!(out.mxcsr & 3, expect);
+        }
+    }
+}
