@@ -371,3 +371,14 @@ fn pmul_accepts_only_byte_elements() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn round_to_odd_narrows_doubles_to_singles() {
+    for (bad, good) in [
+        (0x2e21_69af, 0x2e61_69af), // fcvtxn v15.2s, v13.2d
+        (0x6e21_6ba9, 0x6e61_6ba9), // fcvtxn2 v9.4s, v29.2d
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
