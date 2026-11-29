@@ -774,15 +774,15 @@ fn test_fcos_out_of_range_sets_c2() {
 
 #[test]
 fn test_fcos_nan_and_infinity() {
-    // Check the exact 80-bit indefinite encoding, including its sign and payload.
+    // A NaN propagates; either infinity generates the indefinite.
     for &v in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let ctx = fcos(v);
         let phys = ctx.fpu_top as usize;
         let [mant, se] = ctx.fpr[phys];
         assert_eq!(
             (mant, se as u16),
-            (0xC000_0000_0000_0000, 0xFFFF),
-            "cos({v}) must be the QNaN indefinite"
+            (0xC000_0000_0000_0000, if v.is_nan() { 0x7FFF } else { 0xFFFF }),
+            "cos({v})"
         );
         assert_eq!(
             ctx.fpu_sw & (1 << 10),
@@ -917,8 +917,8 @@ fn test_fsin_nan_and_infinity() {
         let [mant, se] = ctx.fpr[ctx.fpu_top as usize];
         assert_eq!(
             (mant, se as u16),
-            (0xC000_0000_0000_0000, 0xFFFF),
-            "sin({v}) must be the QNaN indefinite"
+            (0xC000_0000_0000_0000, if v.is_nan() { 0x7FFF } else { 0xFFFF }),
+            "sin({v})"
         );
     }
 }
@@ -1160,6 +1160,20 @@ fn products_and_quotients_round_gradually_into_extended_subnormals() {
             ctx.fpr[0] = a;
             ctx.fpr[1] = [bit, exponent];
             assert_eq!(run_test(&[0xd8, op, 0xc3], ctx).fpr[0], expected);
+        }
+    }
+}
+
+#[test]
+fn unary_x87_operations_quiet_nan_operands_without_losing_sign_or_payload() {
+    for op in [0xfa, 0xfe, 0xff] { // FSQRT, FSIN, FCOS
+        for se in [0xffff, 0x7fff] {
+            for mant in [0x8000_0000_0000_1234, 0xc000_0000_0000_1234] {
+                let mut ctx = RegisterContext::default();
+                ctx.fpu_tag = 1;
+                ctx.fpr[0] = [mant, se];
+                assert_eq!(run_test(&[0xd9, op, 0xc3], ctx).fpr[0], [mant | 1 << 62, se]);
+            }
         }
     }
 }

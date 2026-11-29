@@ -2,7 +2,7 @@
 //!
 //! Free `emit_*` builders over raw `(mant: i64, se: i32)` pairs (explicit integer bit at 63; `se` = sign at bit 15, biased exponent below).
 //! Free so one body serves inline emission and outlined helpers ([`F80Kernel`]), the default.
-//! NaN results are the QNaN indefinite, and [`emit_f80_trig`] is reduced but not correctly rounded.
+//! Invalid non-NaN operations return the QNaN indefinite, and [`emit_f80_trig`] is reduced but not correctly rounded.
 
 use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
@@ -83,6 +83,14 @@ fn qnan(b: &mut FunctionBuilder) -> (Value, Value) {
     let m = b.ins().iconst(types::I64, QNAN_MANT);
     let se = b.ins().iconst(types::I32, QNAN_SE);
     (m, se)
+}
+
+// Called for a NaN or unsupported operand. Only a genuine NaN carries a payload.
+fn quiet_operand(b: &mut FunctionBuilder, mant: Value, se: Value) -> (Value, Value) {
+    let valid = b.ins().icmp_imm_s(IntCC::SignedLessThan, mant, 0);
+    let quiet = b.ins().bor_imm_u(mant, 1 << 62);
+    let (qm, qse) = qnan(b);
+    (b.ins().select(valid, quiet, qm), b.ins().select(valid, se, qse))
 }
 
 fn inf(b: &mut FunctionBuilder, sign: Value) -> (Value, Value) {
@@ -741,6 +749,7 @@ pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, 
     let a_zero = is_zero(b, am, ase);
     let is_neg = b.ins().icmp_imm_s(IntCC::Equal, sign, 1);
 
+    let (nan_m, nan_se) = quiet_operand(b, am, ase);
     let (am, ebiased) = normalized_operand(b, am, ebiased);
 
     // Radicand scaled so the effective exponent is even: shift 64 for even biased exponent, 63 for odd.
@@ -796,8 +805,8 @@ pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, 
     let se = b.ins().select(a_inf, ise, se);
     let m = b.ins().select(neg_nonzero, qm, m);
     let se = b.ins().select(neg_nonzero, qse, se);
-    let m = b.ins().select(a_nan, qm, m);
-    let se = b.ins().select(a_nan, qse, se);
+    let m = b.ins().select(a_nan, nan_m, m);
+    let se = b.ins().select(a_nan, nan_se, se);
     (m, se)
 }
 
@@ -1273,11 +1282,12 @@ pub fn emit_f80_trig(
         compose_se(b, sign, mag)
     };
 
-    // Infinity is invalid and NaN propagates; both give the QNaN indefinite.
     let (qm, qse) = qnan(b);
-    let bad = b.ins().bor(a_nan, a_inf);
-    let m = b.ins().select(bad, qm, vm);
-    let se = b.ins().select(bad, qse, se);
+    let m = b.ins().select(a_inf, qm, vm);
+    let se = b.ins().select(a_inf, qse, se);
+    let (nan_m, nan_se) = quiet_operand(b, am, ase);
+    let m = b.ins().select(a_nan, nan_m, m);
+    let se = b.ins().select(a_nan, nan_se, se);
     (m, se)
 }
 
