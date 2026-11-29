@@ -872,7 +872,12 @@ impl<'a> Lifter<'a> {
         let (tm, tse) = self.f80_value_kernel(F80Kernel::Div, &[sm, sse, cm, cse]);
         let one_m = self.builder.ins().iconst(types::I64, F80_INT_BIT);
         let one_se = self.builder.ins().iconst(types::I32, 0x3FFF);
-        self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (one_m, one_se));
+        // For an invalid operand both stack results receive the quiet NaN.
+        let sin_exp = self.builder.ins().band_imm_u(sse, 0x7fff);
+        let invalid = self.builder.ins().icmp_imm_s(IntCC::Equal, sin_exp, 0x7fff);
+        let upper_m = self.builder.ins().select(invalid, sm, one_m);
+        let upper_se = self.builder.ins().select(invalid, sse, one_se);
+        self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (upper_m, upper_se));
         self.fpu_trig_store_c2(out_of_range);
         Ok(())
     }

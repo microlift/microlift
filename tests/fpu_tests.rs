@@ -1198,3 +1198,19 @@ fn binary_x87_nan_selection_uses_class_payload_and_original_sign() {
         }
     }
 }
+
+#[test]
+fn fptan_pushes_the_exceptional_result_into_both_stack_slots() {
+    for (input, expected) in [
+        ([1 << 63, 0x7fff], [0xc000_0000_0000_0000, 0xffff]),
+        ([0x8000_0000_0000_0042, 0x7fff], [0xc000_0000_0000_0042, 0x7fff]),
+    ] {
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_tag = 1;
+        ctx.fpr[0] = input;
+        let out = run_test(&[0xd9, 0xf2, 0xc3], ctx);
+        assert_eq!(out.fpu_top, 7);
+        assert_eq!(out.fpr[0], expected);
+        assert_eq!(out.fpr[7], expected);
+    }
+}
