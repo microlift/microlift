@@ -319,6 +319,15 @@ impl Writer {
     /// Appends `object`, with whatever helpers and tables it needs that are not
     /// written yet.
     pub fn add(&mut self, object: &RegionObject) -> crate::Result<()> {
+        for table in &object.tables {
+            let key = GotTarget::Table(table.name);
+            if self.placed.contains_key(&key) {
+                continue;
+            }
+            let at = self.pad_to(table.align.max(1))?;
+            self.write_text(&table.bytes)?;
+            self.placed.insert(key, at);
+        }
         for (name, helper) in &object.helpers {
             let key = GotTarget::Helper(name);
             if self.placed.contains_key(&key) {
@@ -335,15 +344,6 @@ impl Writer {
                 slots[i as usize]
             })?;
             self.write_text(&text)?;
-            self.placed.insert(key, at);
-        }
-        for table in &object.tables {
-            let key = GotTarget::Table(table.name);
-            if self.placed.contains_key(&key) {
-                continue;
-            }
-            let at = self.pad_to(table.align.max(1))?;
-            self.write_text(&table.bytes)?;
             self.placed.insert(key, at);
         }
 

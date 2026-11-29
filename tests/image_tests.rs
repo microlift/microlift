@@ -613,3 +613,21 @@ fn series_fast_import_diagnostic_name_does_not_invalidate_saved_code() {
     };
     assert_eq!(decision("system-default"), decision("named-by-embedder"));
 }
+
+#[test]
+fn series_helper_can_reference_a_table_in_its_own_region() {
+    use microlift::core::DataObject;
+    use microlift::image::{CodeObject, RegionMeta, RegionObject};
+    let code = |target| CodeObject {
+        text: vec![0xc3], targets: vec![target], ..Default::default()
+    };
+    let object = RegionObject {
+        code: code(GotTarget::Helper("lookup")), entry: 0, link_target: 0,
+        helpers: vec![("lookup", Arc::new(code(GotTarget::Table("coefficients"))))],
+        tables: vec![DataObject { name: "coefficients", bytes: vec![1, 3, 5], align: 1 }],
+        meta: RegionMeta::default(),
+    };
+    let mut writer = Writer::new(scratch(), scratch(), 0, 0).unwrap();
+    writer.add(&object).unwrap();
+    assert_eq!(writer.region_count(), 1);
+}
