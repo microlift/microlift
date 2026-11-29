@@ -74,3 +74,18 @@ fn iret_and_system_returns_end_the_interpreter_run() {
         );
     }
 }
+
+#[test]
+fn transactional_begin_and_abort_are_control_transfers() {
+    use microlift::arch::{
+        ControlFlowKind,
+        x86_64::decode::{control_flow, decode_one},
+    };
+    let begin = control_flow(&decode_one(&[0xc7, 0xf8, 8, 0, 0, 0], 0x1000).unwrap());
+    assert_eq!(
+        (begin.kind, begin.static_targets),
+        (ControlFlowKind::CondBranch, vec![0x100e])
+    );
+    let abort = control_flow(&decode_one(&[0xc6, 0xf8, 1], 0x2000).unwrap());
+    assert_eq!(abort.kind, ControlFlowKind::IndirectBranch);
+}

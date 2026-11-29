@@ -69,6 +69,8 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
         | Mnemonic::Loop
         | Mnemonic::Loope
         | Mnemonic::Loopne => ControlFlow::cond_branch(instruction.near_branch_target()),
+        Mnemonic::Xbegin => ControlFlow::cond_branch(instruction.near_branch_target()),
+        Mnemonic::Xabort => ControlFlow::indirect_branch(),
         Mnemonic::Call => {
             // Only direct calls have a static target.
             if matches!(
