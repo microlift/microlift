@@ -176,7 +176,7 @@ impl Translation {
     /// Whether a write to `[start, start + len)` may have changed this translation.
     fn depends_on(&self, start: u64, len: u64) -> bool {
         let end = start.saturating_add(len);
-        let hit = |r: &Range<u64>| r.start < end && start < r.end;
+        let hit = |r: &Range<u64>| !r.is_empty() && r.start < end && start < r.end;
         self.covered.iter().any(hit) || self.data_dependencies.iter().any(hit)
     }
 
@@ -184,6 +184,7 @@ impl Translation {
         self.covered
             .iter()
             .chain(self.data_dependencies.iter())
+            .filter(|r| !r.is_empty())
             .flat_map(|r| (r.start >> PAGE_SHIFT)..=((r.end - 1) >> PAGE_SHIFT))
     }
 }
@@ -428,6 +429,9 @@ impl CodeCache {
     /// unpublished addresses for each thread to retract
     /// ([`ThreadRuntime::invalidate_range`](super::ThreadRuntime::invalidate_range)).
     pub fn invalidate_range(&mut self, start: u64, len: u64) -> Vec<u64> {
+        if len == 0 {
+            return Vec::new();
+        }
         let end = start.saturating_add(len);
         let (lo, hi) = (start >> PAGE_SHIFT, (end.saturating_sub(1)) >> PAGE_SHIFT);
 

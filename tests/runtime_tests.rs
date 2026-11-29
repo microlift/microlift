@@ -376,3 +376,23 @@ fn each_link_is_reported_once_with_the_exit_that_resolved_it() {
         "the tail's exit is returned rather than reported"
     );
 }
+
+#[test]
+fn an_empty_write_preserves_the_cached_translation() {
+    let mut cache = CodeCache::new();
+    cache.insert(caller());
+    for start in [DEFAULT_LIFT_BASE + 1, 0x2000] {
+        assert!(cache.invalidate_range(start, 0).is_empty());
+    }
+    assert!(cache.peek(DEFAULT_LIFT_BASE).is_some());
+}
+
+#[test]
+fn empty_dependency_ranges_cover_no_pages_or_bytes() {
+    let mut cache = CodeCache::new();
+    let mut translation = caller();
+    translation.data_dependencies = vec![0..0, 0x2100..0x2100];
+    cache.insert(translation);
+    assert!(cache.invalidate_range(0x20ff, 2).is_empty());
+    assert!(cache.peek(DEFAULT_LIFT_BASE).is_some());
+}
