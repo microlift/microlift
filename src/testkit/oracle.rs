@@ -28,6 +28,8 @@ pub struct CpuState {
     /// Packed RFLAGS: CF, PF, AF, ZF, SF, OF, DF.
     pub rflags: u64,
     pub xmm: [[u64; 2]; 16],
+    /// SSE control and status, preserved across oracle boundaries.
+    pub mxcsr: u32,
     /// FS base; an input to a run, not diffed ([`diff_states`]).
     pub fs_base: u64,
     /// GS base; an input, not diffed.
@@ -49,6 +51,7 @@ impl CpuState {
             rip: 0,
             rflags: 0,
             xmm: [[0; 2]; 16],
+            mxcsr: crate::context::MXCSR_RESET,
             fs_base: 0,
             gs_base: 0,
         }
@@ -85,6 +88,7 @@ impl CpuState {
             rip: c.rip,
             rflags,
             xmm: *c.xmm,
+            mxcsr: c.mxcsr,
             fs_base: c.fs_base,
             gs_base: c.gs_base,
         }
@@ -117,6 +121,7 @@ impl CpuState {
         c.of = (self.rflags & OF != 0) as u8;
         c.df = (self.rflags & DF != 0) as u8;
         c.xmm = self.xmm.into();
+        c.mxcsr = self.mxcsr;
         c.fs_base = self.fs_base;
         c.gs_base = self.gs_base;
     }
@@ -521,8 +526,7 @@ pub mod unicorn {
             // Segment bases, so `fs:`/`gs:` accesses hit the same TLS buffer as Microlift.
             uc.reg_write(RegisterX86::FS_BASE, st.fs_base)?;
             uc.reg_write(RegisterX86::GS_BASE, st.gs_base)?;
-            // MXCSR is not in `CpuState`: seed the reset value (Unicorn starts at zero, all exceptions unmasked).
-            uc.reg_write(RegisterX86::MXCSR, crate::context::MXCSR_RESET as u64)?;
+            uc.reg_write(RegisterX86::MXCSR, u64::from(st.mxcsr))?;
             for (i, &reg) in XMM_REG.iter().enumerate() {
                 let mut bytes = [0u8; 16];
                 bytes[0..8].copy_from_slice(&st.xmm[i][0].to_le_bytes());
@@ -537,6 +541,7 @@ pub mod unicorn {
             for (i, &reg) in GPR_REG.iter().enumerate() {
                 st.gpr[i] = uc.reg_read(reg).unwrap_or(0);
             }
+            st.mxcsr = uc.reg_read(RegisterX86::MXCSR).unwrap_or_default() as u32;
             st.fs_base = uc.reg_read(RegisterX86::FS_BASE).unwrap_or(0);
             st.gs_base = uc.reg_read(RegisterX86::GS_BASE).unwrap_or(0);
             st.rip = uc.reg_read(RegisterX86::RIP).unwrap_or(0);

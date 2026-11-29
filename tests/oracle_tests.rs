@@ -108,3 +108,12 @@ fn identity_arena_backs_a_guest_load() {
         "guest load through the identity arena must observe the written value"
     );
 }
+
+#[test]
+fn additional_mxcsr_rounding_mode_survives_oracle_state_conversion() {
+    let mut seed = microlift::context::RegisterContext::default();
+    seed.mxcsr |= 3 << 13;
+    let mut recovered = microlift::context::RegisterContext::default();
+    CpuState::from_ctx(&seed).apply_to_ctx(&mut recovered);
+    assert_eq!(recovered.mxcsr, seed.mxcsr);
+}
