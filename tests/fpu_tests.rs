@@ -1584,3 +1584,22 @@ fn square_root_reports_invalid_for_negative_numbers_and_signaling_nans() {
         }
     }
 }
+
+#[test]
+fn trigonometric_invalids_preserve_the_original_stack_when_unmasked() {
+    for op in [0xfe, 0xff, 0xf2, 0xfb] {
+        for masked in [false, true] {
+            let mut ctx = stack_context(1, masked);
+            ctx.fpr[0] = [1 << 63, 0x7fff];
+            let out = run_test(&[0xd9, op, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 1, 1);
+            if !masked {
+                assert_eq!(out.fpr, ctx.fpr);
+                assert_eq!(out.fpu_tag, 1);
+                assert_eq!(out.fpu_top, 0);
+            } else {
+                assert_eq!(out.fpr[0], INDEFINITE);
+            }
+        }
+    }
+}

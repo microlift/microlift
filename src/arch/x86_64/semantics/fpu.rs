@@ -1078,6 +1078,23 @@ impl<'a> Lifter<'a> {
         self.fpu_store_cc(cc);
     }
 
+    fn fpu_trig_result(&mut self, value: F80, pair: bool) -> Block {
+        let exp = self.builder.ins().band_imm_u(value.1, 0x7fff);
+        let special = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0x7fff);
+        let quiet = self.fpu_is_quiet_nan(value);
+        let invalid = self.builder.ins().band_not(special, quiet);
+        let unsupported = self.fpu_invalid_operand(value);
+        let invalid = self.builder.ins().bor(invalid, unsupported);
+        let empty = self.fpu_empty(0);
+        let mut invalid = self.builder.ins().band_not(invalid, empty);
+        if pair {
+            let free = self.fpu_empty(7);
+            invalid = self.builder.ins().band(invalid, free);
+        }
+        let blocked = self.fpu_exception(invalid, 1);
+        self.fpu_begin_result(blocked)
+    }
+
     /// One call into the shared sin/cos kernel; `phase` is [`softfloat::TRIG_PHASE_SIN`] or [`softfloat::TRIG_PHASE_COS`].
     fn f80_trig(&mut self, m: Value, se: Value, phase: i64) -> F80 {
         let phase = self.builder.ins().iconst(types::I32, phase);
@@ -1087,6 +1104,7 @@ impl<'a> Lifter<'a> {
     /// FCOS - `ST(0) = cos(ST(0))`.
     pub(super) fn handle_fcos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
+        let done = self.fpu_trig_result((m, se), false);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         let nm = self.builder.ins().select(out_of_range, m, rm);
@@ -1095,12 +1113,14 @@ impl<'a> Lifter<'a> {
         self.fpu_write_unary((nm, nse));
         let range_error = self.builder.ins().band_not(out_of_range, empty);
         self.fpu_trig_store_c2(range_error);
+        self.fpu_end_result(done);
         Ok(())
     }
 
     /// FSIN - `ST(0) = sin(ST(0))`.
     pub(super) fn handle_fsin(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
+        let done = self.fpu_trig_result((m, se), false);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let nm = self.builder.ins().select(out_of_range, m, rm);
@@ -1109,6 +1129,7 @@ impl<'a> Lifter<'a> {
         self.fpu_write_unary((nm, nse));
         let range_error = self.builder.ins().band_not(out_of_range, empty);
         self.fpu_trig_store_c2(range_error);
+        self.fpu_end_result(done);
         Ok(())
     }
 
@@ -1116,10 +1137,12 @@ impl<'a> Lifter<'a> {
     /// `ST(0)` and the sine in `ST(1)`.
     pub(super) fn handle_fsincos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
+        let done = self.fpu_trig_result((m, se), true);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         self.fpu_trig_push_pair(out_of_range, (m, se), (sm, sse), (cm, cse));
+        self.fpu_end_result(done);
         Ok(())
     }
 
@@ -1127,6 +1150,7 @@ impl<'a> Lifter<'a> {
     /// ratio, which is what makes `FPTAN`/`FPATAN` compose).
     pub(super) fn handle_fptan(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
+        let done = self.fpu_trig_result((m, se), true);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
@@ -1140,6 +1164,7 @@ impl<'a> Lifter<'a> {
         let upper_m = self.builder.ins().select(invalid, sm, one_m);
         let upper_se = self.builder.ins().select(invalid, sse, one_se);
         self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (upper_m, upper_se));
+        self.fpu_end_result(done);
         Ok(())
     }
 
