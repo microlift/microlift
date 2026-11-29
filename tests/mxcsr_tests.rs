@@ -768,3 +768,22 @@ fn narrowing_reports_inexact_underflow_and_overflow_across_rounding_boundaries()
         );
     }
 }
+
+#[test]
+fn scalar_comparisons_distinguish_quiet_and_signaling_nans_and_daz() {
+    for (bits, daz, ordered_status, quiet_status, flags) in [
+        (1u64, false, 2, 2, (0, false, 1)),
+        (1, true, 0, 0, (1, false, 0)),
+        (0x7ff0000000000001, false, 1, 1, (1, true, 1)),
+        (0x7ff8000000000001, false, 1, 0, (1, true, 1)),
+    ] {
+        for (opc, status) in [(0x2e, quiet_status), (0x2f, ordered_status)] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= u32::from(daz) << 6;
+            ctx.xmm.0[1][0] = bits;
+            let out = sse_result(&[0x66, 0x0f, opc, 0xc1, 0xc3], ctx, false);
+            assert_eq!((out.zf, out.pf(), out.cf), flags);
+            assert_eq!(out.mxcsr & 63, status);
+        }
+    }
+}

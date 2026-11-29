@@ -12,7 +12,7 @@ use crate::core::GeneratedNan;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift::prelude::*;
-use iced_x86::{Instruction, OpKind};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 
 /// x86's single-precision *floating indefinite*: the sign-set QNaN generated for invalid operations (aarch64's default NaN is positive).
 pub(super) const F32_INDEFINITE: Ieee32 = Ieee32::with_bits(0xFFC0_0000);
@@ -1900,8 +1900,55 @@ impl<'a> Lifter<'a> {
         self.scalar_fp_to_si(instruction, types::F32, truncate, who)
     }
 
+    /// Classify an operand before the comparison quiets any signaling NaN.
+    fn sse_compare_operand(&mut self, x: Value, daz: Value) -> (Value, Value, Value) {
+        let x = fp_input(&mut self.builder, daz, x);
+        let (ty, exp, quiet, normal) = if self.builder.func.dfg.value_type(x) == types::F32 {
+            (types::I32, 0x7f80_0000, 1 << 22, 1 << 23)
+        } else {
+            (types::I64, 0x7ff0_0000_0000_0000, 1 << 51, 1 << 52)
+        };
+        let abs = self.builder.ins().fabs(x);
+        let bits = self.builder.ins().bitcast(ty, MemFlagsData::new(), abs);
+        let nan = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, bits, exp);
+        let low = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, bits, exp | quiet);
+        let signaling = self.builder.ins().band(nan, low);
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
+        let tiny = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, bits, normal);
+        let denormal = self.builder.ins().band(nonzero, tiny);
+        (x, signaling, denormal)
+    }
+
+    fn sse_compare_flags(&mut self, op: Mnemonic, a: Value, b: Value) -> crate::Result<()> {
+        let daz = self.mxcsr_daz();
+        let (a, snan_a, denorm_a) = self.sse_compare_operand(a, daz);
+        let (b, snan_b, denorm_b) = self.sse_compare_operand(b, daz);
+        let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
+        let invalid = if matches!(op, Mnemonic::Comiss | Mnemonic::Comisd) {
+            unord
+        } else {
+            self.builder.ins().bor(snan_a, snan_b)
+        };
+        self.mxcsr_raise(invalid, 1);
+        let denormal = self.builder.ins().bor(denorm_a, denorm_b);
+        let denormal = self.builder.ins().band_not(denormal, unord);
+        self.mxcsr_raise(denormal, 1 << 1);
+        let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
+        let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
+
+        let zf = self.builder.ins().bor(eq, unord);
+        let cf = self.builder.ins().bor(lt, unord);
+        self.set_flag(X86Flag::Zero, zf)?;
+        self.set_flag(X86Flag::Parity, unord)?;
+        self.set_flag(X86Flag::Carry, cf)?;
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.set_flag(X86Flag::Overflow, zero)?;
+        self.set_flag(X86Flag::Sign, zero)?;
+        self.set_flag(X86Flag::Auxiliary, zero)?;
+        Ok(())
+    }
+
     /// UCOMISD / COMISD - compare the low scalar doubles and set ZF/PF/CF (OF/SF/AF cleared).
-    /// Ordered and unordered forms differ only in exception behaviour, which is not modelled.
     pub(super) fn handle_ucomisd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "ucomisd")?;
         let a_bits = self.get_xmm_lo(dst_idx);
@@ -1916,20 +1963,7 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), b_bits);
 
-        let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
-        let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
-        let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
-
-        let zf = self.builder.ins().bor(eq, unord);
-        let cf = self.builder.ins().bor(lt, unord);
-        self.set_flag(X86Flag::Zero, zf)?;
-        self.set_flag(X86Flag::Parity, unord)?;
-        self.set_flag(X86Flag::Carry, cf)?;
-        let zero = self.builder.ins().iconst(types::I8, 0);
-        self.set_flag(X86Flag::Overflow, zero)?;
-        self.set_flag(X86Flag::Sign, zero)?;
-        self.set_flag(X86Flag::Auxiliary, zero)?;
-        Ok(())
+        self.sse_compare_flags(instruction.mnemonic(), a, b)
     }
 
 
@@ -2691,20 +2725,7 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), b_bits);
 
-        let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
-        let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
-        let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
-
-        let zf = self.builder.ins().bor(eq, unord);
-        let cf = self.builder.ins().bor(lt, unord);
-        self.set_flag(X86Flag::Zero, zf)?;
-        self.set_flag(X86Flag::Parity, unord)?;
-        self.set_flag(X86Flag::Carry, cf)?;
-        let zero = self.builder.ins().iconst(types::I8, 0);
-        self.set_flag(X86Flag::Overflow, zero)?;
-        self.set_flag(X86Flag::Sign, zero)?;
-        self.set_flag(X86Flag::Auxiliary, zero)?;
-        Ok(())
+        self.sse_compare_flags(instruction.mnemonic(), a, b)
     }
 
     /// Read an `r/m32` or `r/m64` integer source for `CVTSI2S*`.
