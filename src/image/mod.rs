@@ -122,7 +122,7 @@ pub fn link(
 ) -> crate::Result<()> {
     for reference in refs {
         let at = reference.offset as usize;
-        let site = text_va + u64::from(reference.offset);
+        let site = text_va.wrapping_add(u64::from(reference.offset));
         let entry = slot(reference.target);
         let word = |text: &[u8], at: usize| {
             u32::from_le_bytes(text[at..at + 4].try_into().expect("four bytes"))
@@ -274,6 +274,14 @@ mod tests {
     fn adrp_crosses_the_sign_bit_by_one_page() {
         let word = linked(GotRefKind::Aarch64Page21, &[0x9000_0000], (1 << 63) - 4, 1 << 63);
         assert_eq!(word[0], 0xb000_0000);
+    }
+
+    #[test]
+    fn additional_relocation_site_wraps_in_the_guest_address_space() {
+        let mut text = [0; 8];
+        let reference = GotRef { kind: GotRefKind::X86PcRel32, offset: 4, target: 0, addend: -4 };
+        link(&mut text, &[reference], u64::MAX - 3, |_| 12).unwrap();
+        assert_eq!(&text[4..], &8_i32.to_le_bytes());
     }
 
 }
