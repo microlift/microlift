@@ -111,9 +111,14 @@ pub(super) fn flush_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
     }
 }
 
-pub(super) fn round_input(b: &mut FunctionBuilder, mode: RoundMode, daz: Value, x: Value) -> Value {
+/// Apply guest DAZ to a scalar or all lanes of a packed floating operand.
+pub(super) fn fp_input(b: &mut FunctionBuilder, daz: Value, x: Value) -> Value {
     let flushed = flush_subnormal(b, x);
-    let x = b.ins().select(daz, flushed, x);
+    b.ins().select(daz, flushed, x)
+}
+
+pub(super) fn round_input(b: &mut FunctionBuilder, mode: RoundMode, daz: Value, x: Value) -> Value {
+    let x = fp_input(b, daz, x);
     apply_round(b, mode, x)
 }
 
@@ -343,6 +348,11 @@ impl<'a> Lifter<'a> {
         let mxcsr = self.mxcsr_value();
         let bit = self.builder.ins().band_imm_u(mxcsr, 1 << 6);
         self.builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
+    }
+
+    pub(super) fn fp_operand(&mut self, x: Value) -> Value {
+        let daz = self.mxcsr_daz();
+        fp_input(&mut self.builder, daz, x)
     }
 
     fn mxcsr_rc(&mut self) -> Value {
@@ -2807,6 +2817,7 @@ impl<'a> Lifter<'a> {
     /// `truncate` selects `CVTT*`; plain `CVT*` rounds per MXCSR.RC.
     fn fp_to_sint_x86(&mut self, x: Value, ty: Type, truncate: bool) -> Value {
         let src_ty = self.builder.func.dfg.value_type(x);
+        let x = self.fp_operand(x);
         let x = if truncate {
             x
         } else {

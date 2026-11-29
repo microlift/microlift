@@ -635,3 +635,27 @@ fn rounding_with_daz_flushes_signed_subnormal_lanes_before_rounding() {
         }
     }
 }
+
+fn sse_result(code: &[u8], ctx: RegisterContext, vector: bool) -> RegisterContext {
+    LiftTest::new(code).with_config(|c| c.use_vector_xmm = vector).ctx(ctx).run().ctx
+}
+
+#[test]
+fn daz_applies_before_directed_float_to_integer_conversion() {
+    for v in [false, true] {
+        for daz in [0, 1] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= 2 << 13 | daz << 6;
+            ctx.xmm.0[1] = [1, 1];
+            ctx.xmm.0[3] = [1, 0];
+            let out = sse_result(
+                &[0x66, 0x0f, 0x5b, 0xc1, 0xf2, 0x0f, 0x2d, 0xc3, 0xc3],
+                ctx,
+                v,
+            );
+            let want = u64::from(daz == 0);
+            assert_eq!(out.xmm.0[0], [want, want]);
+            assert_eq!(out.rax, want);
+        }
+    }
+}

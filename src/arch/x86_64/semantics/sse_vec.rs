@@ -162,6 +162,7 @@ impl<'a> Lifter<'a> {
     /// Saturation already gives `INT_MIN`; only NaN or too-positive lanes are patched to the indefinite.
     pub(super) fn vec_fp_to_sint_x86(&mut self, x: Value, ity: Type, truncate: bool) -> Value {
         let fty = self.builder.func.dfg.value_type(x);
+        let x = self.fp_operand(x);
         let x = if truncate {
             x
         } else {
