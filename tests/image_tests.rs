@@ -572,3 +572,16 @@ fn a_slid_image_invalidates_at_its_lift_time_bytes() {
     cache.insert(region_at(&image, entry).unwrap().translation);
     assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE, 1), [entry]);
 }
+
+#[test]
+fn cached_import_answers_distinguish_argument_placement_and_variadic_calls() {
+    use microlift::core::{FastImport, bridge::ImportKind, symbol::ImportDecision};
+    let original = FastImport::new("host", fake_symbol("f", 1), CallAbi::sysv_amd64());
+    let answer = |import| ImportDecision::of(Some(&ImportKind::Fast(import)));
+    let mut swapped = original.clone();
+    swapped.abi.int_arg_regs.swap(0, 1);
+    assert_ne!(answer(original.clone()), answer(swapped));
+    let mut variadic = original.clone();
+    variadic.symbol.is_ellipsis_function = true;
+    assert_ne!(answer(original), answer(variadic));
+}

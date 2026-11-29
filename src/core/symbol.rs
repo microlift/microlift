@@ -129,7 +129,10 @@ impl ImportDecision {
             Some(ImportKind::Fast(import)) => Self::Fast {
                 provider: import.provider.to_string(),
                 name: import.symbol.name.to_string(),
-                abi: format!("{:?} {}", import.symbol.arg_types, import.abi.name),
+                abi: format!(
+                    "{:?} {:?} variadic={}",
+                    import.symbol.arg_types, import.abi, import.symbol.is_ellipsis_function
+                ),
             },
             Some(ImportKind::Bridge(bridge)) => Self::Bridge {
                 name: bridge.name.to_string(),
