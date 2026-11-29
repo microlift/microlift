@@ -587,7 +587,7 @@ pub struct Harness {
     pub ctx: RegisterContext,
     /// `rsp` at first entry.
     pub initial_rsp: u64,
-    /// Host address of the compiled code; base for [`GuestCodeMap::lookup_host_addr`].
+    /// Callable host entry. For source-map offsets use [`Self::link_target`].
     pub code_ptr: *const u8,
     /// Address a link row must name: [`code_ptr`](Self::code_ptr), except under a pinned ABI where
     /// it is the tail-convention body behind the thunk ([`CompiledRegion`](crate::backend::CompiledRegion)).
@@ -650,7 +650,7 @@ impl RunOutcome {
 
     /// Host address of the compiled region ([`GuestCodeMap::lookup_host_addr`]).
     pub fn code_ptr(&self) -> *const u8 {
-        self.harness.code_ptr
+        self.harness.link_target
     }
 }
 
@@ -696,4 +696,17 @@ fn additional_relocated_guest_slide_skips_unrelocated_oracle() {
 #[test]
 fn additional_empty_owned_stack_is_rejected_before_guest_entry() {
     assert!(LiftTest::new(&[0xc3]).ret_addr(RetAddr::None).stack_words(0).compile().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn additional_source_map_base_points_at_the_pinned_body() {
+    use crate::arch::x86_64::pin;
+    use crate::core::{link::BlockLinkConfig, pin::PinnedAbi};
+    let out = LiftTest::new(&[0x90, 0xc3]).with_config(|cfg| {
+        cfg.emit_source_locs = true;
+        cfg.block_link = Some(BlockLinkConfig::new(16).pinned(PinnedAbi::new().with(pin::RSP)));
+    }).no_unicorn().run();
+    assert_ne!(out.harness.link_target, out.harness.code_ptr);
+    assert_eq!(out.code_ptr(), out.harness.link_target);
 }

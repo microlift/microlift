@@ -382,8 +382,8 @@ impl CraneliftBackend {
 
     /// [`compile_lifted`](Self::compile_lifted) plus the host-code -> guest map.
     ///
-    /// Offsets are relative to the function pointer ([`GuestCodeMap::lookup_host_addr`]); empty
-    /// unless `emit_source_locs` is on.
+    /// The pointer is the callable entry. Map offsets are relative to the body; for
+    /// pinned regions use [`Self::compile_lifted_region`] to obtain its address.
     pub fn compile_lifted_with_map(
         &mut self,
         code: LiftedCode,
