@@ -503,3 +503,31 @@ fn one_symbol_bound_to_two_addresses_demotes_the_second_site() {
         "the second site must not reuse the first's callee"
     );
 }
+
+#[test]
+fn image_metadata_scratch_may_start_at_a_nonzero_cursor() {
+    use std::io::{Read, Seek, Write};
+    use microlift::image::file::View;
+
+    let mut meta = scratch();
+    meta.write_all(b"old scratch contents").unwrap();
+    let mut writer = Writer::new(scratch(), meta, 0, 0).unwrap();
+    let code = lift_to_code::<X86_64>(&[0xc3], DEFAULT_LIFT_BASE, LifterConfig::default()).unwrap();
+    let region = PicCompiler::new(pic_isa()).unwrap().compile(code).unwrap();
+    writer.add(&region).unwrap();
+    let mut image = writer.finish(&[]).unwrap();
+    image.rewind().unwrap();
+    let mut bytes = Vec::new();
+    image.read_to_end(&mut bytes).unwrap();
+    let view = View::parse(&bytes).unwrap();
+    assert_eq!(view.meta(&view.record(0).unwrap(), &[]).unwrap().0, region.meta);
+}
+
+#[test]
+fn replacing_a_longer_image_discards_its_old_tail() {
+    let original = scratch();
+    original.set_len(1 << 20).unwrap();
+    let rewritten = Writer::new(original, scratch(), 0, 0).unwrap().finish(b"ok").unwrap();
+    let fresh = Writer::new(scratch(), scratch(), 0, 0).unwrap().finish(b"ok").unwrap();
+    assert_eq!(rewritten.metadata().unwrap().len(), fresh.metadata().unwrap().len());
+}

@@ -279,10 +279,11 @@ impl Writer {
     /// [`finish`](Self::finish).
     pub fn new(
         mut out: std::fs::File,
-        meta: std::fs::File,
+        mut meta: std::fs::File,
         isa_fingerprint: u64,
         config_fingerprint: u64,
     ) -> std::io::Result<Self> {
+        meta.seek(SeekFrom::Start(0))?;
         out.seek(SeekFrom::Start(0))?;
         out.write_all(&vec![0u8; PAGE as usize])?;
         Ok(Writer {
@@ -470,6 +471,7 @@ impl Writer {
         let mut out = self.out.into_inner().map_err(|e| io(e.into_error()))?;
         out.seek(SeekFrom::Start(0)).map_err(io)?;
         out.write_all(&header.encode()).map_err(io)?;
+        out.set_len(at).map_err(io)?;
         out.seek(SeekFrom::End(0)).map_err(io)?;
         Ok(out)
     }
