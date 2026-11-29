@@ -163,8 +163,9 @@ impl<'a> Lifter<'a> {
     pub(super) fn vec_fp_to_sint_x86(&mut self, x: Value, ity: Type, truncate: bool) -> Value {
         let fty = self.builder.func.dfg.value_type(x);
         let x = self.fp_operand(x);
+        let source = x;
         let x = if truncate {
-            x
+            self.builder.ins().trunc(x)
         } else {
             let mode = self.mxcsr_round_mode();
             super::sse::apply_round(&mut self.builder, mode, x)
@@ -178,6 +179,16 @@ impl<'a> Lifter<'a> {
         };
         let limit = self.builder.ins().splat(fty, limit);
         let invalid = self.vec_fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, x, limit);
+
+        let min = self.builder.ins().fneg(limit);
+        let below = self.vec_fcmp(FloatCC::LessThan, x, min);
+        let invalid = self.builder.ins().bor(invalid, below);
+        let fractional = self.vec_fcmp(FloatCC::NotEqual, source, x);
+        let inexact = self.builder.ins().band_not(fractional, invalid);
+        let any_invalid = self.builder.ins().vany_true(invalid);
+        let any_inexact = self.builder.ins().vany_true(inexact);
+        self.mxcsr_raise(any_invalid, 1);
+        self.mxcsr_raise(any_inexact, 1 << 5);
 
         let indefinite = self
             .builder

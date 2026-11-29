@@ -355,7 +355,7 @@ impl<'a> Lifter<'a> {
         fp_input(&mut self.builder, daz, x)
     }
 
-    fn mxcsr_raise(&mut self, event: Value, bits: u32) {
+    pub(super) fn mxcsr_raise(&mut self, event: Value, bits: u32) {
         let ctx = self.builder.use_var(self.state.context_ptr);
         let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
         let old = self.ctx_load(types::I32, ctx, off);
@@ -2821,8 +2821,9 @@ impl<'a> Lifter<'a> {
     fn fp_to_sint_x86(&mut self, x: Value, ty: Type, truncate: bool) -> Value {
         let src_ty = self.builder.func.dfg.value_type(x);
         let x = self.fp_operand(x);
+        let source = x;
         let x = if truncate {
-            x
+            self.builder.ins().trunc(x)
         } else {
             let mode = self.mxcsr_round_mode();
             apply_round(&mut self.builder, mode, x)
@@ -2844,6 +2845,13 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, x, limit);
+        let min = self.builder.ins().fneg(limit);
+        let below = self.builder.ins().fcmp(FloatCC::LessThan, x, min);
+        let invalid = self.builder.ins().bor(invalid, below);
+        let fractional = self.builder.ins().fcmp(FloatCC::NotEqual, source, x);
+        let inexact = self.builder.ins().band_not(fractional, invalid);
+        self.mxcsr_raise(invalid, 1);
+        self.mxcsr_raise(inexact, 1 << 5);
         let indefinite = self.builder.ins().iconst(ty, indefinite);
         self.builder.ins().select(invalid, indefinite, sat)
     }

@@ -705,3 +705,24 @@ fn signed_to_float_marks_precision_without_clearing_previous_exceptions() {
         }
     }
 }
+
+#[test]
+fn float_to_integer_accumulates_invalid_and_precision_from_individual_lanes() {
+    for v in [false, true] {
+        for (a, b, status) in [
+            (2147483648.0f64, 1.5, 0x21),
+            (-2147483648.0, 2.0, 0),
+            (-2147483649.0, 2.0, 1),
+            (f64::NAN, 0.25, 0x21),
+        ] {
+            let mut ctx = RegisterContext::default();
+            ctx.xmm.0[1] = [a.to_bits(), f64::to_bits(b)];
+            let out = sse_result(&[0x66, 0x0f, 0xe6, 0xc1, 0xc3], ctx, v); // cvttpd2dq
+            assert_eq!(out.mxcsr & 63, status);
+        }
+        let mut ctx = RegisterContext::default();
+        ctx.xmm.0[1] = [0x3fc000007fc00001, 0];
+        let out = sse_result(&[0xf3, 0x0f, 0x5b, 0xc1, 0xc3], ctx, v);
+        assert_eq!(out.mxcsr & 63, 0x21);
+    }
+}
