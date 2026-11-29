@@ -668,7 +668,7 @@ impl<'a> Lifter64<'a> {
     fn handle_bcc(&mut self, instr: &A64Instr, cond: u8) -> crate::Result<()> {
         let target = self.branch_target(instr)?;
         let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(instr.ip + 4);
+        let next = self.get_block(self.current_ip);
         let cc = self.eval_condition(cond);
         self.builder.ins().brif(cc, taken, &[], next, &[]);
         self.block_terminated = true;
@@ -689,7 +689,7 @@ impl<'a> Lifter64<'a> {
 
         let target = self.branch_target(instr)?;
         let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(instr.ip + 4);
+        let next = self.get_block(self.current_ip);
         if branch_if_zero {
             self.builder.ins().brif(is_zero, taken, &[], next, &[]);
         } else {
@@ -719,7 +719,7 @@ impl<'a> Lifter64<'a> {
 
         let target = self.branch_target(instr)?;
         let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(instr.ip + 4);
+        let next = self.get_block(self.current_ip);
         if branch_if_zero {
             self.builder.ins().brif(is_zero, taken, &[], next, &[]);
         } else {
@@ -805,7 +805,7 @@ impl<'a> Lifter64<'a> {
     /// Hands an unlifted instruction to the host interpreter inline ([`crate::core::callback`]).
     fn interpret_unimplemented(&mut self, instr: &A64Instr) -> crate::Result<()> {
         let pc = self.runtime_addr(instr.ip);
-        let resume = self.runtime_addr(instr.ip + 4);
+        let resume = self.runtime_addr(self.current_ip);
         self.emit_interpreter_callback(Some(pc), Some(resume), 1)
     }
 

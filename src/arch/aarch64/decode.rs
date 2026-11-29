@@ -47,7 +47,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
     let mut offset = 0usize;
     while offset + 4 <= bytes.len() {
         let word = &bytes[offset..offset + 4];
-        let cur_ip = ip + offset as u64;
+        let cur_ip = ip.wrapping_add(offset as u64);
         let mut reader = U8Reader::new(word);
         match decoder.decode(&mut reader) {
             Ok(inst) => out.push(A64Instr {
@@ -123,7 +123,7 @@ pub fn instr_ip(i: &A64Instr) -> u64 {
 
 #[inline]
 pub fn instr_next_ip(i: &A64Instr) -> u64 {
-    i.ip + 4
+    i.ip.wrapping_add(4)
 }
 
 #[inline]
