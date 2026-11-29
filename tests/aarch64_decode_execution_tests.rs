@@ -740,3 +740,12 @@ fn signed_word_pairs_use_adjacent_words_and_sign_extend_both() {
     let out = run(&[0x6940_0820, 0xd65f_03c0], ctx);
     assert_eq!((out.x[0], out.x[2]), ((-9i64) as u64, i32::MIN as i64 as u64));
 }
+
+#[test]
+fn prefetch_hints_have_no_guest_register_or_flag_effect() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0;
+    ctx.c = 1;
+    let out = run(&[0xf980_0020, 0xf890_0020, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[1], out.c), (0, 1));
+}

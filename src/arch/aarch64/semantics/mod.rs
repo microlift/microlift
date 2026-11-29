@@ -161,7 +161,8 @@ impl<'a> Lifter64<'a> {
                 Ok(())
             }
             Opcode::SVC => self.handle_svc(op0),
-            Opcode::HINT => Ok(()),
+            // Prefetch is an advisory hint and has no register or memory result.
+            Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
             // Without PAC enforcement sign/authenticate round-trips; modelled as no-ops.
             Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
             other => Err(MicroliftError::UnsupportedInstruction {
