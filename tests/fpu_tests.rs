@@ -2088,3 +2088,21 @@ fn fbstp_rounds_before_range_checking_and_stores_decimal_indefinite() {
         assert_eq!(out.fpu_sw & 0x82a1, status);
     }
 }
+
+#[test]
+fn extended_sums_and_differences_respect_directed_rounding() {
+    for rc in 0..4 {
+        for negative in [false, true] {
+            for sub in [false, true] {
+                let mut c = stack_context(3, true);
+                let sign = u64::from(negative) << 15;
+                c.fpr[0] = [1 << 63, 0x3fff | sign];
+                c.fpr[1] = [1 << 63, 0x3f80 | (u64::from(negative ^ sub) << 15)];
+                c.fpu_cw = (c.fpu_cw & !0xc00) | rc << 10;
+                let out = run_test(&[0xd8, if sub { 0xe1 } else { 0xc1 }, 0xc3], c);
+                let away = if negative { rc == 1 } else { rc == 2 };
+                assert_eq!(out.fpr[0], [(1 << 63) + u64::from(away), 0x3fff | sign]);
+            }
+        }
+    }
+}

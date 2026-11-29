@@ -225,7 +225,7 @@ fn one_helper_per_kernel_however_many_sites() {
     assert_eq!(
         names,
         vec![
-            F80Kernel::Add.symbol(),
+            F80Kernel::AddControlled.symbol(),
             F80Kernel::Div.symbol(),
             F80Kernel::SqrtControlled.symbol(),
         ]

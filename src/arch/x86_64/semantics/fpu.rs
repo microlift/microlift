@@ -1036,6 +1036,8 @@ impl<'a> Lifter<'a> {
                 F80Kernel::Sub => softfloat::emit_f80_sub(b, args[0], args[1], args[2], args[3]),
                 F80Kernel::Mul => softfloat::emit_f80_mul(b, args[0], args[1], args[2], args[3]),
                 F80Kernel::Div => softfloat::emit_f80_div(b, args[0], args[1], args[2], args[3]),
+                F80Kernel::AddControlled | F80Kernel::SubControlled =>
+                    softfloat::emit_f80_sum_cw(b, args[0], args[1], args[2], args[3], args[4], kernel == F80Kernel::SubControlled),
                 F80Kernel::SqrtControlled => softfloat::emit_f80_sqrt_cw(b, args[0], args[1], args[2]),
                 F80Kernel::Sqrt => softfloat::emit_f80_sqrt(b, args[0], args[1]),
                 F80Kernel::Trig => softfloat::emit_f80_trig(b, args[0], args[1], args[2]),
@@ -1081,9 +1083,9 @@ impl<'a> Lifter<'a> {
         let empty = self.fpu_operands_empty(instruction);
         // Reverse forms swap operands and share one helper.
         let (kernel, args) = match op {
-            FpuOp::Add => (F80Kernel::Add, [dm, dse, sm, sse]),
-            FpuOp::Sub => (F80Kernel::Sub, [dm, dse, sm, sse]),
-            FpuOp::Subr => (F80Kernel::Sub, [sm, sse, dm, dse]),
+            FpuOp::Add => (F80Kernel::AddControlled, [dm, dse, sm, sse]),
+            FpuOp::Sub => (F80Kernel::SubControlled, [dm, dse, sm, sse]),
+            FpuOp::Subr => (F80Kernel::SubControlled, [sm, sse, dm, dse]),
             FpuOp::Mul => (F80Kernel::Mul, [dm, dse, sm, sse]),
             FpuOp::Div => (F80Kernel::Div, [dm, dse, sm, sse]),
             FpuOp::Divr => (F80Kernel::Div, [sm, sse, dm, dse]),
@@ -1101,7 +1103,14 @@ impl<'a> Lifter<'a> {
         } else {
             None
         };
-        let (rm, rse) = self.f80_value_kernel(kernel, &args);
+        let ctx = self.fpu_ctx_ptr();
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let (rm, rse) = if matches!(kernel, F80Kernel::AddControlled | F80Kernel::SubControlled) {
+            let cw32 = self.builder.ins().uextend(types::I32, cw);
+            self.f80_value_kernel(kernel, &[args[0], args[1], args[2], args[3], cw32])
+        } else {
+            self.f80_value_kernel(kernel, &args)
+        };
         let lhs = (dm, dse);
         let rhs = (sm, sse);
         let q1 = self.fpu_is_quiet_nan(lhs);
@@ -1127,9 +1136,7 @@ impl<'a> Lifter<'a> {
         let sf = self.builder.ins().iconst(types::I16, 0x41);
         let flags = self.builder.ins().select(invalid, ie, flags);
         let flags = self.builder.ins().select(empty, sf, flags);
-        let ctx = self.fpu_ctx_ptr();
         let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
-        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
         let sw = self.ctx_load(types::I16, ctx, off);
         let sw = self.builder.ins().band_imm_u(sw, !SW_C1);
         let unmasked = self.builder.ins().band_not(flags, cw);
@@ -1150,8 +1157,6 @@ impl<'a> Lifter<'a> {
             };
             let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, rm, 0);
             let cancel = self.builder.ins().band(cancel, zero);
-            let ctx = self.fpu_ctx_ptr();
-            let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
             let rc = self.builder.ins().band_imm_u(cw, 0xc00);
             let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
             let neg_zero = self.builder.ins().band(cancel, down);

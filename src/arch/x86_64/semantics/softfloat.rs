@@ -534,6 +534,19 @@ pub fn emit_f80_add(
     bm: Value,
     bse: Value,
 ) -> (Value, Value) {
+    let cw = b.ins().iconst(types::I32, 0x37f);
+    emit_f80_sum_cw(b, am, ase, bm, bse, cw, false)
+}
+
+pub(super) fn emit_f80_sum_cw(
+    b: &mut FunctionBuilder, am: Value, ase: Value, bm: Value, bse: Value,
+    cw: Value, subtract: bool,
+) -> (Value, Value) {
+    let bse = if subtract {
+        let neg = b.ins().bxor_imm_u(bse, 0x8000);
+        let nan = is_nan(b, bm, bse);
+        b.ins().select(nan, bse, neg)
+    } else { bse };
     let sign_a = sign_of(b, ase);
     let sign_b = sign_of(b, bse);
     let exp_a = exp_of(b, ase);
@@ -654,7 +667,16 @@ pub fn emit_f80_add(
         b.ins().icmp_imm_s(IntCC::NotEqual, o, 0)
     };
     let tie = b.ins().band(eq, odd);
-    let round_up = b.ins().bor(gt, tie);
+    let nearest = b.ins().bor(gt, tie);
+    let inexact = b.ins().icmp_imm_s(IntCC::NotEqual, round_bits, 0);
+    let rc = b.ins().band_imm_u(cw, 0xc00);
+    let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+    let down = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
+    let up = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
+    let negative = b.ins().icmp_imm_s(IntCC::NotEqual, res_sign, 0);
+    let away = b.ins().select(negative, down, up);
+    let directed = b.ins().band(away, inexact);
+    let round_up = b.ins().select(use_nearest, nearest, directed);
     let inc = b.ins().uextend(types::I64, round_up);
     let (sig_r, exp_carry) = round_significand(b, keep, inc);
     let final_exp = b.ins().iadd(res_exp, exp_carry);
@@ -1384,19 +1406,23 @@ pub enum F80Kernel {
     Sqrt,
     /// Square root using the guest control word. The original two-argument helper keeps its ABI.
     SqrtControlled,
+    AddControlled,
+    SubControlled,
     /// Sine or cosine selected by a third `phase` argument, on `|x| < 2^63` (see [`emit_f80_trig`]).
     Trig,
     /// Compare, returning one byte: 0 greater, 1 less, 2 equal, 3 unordered.
     Cmp,
 }
 
-pub const F80_KERNELS: [F80Kernel; 8] = [
+pub const F80_KERNELS: [F80Kernel; 10] = [
     F80Kernel::Add,
     F80Kernel::Sub,
     F80Kernel::Mul,
     F80Kernel::Div,
     F80Kernel::Sqrt,
     F80Kernel::SqrtControlled,
+    F80Kernel::AddControlled,
+    F80Kernel::SubControlled,
     F80Kernel::Trig,
     F80Kernel::Cmp,
 ];
@@ -1411,6 +1437,8 @@ impl F80Kernel {
             F80Kernel::Div => "__microlift_f80_div",
             F80Kernel::Sqrt => "__microlift_f80_sqrt",
             F80Kernel::SqrtControlled => "__microlift_f80_sqrt_cw",
+            F80Kernel::AddControlled => "__microlift_f80_add_cw",
+            F80Kernel::SubControlled => "__microlift_f80_sub_cw",
             F80Kernel::Trig => "__microlift_f80_trig",
             F80Kernel::Cmp => "__microlift_f80_cmp_ordering",
         }
@@ -1431,7 +1459,7 @@ impl F80Kernel {
             sig.params.push(AbiParam::new(types::I64));
             sig.params.push(AbiParam::new(types::I32));
         }
-        if matches!(self, F80Kernel::Trig | F80Kernel::SqrtControlled) {
+        if matches!(self, F80Kernel::Trig | F80Kernel::SqrtControlled | F80Kernel::AddControlled | F80Kernel::SubControlled) {
             sig.params.push(AbiParam::new(types::I32));
         }
         match self {
@@ -1476,6 +1504,8 @@ impl F80Kernel {
             }
             _ => {
                 let (m, se) = match self {
+                    F80Kernel::AddControlled | F80Kernel::SubControlled =>
+                        emit_f80_sum_cw(b, p[0], p[1], p[2], p[3], p[4], self == F80Kernel::SubControlled),
                     F80Kernel::Add => emit_f80_add(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Sub => emit_f80_sub(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Mul => emit_f80_mul(b, p[0], p[1], p[2], p[3]),
