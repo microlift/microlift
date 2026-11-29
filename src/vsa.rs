@@ -924,7 +924,7 @@ impl ValueSetAnalyzer {
         }
         let pre_state = self.value_sets.get(&instruction.ip())?;
         let vs = match instruction.op0_kind() {
-            OpKind::Register => pre_state.get(instruction.op0_register()),
+            OpKind::Register => read_reg(pre_state, instruction.op0_register()),
             OpKind::Memory => self.eval_operand(pre_state, instruction, 0),
             // Near-branch immediate: a direct transfer.
             _ => return None,

@@ -1297,3 +1297,13 @@ fn series_dispatch_after_setting_the_low_offset_bit() {
 fn series_dispatch_after_adjusting_the_stack() {
     assert_eq!(dispatch_after(&[0xbc, 0x20, 0x10, 0, 0, 0x53, 0x48, 0x89, 0xe0]), Some(vec![0x1018]));
 }
+
+#[test]
+fn series_indirect_target_uses_decoded_register_width() {
+    let bytes = [0xb8, 0x34, 0x12, 0, 0, 0xff, 0xe0]; // mov eax, 0x1234; jmp eax
+    let instructions: Vec<_> = Decoder::with_ip(32, &bytes, 0x1000, DecoderOptions::NONE)
+        .into_iter().collect();
+    let mut analyzer = ValueSetAnalyzer::new();
+    analyzer.analyze(&instructions);
+    assert_eq!(analyzer.indirect_targets(&instructions[1]), Some(vec![0x1234]));
+}
