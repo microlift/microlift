@@ -602,6 +602,12 @@ impl ValueSetAnalyzer {
                     write_reg(&mut out, inst.op0_register(), result);
                 }
             }
+            Mnemonic::Xchg if inst.op0_kind() == OpKind::Register
+                && inst.op1_kind() == OpKind::Register => {
+                let (a, b) = (inst.op0_register(), inst.op1_register());
+                write_reg(&mut out, a, read_reg(state, b));
+                write_reg(&mut out, b, read_reg(state, a));
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
@@ -673,7 +679,7 @@ impl ValueSetAnalyzer {
                 }
             }
             // Kill every register the instruction writes (implicit `mul`/`div`/`cpuid` operands,
-            // both `xchg` operands) via iced's info database, so none keeps a stale value.
+            // memory exchanges) via iced's info database, so none keeps a stale value.
             _ => {
                 let mut factory = InstructionInfoFactory::new();
                 let info = factory.info(inst);

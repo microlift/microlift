@@ -1235,3 +1235,15 @@ fn additional_external_successors_have_no_instruction_state() {
     vsa.analyze(&decode_at(&[0xeb, 0x10], 0x1000));
     assert!(!vsa.value_sets.contains_key(&0x1012));
 }
+
+fn dispatch_after(code: &[u8]) -> Option<Vec<u64>> {
+    let mut bytes = code.to_vec();
+    bytes.extend([0xff, 0xe0]); // jmp rax
+    microlift::vsa::resolved_indirect_targets(&bytes, 0x1000, &[])
+        .jumps.remove(&(0x1000 + code.len() as u64))
+}
+
+#[test]
+fn series_dispatch_after_swapping_register_halves() {
+    assert_eq!(dispatch_after(&[0xb8, 0xcd, 0xab, 0, 0, 0x86, 0xc4]), Some(vec![0xcdab]));
+}
