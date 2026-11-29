@@ -1869,3 +1869,10 @@ fn additional_imports_do_not_restart_the_instruction_budget() {
     assert_eq!(out.state().rip, CODE_VA + 8);
     assert!(!out.is_halted());
 }
+
+#[test]
+fn additional_automatic_comparison_replays_the_initial_stack() {
+    // inc dword [rsp-16]; mov eax,[rsp-16]; ret
+    let out = LiftTest::new(&[0xff,0x44,0x24,0xf0, 0x8b,0x44,0x24,0xf0, 0xc3]).run();
+    assert_eq!(out.ctx.rax, 1);
+}

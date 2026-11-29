@@ -385,12 +385,16 @@ impl<'a> LiftTest<'a> {
                 self.bytes.to_vec(),
                 self.ip,
                 oracle::CpuState::from_ctx(&self.init),
+                self.init.rsp == 0,
             )
         });
 
         let mut harness = self.compile()?;
+        #[cfg(feature = "unicorn-oracle")]
+        let initial_stack = xcheck.as_ref().and_then(|(_, _, _, owned)| owned.then(|| harness._stack.clone()));
         let exit = harness.enter();
-        let outcome = RunOutcome {
+        #[allow(unused_mut)]
+        let mut outcome = RunOutcome {
             ctx: harness.ctx,
             initial_rsp: harness.initial_rsp,
             exit,
@@ -399,8 +403,16 @@ impl<'a> LiftTest<'a> {
 
         // The harness is alive inside `outcome`, so Unicorn shares the same stack pages.
         #[cfg(feature = "unicorn-oracle")]
-        if let Some((bytes, ip, init)) = xcheck {
-            cross_check_unicorn(&bytes, ip, &init, &outcome);
+        if let Some((bytes, ip, init, _)) = xcheck {
+            // Keep guest pointers stable while presenting the same initial bytes to both engines.
+            let mut saved = initial_stack;
+            if let Some(initial) = &mut saved {
+                outcome.harness._stack.swap_with_slice(initial);
+            }
+            cross_check_unicorn(&bytes, ip, &init, &outcome, saved.is_some());
+            if let Some(after_jit) = &mut saved {
+                outcome.harness._stack.swap_with_slice(after_jit);
+            }
         }
 
         Ok(outcome)
@@ -419,7 +431,7 @@ impl<'a> LiftTest<'a> {
 /// - **Undefined flags masked**: `MUL`/`IMUL` (SF/ZF) and variable shifts/rotates/`BT*` (OF).
 /// - **No undefined flag reads**: a flag copied out (`LAHF`, `SETcc`, `PUSHF`) escapes the mask.
 #[cfg(feature = "unicorn-oracle")]
-fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: &RunOutcome) {
+fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: &RunOutcome, owned_stack: bool) {
     use oracle::{CpuOracle, CpuState, DiffOptions, OracleOutcome, diff_states};
 
     // Only a clean `RET` to the exit trampoline is diffable: at a region boundary Unicorn would
@@ -431,6 +443,7 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
     let ProgramFacts {
         undefined_rflags,
         writes_data_mem,
+        writes_stack,
         has_syscall,
         reads_undefined_flags,
         has_vex,
@@ -441,7 +454,7 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
     }
 
     // Persisted non-stack writes cannot be diffed on shared memory.
-    if writes_data_mem {
+    if writes_data_mem || (writes_stack && !owned_stack) {
         return;
     }
 
@@ -477,6 +490,7 @@ struct ProgramFacts {
     undefined_rflags: u64,
     /// Whether any instruction writes memory that is not `RSP`-relative.
     writes_data_mem: bool,
+    writes_stack: bool,
     has_syscall: bool,
     /// Whether any instruction reads a flag an earlier instruction left undefined.
     reads_undefined_flags: bool,
@@ -523,6 +537,7 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
     let mut factory = InstructionInfoFactory::new();
     let mut undefined = 0u32;
     let mut writes_data_mem = false;
+    let mut writes_stack = false;
     let mut has_syscall = false;
     let mut reads_undefined_flags = false;
     let mut has_vex = false;
@@ -549,7 +564,7 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite
             );
-            // Stack writes self-heal across runs; only non-`RSP` writes corrupt the second engine.
+            writes_stack |= writes && m.base() == Register::RSP;
             if writes && m.base() != Register::RSP {
                 writes_data_mem = true;
             }
@@ -559,6 +574,7 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
     ProgramFacts {
         undefined_rflags: iced_to_eflags(undefined),
         writes_data_mem,
+        writes_stack,
         has_syscall,
         reads_undefined_flags,
         has_vex,
