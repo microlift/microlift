@@ -27,3 +27,36 @@ fn an_empty_repeated_port_transfer_never_reaches_the_host() {
         assert_eq!(out.exit, ExitReason::Ud2);
     }
 }
+
+#[test]
+fn system_register_moves_can_use_the_interpreter() {
+    unsafe extern "C" fn simulate(ctx: *mut RegisterContext, count: u64) {
+        let c = unsafe { &mut *ctx };
+        c.rax = count;
+        c.rip += count * 3;
+    }
+    // MOV RAX,CR0; MOV DR0,RAX; UD2
+    let out = LiftTest::new(&[0x0f, 0x20, 0xc0, 0x0f, 0x23, 0xc0, 0x0f, 0x0b])
+        .with_config(|c| c.interpreter_fallback = true)
+        .reg(|c| c.callbacks.interpreter_fallback = simulate)
+        .run();
+    assert_eq!((out.exit, out.ctx.rax), (ExitReason::Ud2, 2));
+}
+
+#[test]
+fn far_memory_transfers_are_not_near_calls_or_jumps() {
+    use microlift::{
+        arch::x86_64::X86_64,
+        core::{LifterConfig, lift_to_code},
+    };
+    for modrm in [0x18, 0x28] {
+        // CALL FAR [RAX], JMP FAR [RAX]
+        let bytes = [0x48, 0xff, modrm];
+        assert!(lift_to_code::<X86_64>(&bytes, 0x1000, LifterConfig::default()).is_err());
+        let config = LifterConfig {
+            interpreter_fallback: true,
+            ..Default::default()
+        };
+        assert!(lift_to_code::<X86_64>(&bytes, 0x1000, config).is_ok());
+    }
+}

@@ -132,6 +132,8 @@ fn is_pcmpstr(mnemonic: Mnemonic) -> bool {
 fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
     let semantics: Semantics<'a> = match instruction.mnemonic() {
         // Memory / Data Movement
+        Mnemonic::Mov if [instruction.op0_register(), instruction.op1_register()]
+            .iter().any(|reg| reg.is_cr() || reg.is_dr()) => return None,
         Mnemonic::Mov => |this, i| this.handle_mov(i),
         Mnemonic::Movzx => |this, i| this.handle_movzx(i),
         Mnemonic::Movsx => |this, i| this.handle_movsx(i),
@@ -714,6 +716,9 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Bswap => |this, i| this.handle_bswap(i),
 
         // Unconditional Control Flow
+        // Far memory transfers also load CS and cannot use the near control-flow handlers.
+        Mnemonic::Jmp if instruction.is_jmp_far_indirect() => return None,
+        Mnemonic::Call if instruction.is_call_far_indirect() => return None,
         Mnemonic::Jmp => |this, i| this.handle_jmp(i),
         Mnemonic::Call => |this, i| this.handle_call(i),
         Mnemonic::Ret => |this, i| this.handle_ret(i),
