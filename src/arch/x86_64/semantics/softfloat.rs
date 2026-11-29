@@ -477,6 +477,10 @@ pub fn emit_f80_add(
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
 
+    let one_exp = b.ins().iconst(types::I32, 1);
+    let exp_a = b.ins().umax(exp_a, one_exp);
+    let exp_b = b.ins().umax(exp_b, one_exp);
+
     // Order by exponent: `hi` gets the larger-or-equal exponent.
     let a_ge = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, exp_a, exp_b);
     let hi_m = b.ins().select(a_ge, am, bm);
@@ -555,12 +559,12 @@ pub fn emit_f80_add(
     let sub_sign = b.ins().select(hi_ge, hi_sign, lo_sign);
     let diff_zero = b.ins().icmp(IntCC::Equal, diff, zero128);
     let cz = clz128(b, diff);
+    let cz = b.ins().ireduce(types::I32, cz);
+    let available = b.ins().iadd_imm_s(exp_hi, -1);
+    let cz = b.ins().umin(cz, available);
     let cz128 = b.ins().uextend(types::I128, cz);
     let sub_res = b.ins().ishl(diff, cz128);
-    let sub_exp = {
-        let cz32 = b.ins().ireduce(types::I32, cz);
-        b.ins().isub(exp_hi, cz32)
-    };
+    let sub_exp = b.ins().isub(exp_hi, cz);
 
     let res128 = b.ins().select(same_sign, add_res, sub_res);
     let res_exp = b.ins().select(same_sign, add_exp, sub_exp);
@@ -587,7 +591,11 @@ pub fn emit_f80_add(
     let (sig_r, exp_carry) = round_significand(b, keep, inc);
     let final_exp = b.ins().iadd(res_exp, exp_carry);
 
-    let nse = compose_se(b, res_sign, final_exp);
+    // At the minimum exponent, an absent integer bit encodes a subnormal or zero.
+    let normal = b.ins().icmp_imm_s(IntCC::SignedLessThan, sig_r, 0);
+    let zero_exp = b.ins().iconst(types::I32, 0);
+    let encoded_exp = b.ins().select(normal, final_exp, zero_exp);
+    let nse = compose_se(b, res_sign, encoded_exp);
     let (nm, nse) = clamp_over_under(b, res_sign, final_exp, sig_r, nse);
 
     // Exact cancellation (effective subtraction to zero) -> +0.

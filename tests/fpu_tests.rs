@@ -1124,3 +1124,21 @@ fn adding_equal_signed_zeros_preserves_their_sign_and_zero_magnitude() {
         assert_eq!(out.fpr[0], [0, sign]);
     }
 }
+
+#[test]
+fn adding_and_subtracting_across_the_extended_normal_boundary() {
+    let bit = 1 << 63;
+    for (a, b, expected) in [
+        ([1, 0], [2, 0], [3, 0]),
+        ([bit, 1], [1, 0x8000], [bit - 1, 0]),
+        ([bit - 1, 0], [1, 0], [bit, 1]),
+        ([bit, 0], [bit, 1], [bit, 2]),
+        ([1, 0x8000], [2, 0x8000], [3, 0x8000]),
+    ] {
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_tag = 3;
+        ctx.fpr[0] = a;
+        ctx.fpr[1] = b;
+        assert_eq!(run_test(&[0xd8, 0xc1, 0xc3], ctx).fpr[0], expected);
+    }
+}
