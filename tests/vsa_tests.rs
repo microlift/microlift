@@ -1262,3 +1262,8 @@ fn series_dispatch_after_incrementing_a_low_word() {
 fn series_dispatch_after_negating_a_relative_offset() {
     assert_eq!(dispatch_after(&[0xb8, 0xfc, 0xff, 0xff, 0xff, 0xf7, 0xd8]), Some(vec![4]));
 }
+
+#[test]
+fn series_dispatch_after_arithmetic_shift_of_word() {
+    assert_eq!(dispatch_after(&[0xb8, 0, 0x80, 0x12, 0, 0x66, 0xc1, 0xf8, 3]), Some(vec![0x12f000]));
+}

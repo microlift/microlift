@@ -628,6 +628,22 @@ impl ValueSetAnalyzer {
                 });
                 write_reg(&mut out, dst, value);
             }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar if inst.op0_kind() == OpKind::Register => {
+                let dst = inst.op0_register();
+                let bits = (dst.size() * 8) as u32;
+                let count = self.eval_operand(state, inst, 1);
+                let value = if let ValueSet::Constant(count) = count {
+                    let n = count as u32 & if bits == 64 { 63 } else { 31 };
+                    read_reg(state, dst).map_finite(|v| match inst.mnemonic() {
+                        Mnemonic::Shl => v.wrapping_shl(n),
+                        Mnemonic::Shr => ((v as u64) >> n) as i64,
+                        _ => ((v << (64 - bits)) >> (64 - bits)) >> n,
+                    })
+                } else {
+                    ValueSet::Top
+                };
+                write_reg(&mut out, dst, value);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
