@@ -1112,3 +1112,15 @@ fn pseudo_denormal_compares_equal_to_its_normal_encoding() {
     let out = run_test(&[0xd8, 0xd1, 0xc3], ctx);
     assert_eq!(out.fpu_sw & 0x4500, 0x4000);
 }
+
+#[test]
+fn adding_equal_signed_zeros_preserves_their_sign_and_zero_magnitude() {
+    for sign in [0, 0x8000] {
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_tag = 3;
+        ctx.fpr[0] = [0, sign];
+        ctx.fpr[1] = [0, sign];
+        let out = run_test(&[0xd8, 0xc1, 0xc3], ctx);
+        assert_eq!(out.fpr[0], [0, sign]);
+    }
+}

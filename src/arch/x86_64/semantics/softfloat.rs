@@ -103,7 +103,7 @@ fn signed_zero(b: &mut FunctionBuilder, sign: Value) -> (Value, Value) {
 /// Returns `(sig_rounded, exp_carry_i32)`.
 fn round_significand(b: &mut FunctionBuilder, sig: Value, inc: Value) -> (Value, Value) {
     let sig_r = b.ins().iadd(sig, inc);
-    let carry = b.ins().icmp_imm_s(IntCC::Equal, sig_r, 0);
+    let carry = b.ins().icmp(IntCC::UnsignedLessThan, sig_r, sig);
     let msb = b.ins().iconst(types::I64, INT_BIT);
     let sig_final = b.ins().select(carry, msb, sig_r);
     let exp_carry = b.ins().uextend(types::I32, carry);
