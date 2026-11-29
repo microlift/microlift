@@ -1247,3 +1247,8 @@ fn dispatch_after(code: &[u8]) -> Option<Vec<u64>> {
 fn series_dispatch_after_swapping_register_halves() {
     assert_eq!(dispatch_after(&[0xb8, 0xcd, 0xab, 0, 0, 0x86, 0xc4]), Some(vec![0xcdab]));
 }
+
+#[test]
+fn series_dispatch_after_conditional_pointer_selection() {
+    assert_eq!(dispatch_after(&[0xb8, 1, 0, 0, 0, 0xbb, 2, 0, 0, 0, 0x0f, 0x44, 0xc3]), Some(vec![1, 2]));
+}

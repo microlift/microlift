@@ -608,6 +608,14 @@ impl ValueSetAnalyzer {
                 write_reg(&mut out, a, read_reg(state, b));
                 write_reg(&mut out, b, read_reg(state, a));
             }
+            Mnemonic::Cmova | Mnemonic::Cmovae | Mnemonic::Cmovb | Mnemonic::Cmovbe
+            | Mnemonic::Cmove | Mnemonic::Cmovg | Mnemonic::Cmovge | Mnemonic::Cmovl
+            | Mnemonic::Cmovle | Mnemonic::Cmovne | Mnemonic::Cmovno | Mnemonic::Cmovnp
+            | Mnemonic::Cmovns | Mnemonic::Cmovo | Mnemonic::Cmovp | Mnemonic::Cmovs => {
+                let old = self.eval_operand(state, inst, 0);
+                let source = self.eval_operand(state, inst, 1);
+                write_reg(&mut out, inst.op0_register(), old.join(&source));
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
