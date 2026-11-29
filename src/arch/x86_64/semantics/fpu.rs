@@ -1312,7 +1312,8 @@ impl<'a> Lifter<'a> {
         self.builder.ins().store(self.guest_flags, zero64, ptr, 16);
         let mxcsr = self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32);
         self.builder.ins().store(self.guest_flags, mxcsr, ptr, 24);
-        self.builder.ins().store(self.guest_flags, zero32, ptr, 28);
+        let mxcsr_mask = self.builder.ins().iconst(types::I32, crate::arch::x86_64::context::MXCSR_MASK as i64);
+        self.builder.ins().store(self.guest_flags, mxcsr_mask, ptr, 28);
 
         for i in 0..8 {
             let (mant, se) = self.fpu_read_st_raw(i);

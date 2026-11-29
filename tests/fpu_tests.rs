@@ -43,6 +43,7 @@ fn check_fxsave_image(bytes: &[u8], seed: u8) {
     assert_eq!(word(2), 0x1D00, "TOP and condition codes are saved");
     assert_eq!(image.0[4], 1 << 3, "abridged tag word uses physical slots");
     assert_eq!(dword(24), ctx.mxcsr);
+    assert_eq!(dword(28), microlift::arch::x86_64::context::MXCSR_MASK);
     assert_eq!(qword(32), 0x8000_0000_0000_0000, "ST0 significand");
     assert_eq!(word(40), 0x3FFF, "ST0 exponent");
     assert_eq!(qword(160), 0x1122_3344_5566_7788);
