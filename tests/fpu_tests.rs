@@ -1757,3 +1757,15 @@ fn integer_memory_compare_uses_full_signed_precision_before_the_optional_pop() {
         }
     }
 }
+
+#[test]
+fn free_and_pop_releases_the_named_register_and_the_old_top() {
+    for index in [0u8, 1, 3] {
+        let mut ctx = stack_context(0xff, true);
+        ctx.fpu_top = 7;
+        let out = run_test(&[0xdf, 0xc0 + index, 0xc3], ctx);
+        assert_eq!(out.fpu_top, 0);
+        assert_eq!(out.fpu_tag, 0x7f & !(1 << ((7 + index) % 8)));
+        assert_eq!(out.fpr, ctx.fpr);
+    }
+}

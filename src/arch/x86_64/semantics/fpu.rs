@@ -1611,6 +1611,9 @@ impl<'a> Lifter<'a> {
         let raw = self.builder.ins().iadd_imm_s(top, i as i64);
         let phys = self.builder.ins().band_imm_u(raw, 7);
         self.fpu_set_tag_phys(phys, false);
+        if instruction.mnemonic() == iced_x86::Mnemonic::Ffreep {
+            self.fpu_pop();
+        }
         Ok(())
     }
 
