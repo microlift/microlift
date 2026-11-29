@@ -232,3 +232,15 @@ fn simd_modified_immediates_only_use_o2_for_half_precision_fmov() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn vector_dot_products_require_byte_inputs_and_word_accumulators() {
+    for (bad, good) in [
+        (0x0e05_96f1, 0x0e85_96f1), // SDOT
+        (0x2e43_969e, 0x2e83_969e), // UDOT
+        (0x4ec5_96f1, 0x4e85_96f1), // SDOT, four accumulators
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
