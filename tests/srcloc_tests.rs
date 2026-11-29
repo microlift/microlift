@@ -231,3 +231,12 @@ fn maps_survive_a_round_trip_through_ranges() {
     let rebuilt = GuestCodeMap::from_ranges(out.code_map().ranges().to_vec());
     assert_eq!(&rebuilt, out.code_map());
 }
+
+#[cfg(feature = "disasm")]
+#[test]
+fn extra_riscv_compressed_prologue_does_not_hide_the_rest_of_the_function() {
+    // c.nop; addi a0, zero, 1
+    let bytes = [0x01, 0x00, 0x13, 0x05, 0x10, 0x00];
+    let text = ArtifactBackend::disassemble(&bytes, Some("riscv64gc-unknown-linux-gnu")).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+}

@@ -668,6 +668,7 @@ impl ArtifactBackend {
             Architecture::Riscv64(_) => Capstone::new()
                 .riscv()
                 .mode(capstone::arch::riscv::ArchMode::RiscV64)
+                .extra_mode([capstone::arch::riscv::ArchExtraMode::RiscVC].into_iter())
                 .build()
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?,
             Architecture::Aarch64(_) => Capstone::new()
