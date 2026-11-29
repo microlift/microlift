@@ -185,3 +185,12 @@ fn fcom_and_stac_report_their_status_register_outputs() {
     let stac = instruction_effects(&decode_one(&[0x0f, 0x01, 0xcb], 0).unwrap());
     assert!(stac.writes.iter().any(|name| name == "ac"));
 }
+
+#[test]
+fn address_overridden_movsd_uses_the_string_counter() {
+    // With ECX zero there are no memory accesses.
+    let out = LiftTest::new(&[0x67, 0xf3, 0xa5, 0x0f, 0x0b])
+        .reg(|c| c.rcx = 1u64 << 32)
+        .run();
+    assert_eq!(out.exit, ExitReason::Ud2);
+}

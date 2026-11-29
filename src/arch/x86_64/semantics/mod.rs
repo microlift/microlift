@@ -638,7 +638,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Movsd => |this, i| {
             if matches!(
                 i.op0_kind(),
-                OpKind::MemoryESDI | OpKind::MemoryESRDI
+                OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
             ) {
                 this.handle_movsd_mem(i)
             } else {
