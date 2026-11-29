@@ -169,6 +169,15 @@ impl Specialization {
         self
     }
 
+    pub(crate) fn canonical(self) -> Self {
+        if self.target == SpecTarget::Generic {
+            return Self::generic();
+        }
+        // Preserve the encoding of for_target(), which sets every named bit.
+        Spec::ALL.iter().copied().filter(|s| !s.supported_on(self.target))
+            .fold(self, |config, spec| config.with(spec))
+    }
+
     pub fn target(self) -> SpecTarget {
         self.target
     }
@@ -264,4 +273,13 @@ mod tests {
             "Specialization(aarch64 +packed-fp-round +rounded-multiply-high)"
         );
     }
+    #[test]
+    fn series_unsupported_specializations_do_not_invalidate_images() {
+        let mut config = crate::core::LifterConfig::default();
+        config.specialization = Specialization::generic();
+        let saved_key = config.codegen_fingerprint();
+        config.specialization = config.specialization.with(Spec::PackedFpRound);
+        assert_eq!(config.codegen_fingerprint(), saved_key);
+    }
+
 }

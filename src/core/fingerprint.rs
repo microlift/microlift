@@ -123,7 +123,7 @@ impl LifterConfig {
         }
         indirect_call_bridge.is_some().hash(&mut hasher);
         use_vector_xmm.hash(&mut hasher);
-        specialization.hash(&mut hasher);
+        specialization.canonical().hash(&mut hasher);
         atomic128.hash(&mut hasher);
         total_store_order.hash(&mut hasher);
         live_immediates.hash(&mut hasher);
