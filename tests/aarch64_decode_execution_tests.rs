@@ -845,3 +845,16 @@ fn conditional_compares_use_the_original_condition_and_fallback_nibble() {
         assert_eq!((out.n, out.z, out.c, out.vf), flags);
     }
 }
+
+#[test]
+fn bitfield_moves_extract_sign_extend_and_preserve_unselected_destination_bits() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0x8000_00da;
+    ctx.x[0] = 0x1234;
+    let out = run(&[0xb37c_0c20, 0xd344_1c22, 0x1304_1c23, 0x9340_7c24, 0x937c_0c25, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], 0x12a4); // insert low four source bits at bit 4
+    assert_eq!(out.x[2], 13);
+    assert_eq!(out.x[3], 0xffff_fffd); // W write zeroes the high half
+    assert_eq!(out.x[4], 0xffff_ffff_8000_00da);
+    assert_eq!(out.x[5], (-96i64) as u64); // sign-extended low nibble shifted left 4
+}

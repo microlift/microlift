@@ -91,6 +91,9 @@ impl<'a> Lifter64<'a> {
             Opcode::ASRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ASR),
             Opcode::RORV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ROR),
             Opcode::CLS => self.handle_bit_unary(op0, op1, BitUnary::Cls),
+            Opcode::SBFM | Opcode::UBFM | Opcode::BFM => {
+                self.handle_bitfield(op0, op1, op2, op3, instr.inst.opcode)
+            }
             Opcode::CLZ => self.handle_bit_unary(op0, op1, BitUnary::Clz),
             Opcode::RBIT => self.handle_bit_unary(op0, op1, BitUnary::Rbit),
             Opcode::REV16 => self.handle_bit_unary(op0, op1, BitUnary::Rev16),
@@ -680,6 +683,32 @@ impl<'a> Lifter64<'a> {
             }
         };
         self.write_reg_val(d, false, ty, result);
+        Ok(())
+    }
+
+    fn handle_bitfield(&mut self, dst: Operand, src: Operand, immr: Operand, imms: Operand, opcode: Opcode) -> crate::Result<()> {
+        let (rd, size, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("bitfield", dst))?;
+        let Operand::Immediate(r) = immr else { return Err(Self::bad_operand("bitfield", immr)); };
+        let Operand::Immediate(s) = imms else { return Err(Self::bad_operand("bitfield", imms)); };
+        let ty = size_ty(size);
+        let bits = ty.bits();
+        let (src_lsb, dst_lsb, count) = if s >= r { (r, 0, s - r + 1) } else { (0, bits - r, s + 1) };
+        let source = self.read_source(src, ty)?;
+        let right = self.builder.ins().ushr_imm_u(source, i64::from(src_lsb));
+        let mask = u64::MAX >> (64 - count);
+        let field = if opcode == Opcode::SBFM {
+            let aligned = self.builder.ins().ishl_imm_u(right, i64::from(bits - count));
+            self.builder.ins().sshr_imm_u(aligned, i64::from(bits - count))
+        } else {
+            self.builder.ins().band_imm_u(right, mask as i64)
+        };
+        let mut result = self.builder.ins().ishl_imm_u(field, i64::from(dst_lsb));
+        if opcode == Opcode::BFM {
+            let old = self.read_reg_val(rd, false, ty);
+            let keep = self.builder.ins().band_imm_u(old, !(mask << dst_lsb) as i64);
+            result = self.builder.ins().bor(keep, result);
+        }
+        self.write_reg_val(rd, false, ty, result);
         Ok(())
     }
 
