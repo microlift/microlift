@@ -562,3 +562,36 @@ fn custom_fast_import_can_use_subregisters_for_arguments_and_results() {
     run(&mut ctx);
     assert_eq!(ctx.rax, 42);
 }
+
+#[test]
+fn large_fast_import_stack_offsets_address_above_the_stack_pointer() {
+    use microlift::core::abi::StackArgs;
+    unsafe extern "C" fn identity(value: u64) -> u64 {
+        value
+    }
+    let mut abi = CallAbi::sysv_amd64();
+    abi.int_arg_regs.clear();
+    let offset = 0x8000_0000u32;
+    abi.stack_args = Some(StackArgs {
+        reserved_bytes: offset,
+        slot_bytes: 8,
+    });
+    let mut cfg = LifterConfig::default();
+    cfg.register_fast_import(
+        IMPORT_VA,
+        DynamicSymbol::new("identity", trampoline_func!(identity, _)),
+        abi,
+    );
+    let mut code = call_bytes(IMPORT_VA, LIFT_BASE + 5).to_vec();
+    code.extend([0x0f, 0x0b]);
+    let ir =
+        microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(&code, LIFT_BASE, cfg)
+            .unwrap()
+            .display()
+            .to_string();
+    // An i32::MIN displacement would load four GiB below the requested argument.
+    assert!(
+        !ir.contains("-2147483648") && !ir.contains("-0x8000_0000"),
+        "{ir}"
+    );
+}

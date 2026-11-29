@@ -492,7 +492,12 @@ impl<'a> Lifter<'a> {
                 // A stack argument is guest memory, not context.
                 let rsp = self.get_reg_val(Register::RSP)?;
                 let flags = self.guest_flags;
-                self.builder.ins().load(cl_ty, flags, rsp, offset as i32)
+                if let Ok(disp) = i32::try_from(offset) {
+                    self.builder.ins().load(cl_ty, flags, rsp, disp)
+                } else {
+                    let addr = self.builder.ins().iadd_imm_s(rsp, i64::from(offset));
+                    self.builder.ins().load(cl_ty, flags, addr, 0)
+                }
             }
         };
         Ok(val)
