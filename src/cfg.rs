@@ -263,13 +263,13 @@ pub fn decode_reachable<A: GuestArch>(bytes: &[u8], base: u64, entries: &[u64]) 
         };
 
         if A::is_invalid(&inst) {
-            decoded.insert(addr, inst);
+            decoded.insert(off, inst);
             continue;
         }
 
         let next = A::instr_next_ip(&inst);
         let cf = A::control_flow(&inst);
-        decoded.insert(addr, inst);
+        decoded.insert(off, inst);
 
         match cf.kind {
             ControlFlowKind::Fallthrough => work.push(next),
@@ -457,6 +457,12 @@ mod tests {
         assert!(!cfg.in_region(0));
         let reachable = decode_reachable::<X86_64>(&[0xc3], u64::MAX, &[u64::MAX]);
         assert_eq!(reachable.len(), 1);
+    }
+
+    #[test]
+    fn additional_reachable_decode_preserves_wrapping_region_entry() {
+        let decoded = decode_reachable::<X86_64>(&[0x90, 0xc3], u64::MAX, &[u64::MAX]);
+        assert_eq!(decoded.iter().map(X86_64::instr_ip).collect::<Vec<_>>(), [u64::MAX, 0]);
     }
 
 }
