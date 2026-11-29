@@ -9,7 +9,7 @@ use crate::core::exit::ControlHeader;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Aarch64Callbacks {
-    /// Services one `SVC`; `pc` is the return address.
+    /// Services one `SVC`; `pc` is the return address and `exit_code` carries its immediate.
     pub handle_syscall: unsafe extern "C" fn(ctx: *mut Aarch64RegisterContext),
     /// Interprets `num_instructions` unlifted instructions from `pc`.
     pub interpreter_fallback:

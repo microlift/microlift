@@ -111,7 +111,7 @@ impl<'a> Lifter64<'a> {
                 self.block_terminated = true;
                 Ok(())
             }
-            Opcode::SVC => self.handle_svc(),
+            Opcode::SVC => self.handle_svc(op0),
             Opcode::HINT => Ok(()),
             // Without PAC enforcement sign/authenticate round-trips; modelled as no-ops.
             Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
@@ -821,7 +821,11 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `SVC`: calls the host syscall callback inline ([`crate::core::callback`]); resumes at `current_ip`.
-    fn handle_svc(&mut self) -> crate::Result<()> {
+    fn handle_svc(&mut self, op: Operand) -> crate::Result<()> {
+        let Operand::Imm16(imm) = op else {
+            return Err(Self::bad_operand("svc", op));
+        };
+        self.write_exit_code(u32::from(imm));
         self.emit_syscall_callback(None)
     }
 

@@ -100,3 +100,16 @@ fn breakpoint_reports_the_instruction_and_comment() {
     );
     assert_eq!(ctx.exit_code, 0x1234);
 }
+
+#[test]
+fn syscall_callback_receives_the_encoded_immediate() {
+    unsafe extern "C" fn syscall(ctx: *mut Aarch64RegisterContext) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = u64::from(ctx.exit_code);
+        ctx.x[1] = ctx.pc;
+    }
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.callbacks.handle_syscall = syscall;
+    let out = run(&[0xd403_5b61, 0xd65f_03c0], ctx); // svc #0x1adb
+    assert_eq!((out.x[0], out.x[1]), (0x1adb, 0x1004));
+}
