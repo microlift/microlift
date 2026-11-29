@@ -436,3 +436,16 @@ fn indexed_complex_multiply_selects_a_complete_pair() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn integer_vector_arithmetic_enforces_per_opcode_element_widths() {
+    for (bad, good) in [
+        (0x6eec_6677, 0x6eac_6677), // umax v23.4s, v19.4s, v12.4s
+        (0x0ee9_7e3b, 0x0ea9_7e3b), // saba v27.2s, v17.2s, v9.2s
+        (0x0ef9_0f83, 0x4ef9_0f83), // sqadd v3.2d, v28.2d, v25.2d
+        (0x0ee0_9d81, 0x0ea0_9d81), // mul v1.2s, v12.2s, v0.2s
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

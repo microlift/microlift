@@ -57,6 +57,17 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::MUL | Opcode::MLA | Opcode::MLS | Opcode::SMAX | Opcode::SMIN |
+         Opcode::UMAX | Opcode::UMIN | Opcode::SMAXP | Opcode::SMINP | Opcode::UMAXP |
+         Opcode::UMINP | Opcode::SHADD | Opcode::UHADD | Opcode::SHSUB | Opcode::UHSUB |
+         Opcode::SRHADD | Opcode::URHADD | Opcode::SABD | Opcode::UABD | Opcode::SABA |
+         Opcode::UABA, [Operand::SIMDRegisterElements(_, _, SIMDSizeCode::D), ..]) => false,
+        (Opcode::ADD | Opcode::SUB | Opcode::SQADD | Opcode::UQADD | Opcode::SQSUB |
+         Opcode::UQSUB | Opcode::SSHL | Opcode::USHL | Opcode::SQSHL | Opcode::UQSHL |
+         Opcode::SRSHL | Opcode::URSHL | Opcode::SQRSHL | Opcode::UQRSHL |
+         Opcode::CMEQ | Opcode::CMHI | Opcode::CMHS | Opcode::CMGE | Opcode::CMGT |
+         Opcode::CMLE | Opcode::CMLT | Opcode::CMTST,
+         [Operand::SIMDRegisterElements(SIMDSizeCode::D, _, SIMDSizeCode::D), ..]) => false,
         (Opcode::FCMLA, [_, _, Operand::SIMDRegisterElementsLane(..), _]) => {
             // A 64-bit vector of halves has only two complex pairs.
             word & (1 << 30) != 0 || word & (1 << 11) == 0
