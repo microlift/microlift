@@ -1136,3 +1136,13 @@ fn divide_by_zero_excludes_infinite_numerators_and_invalid_divisions() {
         }
     }
 }
+
+#[test]
+fn arithmetic_denormal_exception_obeys_nan_and_zero_division_precedence() {
+    for v in [false, true] {
+        for (b, expected) in [(1.0f64.to_bits(), 2), (0, 4), (0x7ff8000000000001, 0)] {
+            let out = numeric_result(&[0xf2, 0x0f, 0x5e, 0xc1], [1, 0], [b, 0], 0x1f80, v);
+            assert_eq!(out.mxcsr & 7, expected);
+        }
+    }
+}

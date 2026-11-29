@@ -1376,12 +1376,14 @@ impl<'a> Lifter<'a> {
         let nan = self.builder.ins().fcmp(FloatCC::Unordered, r, r);
         let ordered = self.builder.ins().fcmp(FloatCC::Ordered, a, b);
         let invalid = self.builder.ins().band(nan, ordered);
-        let (snan_a, _) = self.fp_classes(a);
-        let (snan_b, _) = self.fp_classes(b);
+        let (snan_a, denormal_a) = self.fp_classes(a);
+        let (snan_b, denormal_b) = self.fp_classes(b);
         let signaling = self.builder.ins().bor(snan_a, snan_b);
         let exception = self.builder.ins().bor(signaling, invalid);
         self.mxcsr_raise(exception, 1);
-        if op == FpOp::Div {
+        let denormal = self.builder.ins().bor(denormal_a, denormal_b);
+        let denormal = self.builder.ins().band(denormal, ordered);
+        let denormal = if op == FpOp::Div {
             let zero = self.fp_constant(ty, 0.0);
             let inf = self.fp_constant(ty, f64::INFINITY);
             let abs_a = self.builder.ins().fabs(a);
@@ -1391,7 +1393,9 @@ impl<'a> Lifter<'a> {
             let zero_b = self.builder.ins().fcmp(FloatCC::Equal, b, zero);
             let divzero = self.builder.ins().band(numerator, zero_b);
             self.mxcsr_raise(divzero, 4);
-        }
+            self.builder.ins().band_not(denormal, divzero)
+        } else { denormal };
+        self.mxcsr_raise(denormal, 2);
         if self.generated_nan() == GeneratedNan::HostDefault { return r; }
         let indefinite = if ty.lane_type() == types::F32 {
             self.builder.ins().f32const(F32_INDEFINITE)
