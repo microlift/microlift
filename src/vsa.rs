@@ -576,7 +576,16 @@ impl ValueSetAnalyzer {
                             n => sum.low_bits((n * 8) as u32),
                         }
                     } else {
-                        ValueSet::Top
+                        // LEA ignores segment bases. iced applies scale, displacement and address size.
+                        inst.virtual_address(1, 0, |reg, _, _| {
+                            if reg.is_segment_register() {
+                                Some(0)
+                            } else if let ValueSet::Constant(v) = read_reg(state, reg) {
+                                Some(v as u64)
+                            } else {
+                                None
+                            }
+                        }).map_or(ValueSet::Top, |addr| ValueSet::Constant(addr as i64))
                     };
                     write_reg(&mut out, inst.op0_register(), addr_vs);
                 }

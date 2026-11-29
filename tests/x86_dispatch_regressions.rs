@@ -36,3 +36,10 @@ fn subtract_self_resets_an_unknown_address() {
     // sub eax,eax; add rax,0x20
     assert_eq!(jump_targets(&[0x29, 0xc0, 0x48, 0x83, 0xc0, 0x20]), Some(vec![0x20]));
 }
+
+#[test]
+fn scaled_lea_tracks_wrapped_address_size_without_segment_base() {
+    // mov ecx,2; mov eax,-4; addr32 fs lea rax,[eax+ecx*4+1]
+    let code = [0xb9, 2, 0, 0, 0, 0xb8, 0xfc, 0xff, 0xff, 0xff, 0x67, 0x64, 0x48, 0x8d, 0x44, 0x88, 1];
+    assert_eq!(jump_targets(&code), Some(vec![5]));
+}
