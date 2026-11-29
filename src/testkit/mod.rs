@@ -66,7 +66,7 @@ impl Opt {
 
 #[derive(Clone, Copy, Debug)]
 pub enum RetAddr {
-    /// Push [`EXIT_TRAMPOLINE`] (default) so the first `RET` exits cleanly.
+    /// Push the configured exit trampoline (default [`EXIT_TRAMPOLINE`]).
     Trampoline,
     Sentinel(u64),
     /// Push nothing; the caller arranged the stack.
@@ -296,6 +296,7 @@ impl<'a> LiftTest<'a> {
     }
 
     pub fn compile(self) -> Result<Harness, TestError> {
+        let trampoline = self.config.exit_trampoline_address.unwrap_or(EXIT_TRAMPOLINE);
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
 
@@ -318,7 +319,7 @@ impl<'a> LiftTest<'a> {
             ctx.image_base = self.image_base;
         }
         match self.ret_addr {
-            RetAddr::Trampoline => unsafe { *(ctx.rsp as *mut u64) = EXIT_TRAMPOLINE },
+            RetAddr::Trampoline => unsafe { *(ctx.rsp as *mut u64) = trampoline },
             RetAddr::Sentinel(v) => unsafe { *(ctx.rsp as *mut u64) = v },
             RetAddr::None => {}
         }
