@@ -77,12 +77,14 @@ pub enum RetAddr {
 pub enum TestError {
     Lift(crate::MicroliftError),
     Compile(crate::MicroliftError),
+    EmptyStack,
 }
 
 impl std::fmt::Display for TestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TestError::Lift(e) => write!(f, "lift failed: {e}"),
+            TestError::EmptyStack => f.write_str("an owned guest stack needs a return-address slot"),
             TestError::Compile(e) => write!(f, "compile failed: {e}"),
         }
     }
@@ -315,6 +317,9 @@ impl<'a> LiftTest<'a> {
     }
 
     pub fn compile(self) -> Result<Harness, TestError> {
+        if self.stack_words == 0 && self.init.rsp == 0 {
+            return Err(TestError::EmptyStack);
+        }
         let trampoline = self.config.exit_trampoline_address.unwrap_or(EXIT_TRAMPOLINE);
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
@@ -669,4 +674,10 @@ fn additional_relocated_guest_slide_skips_unrelocated_oracle() {
     let test = LiftTest::new(&[0xc3]).address_mode(AddressMode::Relocated)
         .with_config(|cfg| cfg.guest_slide = 0x8000);
     assert!(test.image_is_relocated());
+}
+
+#[cfg(test)]
+#[test]
+fn additional_empty_owned_stack_is_rejected_before_guest_entry() {
+    assert!(LiftTest::new(&[0xc3]).ret_addr(RetAddr::None).stack_words(0).compile().is_err());
 }
