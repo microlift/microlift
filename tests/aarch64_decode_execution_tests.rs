@@ -449,3 +449,13 @@ fn integer_vector_arithmetic_enforces_per_opcode_element_widths() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn reverse_vector_elements_are_smaller_than_the_reversal_group() {
+    for (bad, good) in [
+        (0x6ea0_0bab, 0x6e60_0bab), // rev32 v11.8h, v29.8h
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
