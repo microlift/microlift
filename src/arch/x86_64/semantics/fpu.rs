@@ -1043,7 +1043,15 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fsqrt(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
         let (rm, rse) = self.f80_value_kernel(F80Kernel::Sqrt, &[m, se]);
+        let nan = self.fpu_is_quiet_nan((rm, rse));
+        let quiet = self.fpu_is_quiet_nan((m, se));
+        let invalid = self.builder.ins().band_not(nan, quiet);
+        let empty = self.fpu_empty(0);
+        let invalid = self.builder.ins().band_not(invalid, empty);
+        let blocked = self.fpu_exception(invalid, 1);
+        let done = self.fpu_begin_result(blocked);
         self.fpu_write_unary((rm, rse));
+        self.fpu_end_result(done);
         Ok(())
     }
     // `FSIN`/`FCOS`/`FSINCOS`/`FPTAN` share one out-of-range protocol and kernel.

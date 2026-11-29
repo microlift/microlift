@@ -1564,3 +1564,23 @@ fn invalid_arithmetic_distinguishes_nan_propagation_from_generated_invalids() {
         }
     }
 }
+
+#[test]
+fn square_root_reports_invalid_for_negative_numbers_and_signaling_nans() {
+    for (a, invalid) in [
+        ([1 << 63, 0xbfff], true),
+        ([0, 0x8000], false),
+        ([0xc000000000000042, 0xffff], false),
+        ([0x8000000000000042, 0x7fff], true),
+    ] {
+        for masked in [false, true] {
+            let mut ctx = stack_context(1, masked);
+            ctx.fpr[0] = a;
+            let out = run_test(&[0xd9, 0xfa, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 1, u16::from(invalid));
+            if invalid && !masked {
+                assert_eq!(out.fpr[0], a);
+            }
+        }
+    }
+}
