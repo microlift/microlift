@@ -469,3 +469,11 @@ fn extra_miss_rate_handles_a_hit_recorded_after_the_lookup_snapshot() {
     let stats = CacheStats { lookups: 9, hits: 10, ..Default::default() };
     assert_eq!(stats.miss_rate(), Some(0.0));
 }
+
+#[test]
+fn series_thread_publish_reports_zero_sentinel() {
+    let mut translation = caller();
+    translation.resume_points = vec![0];
+    let mut links = ThreadLinks::new(link_config(), None);
+    assert!(!links.publish_at(&translation, 0));
+}

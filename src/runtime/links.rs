@@ -91,7 +91,7 @@ impl ThreadLinks {
     /// Narrow form of [`publish`](Self::publish): fewer evictions in a direct-mapped table, fewer
     /// unpredicted links. `pc` must be a resume point (checked via `covers`).
     pub fn publish_at(&mut self, translation: &Translation, pc: u64) -> bool {
-        if !translation.covers(pc) {
+        if pc == 0 || !translation.covers(pc) {
             return false;
         }
         self.table.publish(translation.row(pc));
