@@ -1622,3 +1622,19 @@ fn real_loads_and_memory_arithmetic_observe_the_original_signaling_nan() {
         }
     }
 }
+
+#[test]
+fn fld_marks_a_denormal_memory_operand_after_pushing_its_normalized_value() {
+    for (opcode, exponent) in [(0xd9, 0x3f6a), (0xdd, 0x3bcd)] {
+        for mask in [0, 2] {
+            let value = 1u64;
+            let mut ctx = stack_context(0, true);
+            ctx.fpu_cw = (ctx.fpu_cw & !2) | mask;
+            ctx.rax = (&value as *const u64) as u64;
+            let out = run_test(&[opcode, 0, 0xc3], ctx);
+            assert_eq!(out.fpu_top, 7);
+            assert_eq!(out.fpr[7], [1 << 63, exponent]);
+            assert_eq!(out.fpu_sw & 0x8082, if mask == 0 { 0x8082 } else { 2 });
+        }
+    }
+}

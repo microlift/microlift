@@ -567,7 +567,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         op_index: u32,
-    ) -> crate::Result<(Value, Value)> {
+    ) -> crate::Result<(F80, Value)> {
         let ptr = self.get_mem_ptr(instruction, op_index)?;
         match instruction.memory_size() {
             MemorySize::Float32 | MemorySize::Float64 => {
@@ -586,7 +586,14 @@ impl<'a> Lifter<'a> {
                 let special = self.fpu_is_quiet_nan((mant, se));
                 let signaling = self.builder.ins().band(signaling, special);
                 let raw = self.builder.ins().band_imm_u(mant, !(1i64 << 62));
-                Ok((self.builder.ins().select(signaling, raw, mant), se))
+                let fraction_bits = if single { 23 } else { 52 };
+                let exp_mask = if single { 0x7f80_0000 } else { 0x7ff0_0000_0000_0000 };
+                let exp = self.builder.ins().band_imm_u(bits, exp_mask);
+                let zero_exp = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+                let frac = self.builder.ins().band_imm_u(bits, (1i64 << fraction_bits) - 1);
+                let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, frac, 0);
+                let denormal = self.builder.ins().band(zero_exp, nonzero);
+                Ok(((self.builder.ins().select(signaling, raw, mant), se), denormal))
             }
             MemorySize::Float80 => {
                 let mant = self
@@ -598,7 +605,8 @@ impl<'a> Lifter<'a> {
                     .ins()
                     .load(types::I16, self.guest_flags, ptr, 8);
                 let se = self.builder.ins().uextend(types::I32, se16);
-                Ok((mant, se))
+                let no_exception = self.builder.ins().iconst(types::I8, 0);
+                Ok(((mant, se), no_exception))
             }
             other => Err(MicroliftError::UnsupportedInstruction {
                 mnemonic: format!("fpu-load-mem-{:?}", other),
@@ -645,7 +653,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fld(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let (mant, se) = match self.operand_kind(instruction, 0) {
             OpKind::Memory => {
-                let raw = self.fpu_load_mem_f80(instruction, 0)?;
+                let (raw, denormal) = self.fpu_load_mem_f80(instruction, 0)?;
                 if instruction.memory_size() != MemorySize::Float80 {
                     let invalid = self.fpu_invalid_operand(raw);
                     let space = self.fpu_empty(7);
@@ -655,6 +663,9 @@ impl<'a> Lifter<'a> {
                     let quiet = self.builder.ins().bor_imm_u(raw.0, 1 << 62);
                     let mant = self.builder.ins().select(invalid, quiet, raw.0);
                     self.fpu_push_raw(mant, raw.1);
+                    // FLD completes a denormal load even when its exception is unmasked.
+                    let denormal = self.builder.ins().band(denormal, space);
+                    self.fpu_exception(denormal, 2);
                     self.fpu_end_result(done);
                     return Ok(());
                 }
@@ -863,7 +874,7 @@ impl<'a> Lifter<'a> {
                 match self.operand_kind(instruction, 0) {
                     OpKind::Memory => {
                         let dst = self.fpu_read_st_raw(0);
-                        let src = self.fpu_load_mem_f80(instruction, 0)?;
+                        let src = self.fpu_load_mem_f80(instruction, 0)?.0;
                         Ok((0, dst, src))
                     }
                     OpKind::Register => {
@@ -1255,7 +1266,7 @@ impl<'a> Lifter<'a> {
         // The source is the last operand.
         let op_index = instruction.op_count() - 1;
         match self.operand_kind(instruction, op_index) {
-            OpKind::Memory => self.fpu_load_mem_f80(instruction, op_index),
+            OpKind::Memory => Ok(self.fpu_load_mem_f80(instruction, op_index)?.0),
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, op_index)?;
                 Ok(self.fpu_read_st_raw(i))
