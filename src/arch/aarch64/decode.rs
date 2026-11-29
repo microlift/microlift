@@ -25,6 +25,10 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
             return false;
         }
     }
+    // Only half-precision FMOV uses o2 in the Advanced SIMD modified-immediate group.
+    if word & 0x9ff8_0c00 == 0x0f00_0c00 && word & 0x2000_f000 != 0x0000_f000 {
+        return false;
+    }
     // Advanced SIMD structure transfers have bit 31 fixed to zero; multiple
     // structures also reserve bit 21 (single structures use it as R).
     if word & 0x3e00_0000 == 0x0c00_0000

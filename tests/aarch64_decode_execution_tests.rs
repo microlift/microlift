@@ -220,3 +220,15 @@ fn high_simd_source_lanes_fit_the_decoded_register() {
             Operand::SIMDRegisterElementsLane(Q, _, e, l) if e == element && l == lane));
     }
 }
+
+#[test]
+fn simd_modified_immediates_only_use_o2_for_half_precision_fmov() {
+    for (bad, good) in [
+        (0x4f00_1c20, 0x4f00_1420), // ORR
+        (0x0f00_ec20, 0x0f00_e420), // MOVI
+        (0x6f00_fc20, 0x4f00_fc20), // only FMOV (half) accepts o2
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
