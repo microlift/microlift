@@ -1903,3 +1903,25 @@ fn sqrt_rounds_the_exact_root_in_the_guest_direction() {
         );
     }
 }
+
+#[test]
+fn sqrt_observes_single_and_double_significand_precision() {
+    for (pc, lo, unit, nearest_up) in [
+        (0, 0xb504_f300_0000_0000u64, 1u64 << 40, false),
+        (2, 0xb504_f333_f9de_6000, 1u64 << 11, true),
+    ] {
+        for rc in 0..4 {
+            let mut c = stack_context(1, true);
+            set_phys(&mut c, 0, 2.0);
+            c.fpu_cw = (c.fpu_cw & !0xf00) | pc << 8 | rc << 10;
+            let out = run_test(&[0xd9, 0xfa, 0xc3], c);
+            assert_eq!(
+                out.fpr[0],
+                [
+                    lo + unit * u64::from(rc == 2 || rc == 0 && nearest_up),
+                    0x3fff
+                ]
+            );
+        }
+    }
+}

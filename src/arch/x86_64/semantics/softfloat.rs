@@ -811,13 +811,38 @@ pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, c
     let nearest = b.ins().icmp(IntCC::UnsignedGreaterThan, rem, q128);
     let zero = zero128(b);
     let inexact = b.ins().icmp(IntCC::NotEqual, rem, zero);
+    // Round straight from the unrounded root to 24, 53 or 64 bits.
+    let pc = b.ins().band_imm_u(cw, 0x300);
+    let single = b.ins().icmp_imm_s(IntCC::Equal, pc, 0);
+    let double = b.ins().icmp_imm_s(IntCC::Equal, pc, 0x200);
+    let single_unit = b.ins().iconst(types::I64, 1i64 << 40);
+    let double_unit = b.ins().iconst(types::I64, 1 << 11);
+    let one = b.ins().iconst(types::I64, 1);
+    let unit = b.ins().select(double, double_unit, one);
+    let unit = b.ins().select(single, single_unit, unit);
+    let mask = b.ins().iadd_imm_s(unit, -1);
+    let tail = b.ins().band(q, mask);
+    let kept = b.ins().band_not(q, mask);
+    let half = b.ins().ushr_imm_u(unit, 1);
+    let above = b.ins().icmp(IntCC::UnsignedGreaterThan, tail, half);
+    let halfway = b.ins().icmp(IntCC::Equal, tail, half);
+    let odd = b.ins().band(kept, unit);
+    let odd = b.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
+    let sticky_or_odd = b.ins().bor(inexact, odd);
+    let tie_up = b.ins().band(halfway, sticky_or_odd);
+    let reduced_nearest = b.ins().bor(above, tie_up);
+    let reduced = b.ins().bor(single, double);
+    let nearest = b.ins().select(reduced, reduced_nearest, nearest);
+    let discarded = b.ins().icmp_imm_s(IntCC::NotEqual, tail, 0);
+    let inexact = b.ins().bor(inexact, discarded);
     let rc = b.ins().band_imm_u(cw, 0xc00);
     let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
     let upward = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
     let directed = b.ins().band(upward, inexact);
     let round_up = b.ins().select(use_nearest, nearest, directed);
     let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, q, inc);
+    let inc = b.ins().imul(inc, unit);
+    let (sig_r, exp_carry) = round_significand(b, kept, inc);
 
     // Biased exponent: (ebiased - 16384)/2 + 16383 (even) or (ebiased - 16383)/2 + 16383 (odd).
     let base = {
