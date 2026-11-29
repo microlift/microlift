@@ -113,3 +113,22 @@ fn syscall_callback_receives_the_encoded_immediate() {
     let out = run(&[0xd403_5b61, 0xd65f_03c0], ctx); // svc #0x1adb
     assert_eq!((out.x[0], out.x[1]), (0x1adb, 0x1004));
 }
+
+#[test]
+fn structure_loads_and_stores_validate_their_fixed_opcode_bits() {
+    for good in [0x0c40_7020, 0x4cdf_7020, 0x0d40_4020, 0x0d60_4020] {
+        assert!(valid(good));
+        assert!(!valid(good | 1 << 31));
+    }
+    assert!(!valid(0x0c60_7020)); // reserved bit in an LD1 multiple structure
+}
+
+#[test]
+fn interleaved_multiple_structures_require_more_than_one_doubleword_lane() {
+    for op in [0x0c40_8c20, 0x0c00_4c20, 0x0cdf_0c20] {
+        assert!(!valid(op));
+        assert!(valid(op | 1 << 30)); // 2D
+    }
+    assert!(valid(0x0c40_7c20)); // LD1 permits 1D
+    assert!(valid(0x0d60_c020)); // LD2R uses another arrangement
+}

@@ -4,7 +4,7 @@
 
 use crate::arch::ControlFlow;
 use yaxpeax_arch::{Decoder, U8Reader};
-use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction as RawInst, Opcode, Operand, SizeCode};
+use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction as RawInst, Opcode, Operand, SIMDSizeCode, SizeCode};
 
 /// A decoded A64 instruction tagged with its virtual address.
 #[derive(Clone, Copy)]
@@ -18,6 +18,13 @@ pub struct A64Instr {
 // yaxpeax 0.4 accepts reserved shift encodings for these scalar instruction classes.
 fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     use Operand::{ImmShift, RegShift, Register, RegisterOrSP};
+    // Advanced SIMD structure transfers have bit 31 fixed to zero; multiple
+    // structures also reserve bit 21 (single structures use it as R).
+    if word & 0x3e00_0000 == 0x0c00_0000
+        && (word >> 31 != 0 || word & 0x0120_0000 == 0x0020_0000)
+    {
+        return false;
+    }
     // Data-processing (register), op1 = 0: bit 21 is fixed at zero.
     if word & 0x1f20_0000 == 0x1a20_0000 {
         return false;
@@ -35,6 +42,11 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        // Interleaving two or more structures requires multiple lanes.
+        (
+            Opcode::LD2 | Opcode::LD3 | Opcode::LD4 | Opcode::ST2 | Opcode::ST3 | Opcode::ST4,
+            [Operand::SIMDRegisterGroup(SIMDSizeCode::D, _, SIMDSizeCode::D, _), ..],
+        ) => false,
         (
             Opcode::MOVZ | Opcode::MOVN | Opcode::MOVK,
             [Register(SizeCode::W, _), ImmShift(_, shift), ..],
