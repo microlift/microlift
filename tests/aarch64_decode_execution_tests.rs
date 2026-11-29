@@ -244,3 +244,14 @@ fn vector_dot_products_require_byte_inputs_and_word_accumulators() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn long_shifts_require_a_source_that_can_be_widened() {
+    for (bad, good) in [
+        (0x4f40_a420, 0x4f20_a420), // SSHLL2
+        (0x6f61_a5df, 0x6f21_a5df), // USHLL2
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
