@@ -124,3 +124,14 @@ fn relative_table_addition_wraps_at_the_destination_width() {
     let tables = analyze_jump_tables(&code, 0x1000, &[data]);
     assert_eq!(tables[&0x100e].targets, [0x1000]);
 }
+
+#[test]
+fn address_overridden_table_bases_wrap_at_32_bits() {
+    let code = [
+        0xb9, 0xf8, 0xff, 0xff, 0xff, // mov ecx,-8
+        0x67, 0xff, 0x64, 0xc1, 0x10, // jmp qword [ecx+eax*8+16]
+    ];
+    let data = MemorySegment::new(8, 0x1000u64.to_le_bytes().to_vec(), false);
+    let tables = analyze_jump_tables(&code, 0x1000, &[data]);
+    assert_eq!(tables[&0x1005].table, 8);
+}

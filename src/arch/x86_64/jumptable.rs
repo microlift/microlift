@@ -105,6 +105,7 @@ pub fn analyze_jump_tables(
 struct TableAccess {
     load_idx: usize,
     signed: bool,
+    addr32: bool,
     table: u64,
     entry_size: u8,
     index: Register,
@@ -222,7 +223,10 @@ fn table_access(instrs: &[Instruction], idx: usize, inst: &Instruction) -> Optio
         base => resolve_const(instrs, idx, base, 0)?.wrapping_add(disp),
     };
 
+    let addr32 = index.size() == 4;
+    let table = if addr32 { u64::from(table as u32) } else { table };
     Some(TableAccess {
+        addr32,
         load_idx: idx,
         signed: inst.mnemonic() == Mnemonic::Movsxd && inst.op0_register().size() == 8,
         table,
@@ -329,6 +333,13 @@ fn read_targets(
         let addr = access
             .table
             .checked_add(i.checked_mul(access.entry_size as u64)?)?;
+        if access.addr32 && addr > u64::from(u32::MAX) {
+            // The remaining slots wrap to a second extent, which JumpTable cannot describe.
+            if bound.is_some() {
+                return None;
+            }
+            break;
+        }
         let raw = match read_ro(segments, addr, access.entry_size) {
             Some(raw) => raw,
             // Bound runs off the segments: the match was wrong; do not guess.
