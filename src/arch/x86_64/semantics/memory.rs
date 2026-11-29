@@ -685,6 +685,16 @@ impl<'a> Lifter<'a> {
         size: usize,
         reason: ExitReason,
     ) -> crate::Result<()> {
+        if Self::has_rep_prefix(instruction) {
+            let (counter, _, _) = Self::string_addr_regs(Self::string_addr_size(instruction));
+            let count = self.get_reg_val(counter)?;
+            let empty = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
+            let next = self.get_block(instruction.next_ip());
+            let service = self.builder.create_block();
+            self.builder.ins().brif(empty, next, &[], service, &[]);
+            self.builder.switch_to_block(service);
+            self.builder.seal_block(service);
+        }
         // RIP at the instruction itself (I/O string ops re-execute).
         let rip_at = self.runtime_addr(instruction.ip());
 
