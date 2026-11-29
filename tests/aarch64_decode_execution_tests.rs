@@ -720,3 +720,14 @@ fn narrow_stores_leave_adjacent_bytes_intact() {
     assert_eq!(bytes, [0x81, 0xdd, 0xcc, 0xab, 0x81]);
     assert_eq!(out.x[1], ctx.x[1] + 2);
 }
+
+#[test]
+fn signed_byte_halfword_and_word_loads_respect_x_and_w_destinations() {
+    let bytes = [0x01u8, 0xfe, 0xff, 0x80];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = bytes.as_ptr() as u64;
+    let out = run(&[0x3980_0420, 0x78c0_0422, 0xb980_0023, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], (-2i64) as u64);
+    assert_eq!(out.x[2], 0xffff_fe01);
+    assert_eq!(out.x[3], 0xffff_ffff_80ff_fe01);
+}

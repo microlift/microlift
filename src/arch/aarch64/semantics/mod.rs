@@ -78,9 +78,12 @@ impl<'a> Lifter64<'a> {
             Opcode::REV => self.handle_bit_unary(op0, op1, BitUnary::Rev),
             Opcode::ADRP => self.handle_adrp(instr, op0),
             Opcode::ADR => self.handle_adr(instr, op0),
-            Opcode::LDR | Opcode::LDUR => self.handle_ldr(instr.ip, op0, op1, None),
-            Opcode::LDRB | Opcode::LDURB => self.handle_ldr(instr.ip, op0, op1, Some(types::I8)),
-            Opcode::LDRH | Opcode::LDURH => self.handle_ldr(instr.ip, op0, op1, Some(types::I16)),
+            Opcode::LDR | Opcode::LDUR => self.handle_ldr(instr.ip, op0, op1, None, false),
+            Opcode::LDRB | Opcode::LDURB => self.handle_ldr(instr.ip, op0, op1, Some(types::I8), false),
+            Opcode::LDRH | Opcode::LDURH => self.handle_ldr(instr.ip, op0, op1, Some(types::I16), false),
+            Opcode::LDRSB | Opcode::LDURSB => self.handle_ldr(instr.ip, op0, op1, Some(types::I8), true),
+            Opcode::LDRSH | Opcode::LDURSH => self.handle_ldr(instr.ip, op0, op1, Some(types::I16), true),
+            Opcode::LDRSW | Opcode::LDURSW => self.handle_ldr(instr.ip, op0, op1, Some(types::I32), true),
             Opcode::STR | Opcode::STUR => self.handle_str(op0, op1, None),
             Opcode::STRB | Opcode::STURB => self.handle_str(op0, op1, Some(types::I8)),
             Opcode::STRH | Opcode::STURH => self.handle_str(op0, op1, Some(types::I16)),
@@ -673,7 +676,7 @@ impl<'a> Lifter64<'a> {
         }
     }
 
-    fn handle_ldr(&mut self, ip: u64, op0: Operand, op1: Operand, mem_ty: Option<Type>) -> crate::Result<()> {
+    fn handle_ldr(&mut self, ip: u64, op0: Operand, op1: Operand, mem_ty: Option<Type>, signed: bool) -> crate::Result<()> {
         let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldr", op0))?;
         let ty = size_ty(sz);
         let (addr, wb) = match op1 {
@@ -682,7 +685,13 @@ impl<'a> Lifter64<'a> {
         };
         let mem_ty = mem_ty.unwrap_or(ty);
         let val = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
-        let val = if mem_ty == ty { val } else { self.builder.ins().uextend(ty, val) };
+        let val = if mem_ty == ty {
+            val
+        } else if signed {
+            self.builder.ins().sextend(ty, val)
+        } else {
+            self.builder.ins().uextend(ty, val)
+        };
         self.write_reg_val(t, false, ty, val);
         self.apply_writeback(wb);
         Ok(())
