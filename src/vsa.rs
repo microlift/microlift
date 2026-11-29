@@ -516,13 +516,14 @@ impl ValueSetAnalyzer {
                     write_reg(&mut out, dst, src_vs);
                 }
             }
+            Mnemonic::Xor | Mnemonic::Sub if inst.op0_kind() == OpKind::Register
+                && inst.op1_kind() == OpKind::Register
+                && inst.op0_register() == inst.op1_register() =>
+            {
+                write_reg(&mut out, inst.op0_register(), ValueSet::Constant(0));
+            }
             Mnemonic::Xor => {
-                if inst.op0_kind() == OpKind::Register
-                    && inst.op1_kind() == OpKind::Register
-                    && inst.op0_register() == inst.op1_register()
-                {
-                    write_reg(&mut out, inst.op0_register(), ValueSet::Constant(0));
-                } else if inst.op0_kind() == OpKind::Register {
+                if inst.op0_kind() == OpKind::Register {
                     let a = self.eval_operand(state, inst, 0);
                     let b = self.eval_operand(state, inst, 1);
                     write_reg(&mut out, inst.op0_register(), a.abstract_xor(&b));

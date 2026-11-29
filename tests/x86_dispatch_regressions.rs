@@ -30,3 +30,9 @@ fn address_bits_materialized_with_or_reach_indirect_dispatch() {
     // mov eax,0x2000; or eax,0x38
     assert_eq!(jump_targets(&[0xb8, 0, 0x20, 0, 0, 0x83, 0xc8, 0x38]), Some(vec![0x2038]));
 }
+
+#[test]
+fn subtract_self_resets_an_unknown_address() {
+    // sub eax,eax; add rax,0x20
+    assert_eq!(jump_targets(&[0x29, 0xc0, 0x48, 0x83, 0xc0, 0x20]), Some(vec![0x20]));
+}
