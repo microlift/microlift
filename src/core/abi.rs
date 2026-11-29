@@ -103,6 +103,9 @@ impl CallAbi {
                 }
                 None => {
                     let stack = self.stack_args?;
+                    if stack.slot_bytes < super::fat_to_cl_type(ty)?.bytes() {
+                        return None;
+                    }
                     let offset = stack_off?;
                     stack_off = offset.checked_add(stack.slot_bytes);
                     ArgLocation::Stack(offset)
@@ -138,4 +141,13 @@ impl CallAbi {
         self.host_call_conv = Some(call_conv);
         self
     }
+}
+
+#[cfg(test)]
+#[test]
+fn additional_small_stack_slots_cannot_overlap_wide_arguments() {
+    use FunctionArgumentType::{None, UnsignedDoubleword};
+    let mut abi = CallAbi::sysv_amd64().with_stack_args(StackArgs { reserved_bytes: 0, slot_bytes: 4 });
+    abi.int_arg_regs.clear();
+    assert!(!abi.can_fast_call(&[None, UnsignedDoubleword, UnsignedDoubleword]));
 }
