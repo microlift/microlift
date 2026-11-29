@@ -54,6 +54,15 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
         (
+            Opcode::FADD | Opcode::FSUB | Opcode::FMUL | Opcode::FMULX | Opcode::FDIV |
+            Opcode::FMLA | Opcode::FMLS | Opcode::FMAX | Opcode::FMIN | Opcode::FMAXNM |
+            Opcode::FMINNM | Opcode::FADDP | Opcode::FMAXP | Opcode::FMINP | Opcode::FMAXNMP |
+            Opcode::FMINNMP | Opcode::FABD | Opcode::FACGE | Opcode::FACGT | Opcode::FCMEQ |
+            Opcode::FCMGE | Opcode::FCMGT | Opcode::FCMLE | Opcode::FCMLT |
+            Opcode::FABS | Opcode::FNEG | Opcode::FRECPS | Opcode::FRSQRTS | Opcode::ADDP,
+            [Operand::SIMDRegisterElements(SIMDSizeCode::D, _, SIMDSizeCode::D), ..],
+        ) => false,
+        (
             Opcode::ADD | Opcode::SUB | Opcode::ABS | Opcode::NEG |
             Opcode::CMEQ | Opcode::CMGE | Opcode::CMGT | Opcode::CMHI | Opcode::CMHS |
             Opcode::CMLE | Opcode::CMLT | Opcode::CMTST |

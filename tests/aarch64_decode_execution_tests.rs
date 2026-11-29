@@ -268,3 +268,15 @@ fn nonsaturating_scalar_simd_integer_ops_require_doublewords() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn vector_double_arithmetic_needs_two_lanes() {
+    for (bad, good) in [
+        (0x0e7e_d55d, 0x4e7e_d55d), // FADD
+        (0x2e76_ffd0, 0x6e76_ffd0), // FDIV
+        (0x0ee1_bd81, 0x4ee1_bd81), // ADDP
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
