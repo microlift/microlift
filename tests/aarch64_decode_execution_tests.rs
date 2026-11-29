@@ -149,3 +149,23 @@ fn pac_lr_immediates_measure_backwards_from_the_instruction() {
         assert!(!valid(base - 1));
     }
 }
+
+#[test]
+fn indexed_fp16_widening_multiplies_decode_the_source_half() {
+    use yaxpeax_arm::armv8::a64::{Opcode, Operand, SIMDSizeCode::*};
+    assert!(!valid(0x2fd7_80cc)); // reserved size in the indexed high-half encoding
+    for (word, op, width) in [
+        (0x4fa1_03edu32, Opcode::FMLAL, D),
+        (0x0fa4_43b5, Opcode::FMLSL, S),
+        (0x2f97_80cc, Opcode::FMLAL2, S),
+        (0x6f83_c948, Opcode::FMLSL2, D),
+    ] {
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap().inst;
+        assert_eq!(inst.opcode, op);
+        assert!(matches!(inst.operands[1], Operand::SIMDRegisterElements(w, _, H) if w == width));
+        assert!(matches!(
+            inst.operands[2],
+            Operand::SIMDRegisterElementsLane(Q, _, H, _)
+        ));
+    }
+}

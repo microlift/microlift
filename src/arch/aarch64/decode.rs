@@ -71,10 +71,27 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
 
 // Correct operand and opcode fields the pinned decoder does not preserve.
 fn correct_instruction(word: u32, inst: &mut RawInst) {
-    match inst.opcode {
-        Opcode::AUTIASPPC | Opcode::AUTIBSPPC | Opcode::RETAASPPC | Opcode::RETABSPPC => {
+    use Operand::{SIMDRegisterElements, SIMDRegisterElementsLane};
+    use SIMDSizeCode::{D, H, Q, S};
+    match (inst.opcode, inst.operands) {
+        (Opcode::AUTIASPPC | Opcode::AUTIBSPPC | Opcode::RETAASPPC | Opcode::RETABSPPC, _) => {
             let imm16 = (word >> 5) & 0xffff;
             inst.operands[0] = Operand::PCOffset(-4 * i64::from(imm16));
+        }
+        (
+            op @ (Opcode::FMLAL | Opcode::FMLSL),
+            [_, SIMDRegisterElements(width, rn, H), SIMDRegisterElementsLane(_, rm, H, index), _],
+        ) => {
+            if (word >> 22) & 3 != 2 {
+                inst.opcode = Opcode::Invalid;
+                return;
+            }
+            // The half-precision source has the same lane count as the destination.
+            inst.operands[1] = SIMDRegisterElements(if width == Q { D } else { S }, rn, H);
+            inst.operands[2] = SIMDRegisterElementsLane(Q, rm, H, index);
+            if word & (1 << 29) != 0 {
+                inst.opcode = if op == Opcode::FMLAL { Opcode::FMLAL2 } else { Opcode::FMLSL2 };
+            }
         }
         _ => {}
     }
