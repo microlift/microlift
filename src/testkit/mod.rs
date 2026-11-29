@@ -445,11 +445,12 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
         writes_data_mem,
         writes_stack,
         has_syscall,
+        unknown_control,
         reads_undefined_flags,
         has_vex,
     } = analyze_program(bytes, ip);
 
-    if has_syscall || reads_undefined_flags || has_vex {
+    if has_syscall || unknown_control || reads_undefined_flags || has_vex {
         return;
     }
 
@@ -492,17 +493,18 @@ struct ProgramFacts {
     writes_data_mem: bool,
     writes_stack: bool,
     has_syscall: bool,
+    unknown_control: bool,
     /// Whether any instruction reads a flag an earlier instruction left undefined.
     reads_undefined_flags: bool,
     /// Unicorn's QEMU core predates AVX: it runs a VEX encoding as its legacy form, ignoring `VEX.vvvv`.
     has_vex: bool,
 }
 
-/// Linear-sweep decode from `ip` to derive [`ProgramFacts`]; stops at the first invalid byte.
+/// Decode reachable instructions from `ip` to derive [`ProgramFacts`].
 #[cfg(feature = "unicorn-oracle")]
 fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
     use iced_x86::{
-        Decoder, DecoderOptions, EncodingKind, InstructionInfoFactory, Mnemonic, OpAccess, Register,
+        EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register,
     };
 
     // Translate iced's `RflagsBits` to packed EFLAGS positions.
@@ -533,20 +535,21 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
         out
     }
 
-    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
     let mut factory = InstructionInfoFactory::new();
     let mut undefined = 0u32;
     let mut writes_data_mem = false;
     let mut writes_stack = false;
     let mut has_syscall = false;
+    let mut unknown_control = false;
     let mut reads_undefined_flags = false;
     let mut has_vex = false;
 
-    while decoder.can_decode() {
-        let insn = decoder.decode();
+    for insn in crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[ip]) {
         if insn.is_invalid() {
-            break;
+            continue;
         }
+        // Unknown destinations could reach code whose effects we cannot check.
+        unknown_control |= matches!(insn.flow_control(), FlowControl::IndirectBranch | FlowControl::IndirectCall);
         has_syscall |= insn.mnemonic() == Mnemonic::Syscall;
         has_vex |= insn.encoding() != EncodingKind::Legacy;
 
@@ -576,6 +579,7 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
         writes_data_mem,
         writes_stack,
         has_syscall,
+        unknown_control,
         reads_undefined_flags,
         has_vex,
     }
@@ -709,4 +713,15 @@ fn additional_source_map_base_points_at_the_pinned_body() {
     }).no_unicorn().run();
     assert_ne!(out.harness.link_target, out.harness.code_ptr);
     assert_eq!(out.code_ptr(), out.harness.link_target);
+}
+
+#[cfg(all(test, feature = "unicorn-oracle"))]
+#[test]
+fn extra_static_checker_skips_embedded_data_before_a_reachable_syscall() {
+    // Jump over four data bytes beginning with an invalid EVEX prefix to a real syscall.
+    let facts = analyze_program(&[0xeb, 4, 0x62, 0, 0, 0, 0x0f, 0x05, 0xc3], 0x1000);
+    assert!(facts.has_syscall);
+    // Conversely, unreachable data that spells SYSCALL cannot veto a real comparison.
+    let facts = analyze_program(&[0xeb, 2, 0x0f, 0x05, 0xc3], 0x1000);
+    assert!(!facts.has_syscall);
 }
