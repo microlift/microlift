@@ -1295,7 +1295,7 @@ impl<'a> Lifter<'a> {
         self.fpu_store_cc(cc);
     }
 
-    fn fpu_trig_result(&mut self, value: F80, pair: bool) -> Block {
+    fn fpu_trig_result(&mut self, value: F80, pair: bool) -> (Block, Value) {
         let exp = self.builder.ins().band_imm_u(value.1, 0x7fff);
         let special = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0x7fff);
         let quiet = self.fpu_is_quiet_nan(value);
@@ -1322,7 +1322,30 @@ impl<'a> Lifter<'a> {
         let computed = self.builder.ins().band_not(available, unavailable);
         let inexact = self.builder.ins().band(nonzero, computed);
         self.fpu_exception(inexact, 1 << 5);
-        done
+        (done, available)
+    }
+
+    /// For a true extended denormal, sin(x) and tan(x) round to x. An unmasked
+    /// underflow delivers the normalized significand with the x87 exponent adjustment.
+    fn fpu_trig_underflow(&mut self, (mant, se): F80, result: F80, available: Value) -> F80 {
+        let exp = self.builder.ins().band_imm_u(se, 0x7fff);
+        let tiny = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+        let subnormal = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, mant, 0);
+        let tiny = self.builder.ins().band(tiny, subnormal);
+        let tiny = self.builder.ins().band(tiny, available);
+        let unmasked = self.fpu_exception(tiny, 1 << 4);
+        let shift = self.builder.ins().clz(mant);
+        let normalized = self.builder.ins().ishl(mant, shift);
+        let shift = self.builder.ins().ireduce(types::I32, shift);
+        let bias = self.builder.ins().iconst(types::I32, 0x6001);
+        let adjusted = self.builder.ins().isub(bias, shift);
+        let sign = self.builder.ins().band_imm_u(se, 0x8000);
+        let adjusted = self.builder.ins().bor(sign, adjusted);
+        // With underflow masked the rounded result is the original denormal.
+        let mant = self.builder.ins().select(tiny, mant, result.0);
+        let se = self.builder.ins().select(tiny, se, result.1);
+        (self.builder.ins().select(unmasked, normalized, mant),
+         self.builder.ins().select(unmasked, adjusted, se))
     }
 
     /// One call into the shared sin/cos kernel; `phase` is [`softfloat::TRIG_PHASE_SIN`] or [`softfloat::TRIG_PHASE_COS`].
@@ -1334,7 +1357,7 @@ impl<'a> Lifter<'a> {
     /// FCOS - `ST(0) = cos(ST(0))`.
     pub(super) fn handle_fcos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let done = self.fpu_trig_result((m, se), false);
+        let (done, _) = self.fpu_trig_result((m, se), false);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         let nm = self.builder.ins().select(out_of_range, m, rm);
@@ -1350,9 +1373,10 @@ impl<'a> Lifter<'a> {
     /// FSIN - `ST(0) = sin(ST(0))`.
     pub(super) fn handle_fsin(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let done = self.fpu_trig_result((m, se), false);
+        let (done, available) = self.fpu_trig_result((m, se), false);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
-        let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
+        let result = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
+        let (rm, rse) = self.fpu_trig_underflow((m, se), result, available);
         let nm = self.builder.ins().select(out_of_range, m, rm);
         let nse = self.builder.ins().select(out_of_range, se, rse);
         let empty = self.fpu_empty(0);
@@ -1367,11 +1391,12 @@ impl<'a> Lifter<'a> {
     /// `ST(0)` and the sine in `ST(1)`.
     pub(super) fn handle_fsincos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let done = self.fpu_trig_result((m, se), true);
+        let (done, available) = self.fpu_trig_result((m, se), true);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
-        self.fpu_trig_push_pair(out_of_range, (m, se), (sm, sse), (cm, cse));
+        let sine = self.fpu_trig_underflow((m, se), (sm, sse), available);
+        self.fpu_trig_push_pair(out_of_range, (m, se), sine, (cm, cse));
         self.fpu_end_result(done);
         Ok(())
     }
@@ -1380,7 +1405,7 @@ impl<'a> Lifter<'a> {
     /// ratio, which is what makes `FPTAN`/`FPATAN` compose).
     pub(super) fn handle_fptan(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let done = self.fpu_trig_result((m, se), true);
+        let (done, available) = self.fpu_trig_result((m, se), true);
         let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
@@ -1393,7 +1418,8 @@ impl<'a> Lifter<'a> {
         let invalid = self.builder.ins().icmp_imm_s(IntCC::Equal, sin_exp, 0x7fff);
         let upper_m = self.builder.ins().select(invalid, sm, one_m);
         let upper_se = self.builder.ins().select(invalid, sse, one_se);
-        self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (upper_m, upper_se));
+        let tangent = self.fpu_trig_underflow((m, se), (tm, tse), available);
+        self.fpu_trig_push_pair(out_of_range, (m, se), tangent, (upper_m, upper_se));
         self.fpu_end_result(done);
         Ok(())
     }

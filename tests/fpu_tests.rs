@@ -2168,6 +2168,50 @@ fn addition_overflow_saturates_or_wraps_the_exponent_under_guest_control() {
 }
 
 #[test]
+fn tiny_trig_results_report_underflow_and_wrap_only_the_affected_result() {
+    for (op, paired, sine_or_tangent) in [(0xfe, false, true), (0xfb, true, true),
+                                            (0xf2, true, true), (0xff, false, false)] {
+        for masked in [true, false] {
+            let mut c = stack_context(1, true);
+            c.fpr[0] = [17, 0x8000];
+            c.fpu_cw = (c.fpu_cw & !0x10) | (u16::from(masked) << 4);
+            let out = run_test(&[0xd9, op, 0xc3], c);
+            let expected = if !sine_or_tangent { 0x22 } else if masked { 0x32 } else { 0x80b2 };
+            assert_eq!(out.fpu_sw & 0x80ff, expected, "opcode {op:x}, masked={masked}");
+            assert_eq!(out.fpu_top, if paired { 7 } else { 0 });
+            if sine_or_tangent {
+                let value = if masked { [17, 0x8000] } else { [0x8800_0000_0000_0000, 0xdfc6] };
+                assert_eq!(out.fpr[0], value);
+            }
+            if paired || !sine_or_tangent {
+                assert_eq!(out.fpr[out.fpu_top as usize], [1 << 63, 0x3fff]);
+            }
+        }
+    }
+    // A disabled denormal mask blocks the operation before it can underflow.
+    let mut c = stack_context(1, true);
+    c.fpu_cw &= !(0x10 | 2);
+    c.fpr[0] = [1, 0];
+    let out = run_test(&[0xd9, 0xfb, 0xc3], c);
+    assert_eq!(out.fpu_sw & 0x80ff, 0x8082);
+    assert_eq!(out.fpu_top, 0);
+    assert_eq!(out.fpr[0], [1, 0]);
+
+    // Stack overflow has priority over both operand and result exceptions.
+    let mut c = stack_context(0xff, true);
+    c.fpr[0] = [1, 0];
+    let out = run_test(&[0xd9, 0xfb, 0xc3], c);
+    assert_eq!(out.fpu_sw & 0x7f, 0x41);
+
+    // A pseudo-denormal is already as large as the minimum normal.
+    let mut c = stack_context(1, true);
+    c.fpr[0] = [1 << 63, 0];
+    let out = run_test(&[0xd9, 0xfe, 0xc3], c);
+    assert_eq!(out.fpu_sw & 0x3f, 0x22);
+    assert_eq!(out.fpr[0], [1 << 63, 1]);
+}
+
+#[test]
 fn tiny_sums_round_gradually_or_wrap_at_the_guest_precision() {
     let i = 1u64 << 63;
     let d = 1u64 << 38; // midpoint for unrestricted PC24 just below minimum normal
