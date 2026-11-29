@@ -347,3 +347,16 @@ fn register_offsets_require_word_or_doubleword_extensions() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn sha512_and_sm_hash_ops_match_their_fixed_encoding_fields() {
+    for (bad, good) in [
+        (0xce69_02b3, 0xce69_82b3), // sha512h q19, q21, v9.2d
+        (0xce60_d802, 0xce60_c802), // sm4ekey v2.4s, v0.4s, v0.4s
+        (0xceb5_a020, 0xcec0_8020), // sha512su0 v0.2d, v1.2d
+        (0xcec1_8420, 0xcec0_8420), // sm4e v0.4s, v1.4s
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
