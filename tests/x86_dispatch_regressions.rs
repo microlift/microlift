@@ -43,3 +43,13 @@ fn scaled_lea_tracks_wrapped_address_size_without_segment_base() {
     let code = [0xb9, 2, 0, 0, 0, 0xb8, 0xfc, 0xff, 0xff, 0xff, 0x67, 0x64, 0x48, 0x8d, 0x44, 0x88, 1];
     assert_eq!(jump_targets(&code), Some(vec![5]));
 }
+
+#[test]
+fn relative_offsets_are_extended_at_the_source_width() {
+    let mut code = vec![0xbb, 0x80, 0xff, 0xff, 0xff];
+    code.extend([0x48, 0x63, 0xc3]); // movsxd rax,ebx
+    assert_eq!(jump_targets(&code), Some(vec![(-128i64) as u64]));
+    code.truncate(5);
+    code.extend([0x0f, 0xb7, 0xc3]); // movzx eax,bx
+    assert_eq!(jump_targets(&code), Some(vec![0xff80]));
+}

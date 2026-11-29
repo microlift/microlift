@@ -199,6 +199,17 @@ impl ValueSet {
         }
     }
 
+    fn map_finite(&self, f: impl Fn(i64) -> i64) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Constant(v) => Self::Constant(f(*v)),
+            Self::Multiple(values) => values.iter().fold(Self::Empty, |out, &v| {
+                out.join(&Self::Constant(f(v)))
+            }),
+            _ => Self::Top,
+        }
+    }
+
     /// Keeps the low `bits` bits, zero-extending (narrow read / zero-extending write).
     /// Only `Constant`/`Multiple` are exact; an `Interval` falls to `Top`.
     pub fn low_bits(&self, bits: u32) -> ValueSet {
@@ -509,6 +520,22 @@ impl ValueSetAnalyzer {
         let mut out = state.clone();
 
         match inst.mnemonic() {
+            Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Movzx => {
+                let src = self.eval_operand(state, inst, 1);
+                let bytes = if inst.op1_kind() == OpKind::Memory {
+                    inst.memory_size().size()
+                } else {
+                    inst.op1_register().size()
+                };
+                let bits = (8 * bytes) as u32;
+                let value = if inst.mnemonic() == Mnemonic::Movzx {
+                    src.low_bits(bits)
+                } else {
+                    let shift = 64 - bits;
+                    src.map_finite(|v| (v << shift) >> shift)
+                };
+                write_reg(&mut out, inst.op0_register(), value);
+            }
             Mnemonic::Mov => {
                 if inst.op0_kind() == OpKind::Register {
                     let dst = inst.op0_register();
