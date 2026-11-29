@@ -1282,3 +1282,8 @@ fn series_dispatch_after_converting_big_endian_address() {
 fn series_dispatch_after_multiplying_a_table_index() {
     assert_eq!(dispatch_after(&[0xbb, 0x10, 0, 0, 0, 0x6b, 0xc3, 7]), Some(vec![0x70]));
 }
+
+#[test]
+fn series_dispatch_after_sign_extending_accumulator() {
+    assert_eq!(dispatch_after(&[0xb8, 0xf0, 0xff, 0xff, 0xff, 0x48, 0x98]), Some(vec![u64::MAX - 15]));
+}

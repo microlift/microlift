@@ -681,6 +681,15 @@ impl ValueSetAnalyzer {
                 };
                 write_reg(&mut out, inst.op0_register(), value);
             }
+            Mnemonic::Cbw | Mnemonic::Cwde | Mnemonic::Cdqe => {
+                let (src, dst) = match inst.mnemonic() {
+                    Mnemonic::Cbw => (Register::AL, Register::AX),
+                    Mnemonic::Cwde => (Register::AX, Register::EAX),
+                    _ => (Register::EAX, Register::RAX),
+                };
+                let shift = 64 - src.size() * 8;
+                write_reg(&mut out, dst, read_reg(state, src).map_finite(|v| (v << shift) >> shift));
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
