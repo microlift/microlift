@@ -132,3 +132,20 @@ fn interleaved_multiple_structures_require_more_than_one_doubleword_lane() {
     assert!(valid(0x0c40_7c20)); // LD1 permits 1D
     assert!(valid(0x0d60_c020)); // LD2R uses another arrangement
 }
+
+#[test]
+fn pac_lr_immediates_measure_backwards_from_the_instruction() {
+    use yaxpeax_arm::armv8::a64::Operand;
+    for base in [0xf380_001f, 0xf3a0_001f, 0x5500_001f, 0x5520_001f] {
+        for imm in [0u32, 1, 0xffff] {
+            let word = base | (imm << 5);
+            let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+            assert!(inst.valid);
+            assert_eq!(
+                inst.inst.operands[0],
+                Operand::PCOffset(-4 * i64::from(imm))
+            );
+        }
+        assert!(!valid(base - 1));
+    }
+}

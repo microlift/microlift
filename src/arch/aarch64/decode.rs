@@ -42,6 +42,7 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::AUTIASPPC | Opcode::AUTIBSPPC, _) => word & 31 == 31,
         // Interleaving two or more structures requires multiple lanes.
         (
             Opcode::LD2 | Opcode::LD3 | Opcode::LD4 | Opcode::ST2 | Opcode::ST3 | Opcode::ST4,
@@ -68,6 +69,17 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
 }
 
+// Correct operand and opcode fields the pinned decoder does not preserve.
+fn correct_instruction(word: u32, inst: &mut RawInst) {
+    match inst.opcode {
+        Opcode::AUTIASPPC | Opcode::AUTIBSPPC | Opcode::RETAASPPC | Opcode::RETABSPPC => {
+            let imm16 = (word >> 5) & 0xffff;
+            inst.operands[0] = Operand::PCOffset(-4 * i64::from(imm16));
+        }
+        _ => {}
+    }
+}
+
 pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
     let decoder = InstDecoder::default();
     let mut out = Vec::new();
@@ -77,11 +89,15 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
         let cur_ip = ip.wrapping_add(offset as u64);
         let mut reader = U8Reader::new(word);
         match decoder.decode(&mut reader) {
-            Ok(inst) => out.push(A64Instr {
-                ip: cur_ip,
-                inst,
-                valid: valid_encoding(u32::from_le_bytes(word.try_into().unwrap()), &inst),
-            }),
+            Ok(mut inst) => {
+                let bits = u32::from_le_bytes(word.try_into().unwrap());
+                correct_instruction(bits, &mut inst);
+                out.push(A64Instr {
+                    ip: cur_ip,
+                    inst,
+                    valid: valid_encoding(bits, &inst),
+                });
+            }
             Err(_) => out.push(A64Instr {
                 ip: cur_ip,
                 inst: RawInst {
