@@ -531,3 +531,34 @@ fn replacing_a_longer_image_discards_its_old_tail() {
     let fresh = Writer::new(scratch(), scratch(), 0, 0).unwrap().finish(b"ok").unwrap();
     assert_eq!(rewritten.metadata().unwrap().len(), fresh.metadata().unwrap().len());
 }
+
+#[test]
+fn a_region_records_the_symbols_its_outlined_helper_loads() {
+    use std::io::{Read, Seek};
+    use microlift::image::{CodeObject, RegionMeta, RegionObject};
+    use microlift::image::file::{SharedEntry, View};
+
+    let symbol = HostSymbol::libcall("example_helper_libcall");
+    let helper = CodeObject {
+        text: vec![0xc3],
+        targets: vec![GotTarget::Host(symbol.clone())],
+        ..Default::default()
+    };
+    let object = RegionObject {
+        code: CodeObject {
+            text: vec![0xc3], targets: vec![GotTarget::Helper("helper")], ..Default::default()
+        },
+        entry: 0, link_target: 0, tables: vec![],
+        helpers: vec![("helper", Arc::new(helper))], meta: RegionMeta::default(),
+    };
+    let mut writer = Writer::new(scratch(), scratch(), 0, 0).unwrap();
+    writer.add(&object).unwrap();
+    let mut image = writer.finish(&[]).unwrap();
+    image.rewind().unwrap();
+    let mut bytes = Vec::new();
+    image.read_to_end(&mut bytes).unwrap();
+    let view = View::parse(&bytes).unwrap();
+    let slots = view.meta(&view.record(0).unwrap(), &[]).unwrap().1;
+    let symbols = view.shared().unwrap();
+    assert!(slots.iter().any(|&i| symbols[i as usize] == SharedEntry::Host(symbol.clone())));
+}

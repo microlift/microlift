@@ -364,7 +364,17 @@ impl Writer {
                 shared => self.shared_slot(shared),
             })
             .collect::<crate::Result<Vec<_>>>()?;
-        let shared: Vec<u64> = slots.iter().copied().filter(|&s| s < own).collect();
+        let mut shared: Vec<u64> = slots.iter().copied().filter(|&s| s < own).collect();
+        for (name, helper) in &object.helpers {
+            if object.code.targets.contains(&GotTarget::Helper(name)) {
+                for target in &helper.targets {
+                    let slot = self.shared_slot(target)?;
+                    if !shared.contains(&slot) {
+                        shared.push(slot);
+                    }
+                }
+            }
+        }
         link(&mut text, &object.code.refs, GOT_SPAN + code, |i| {
             slots[i as usize]
         })?;
