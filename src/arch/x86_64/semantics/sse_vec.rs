@@ -289,6 +289,9 @@ impl<'a> Lifter<'a> {
                 self.builder.ins().bitselect(c, a, b)
             }
             PackedFpOp::Cmp(cc) => {
+                let daz = self.mxcsr_daz();
+                let a = super::sse::fp_input(&mut self.builder, daz, a);
+                let b = super::sse::fp_input(&mut self.builder, daz, b);
                 let c = self.vec_fcmp(cc, a, b);
                 let r = self.vec_bitcast(c, types::I64X2);
                 self.set_xmm_vec(dst_idx, r);

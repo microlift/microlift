@@ -344,7 +344,7 @@ impl<'a> Lifter<'a> {
         self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32)
     }
 
-    fn mxcsr_daz(&mut self) -> Value {
+    pub(super) fn mxcsr_daz(&mut self) -> Value {
         let mxcsr = self.mxcsr_value();
         let bit = self.builder.ins().band_imm_u(mxcsr, 1 << 6);
         self.builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
@@ -3221,8 +3221,10 @@ impl<'a> Lifter<'a> {
     }
 
     /// The `CMP*` lane op: all-ones when the predicate holds, else zero; the mask is bitcast to a float to reuse the shared lane plumbing.
-    fn fp_cmp_mask(cc: FloatCC) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
+    fn fp_cmp_mask(cc: FloatCC, daz: Value) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
         move |b, x, y| {
+            let x = fp_input(b, daz, x);
+            let y = fp_input(b, daz, y);
             let fty = b.func.dfg.value_type(x);
             let ity = if fty == types::F32 {
                 types::I32
@@ -3244,7 +3246,8 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "cmpps", true, PackedFpOp::Cmp(cc))? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "cmpps", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.packed_single_arith(instruction, "cmpps", Self::fp_cmp_mask(cc, daz))
     }
 
     /// CMPPD - packed double-precision compare.
@@ -3253,21 +3256,24 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "cmppd", false, PackedFpOp::Cmp(cc))? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "cmppd", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.packed_double_arith(instruction, "cmppd", Self::fp_cmp_mask(cc, daz))
     }
 
     /// CMPSS - scalar single-precision compare; bits[127:32] of the destination
     /// are preserved.
     pub(super) fn handle_cmpss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let cc = Self::cmp_predicate(instruction.immediate8());
-        self.scalar_single_arith(instruction, "cmpss", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.scalar_single_arith(instruction, "cmpss", Self::fp_cmp_mask(cc, daz))
     }
 
     /// CMPSD (SSE2 form) - scalar double-precision compare; the high 64 bits of
     /// the destination are preserved.
     pub(super) fn handle_cmpsd_sse(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let cc = Self::cmp_predicate(instruction.immediate8());
-        self.scalar_double_arith(instruction, "cmpsd", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.scalar_double_arith(instruction, "cmpsd", Self::fp_cmp_mask(cc, daz))
     }
 
     /// SHUFPS - the destination's low two dwords are selected from the

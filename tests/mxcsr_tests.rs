@@ -787,3 +787,29 @@ fn scalar_comparisons_distinguish_quiet_and_signaling_nans_and_daz() {
         }
     }
 }
+
+#[test]
+fn daz_converts_denormals_before_building_float_comparison_masks() {
+    let code = [
+        0x66, 0x0f, 0xc2, 0xc1, 0, // cmpeqpd xmm0, xmm1
+        0xf3, 0x0f, 0xc2, 0xd3, 1, // cmpltss xmm2, xmm3
+        0xc3,
+    ];
+    for v in [false, true] {
+        for daz in [false, true] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= u32::from(daz) << 6;
+            ctx.xmm.0[1] = [1, (1 << 63) | 1];
+            ctx.xmm.0[2] = [0x2112233480000001, 777];
+            let out = sse_result(&code, ctx, v);
+            assert_eq!(out.xmm.0[0], [if daz { u64::MAX } else { 0 }; 2]);
+            assert_eq!(
+                out.xmm.0[2],
+                [
+                    0x2112233400000000 | if daz { 0 } else { u64::from(u32::MAX) },
+                    777
+                ]
+            );
+        }
+    }
+}
