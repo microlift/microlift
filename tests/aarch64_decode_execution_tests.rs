@@ -8,3 +8,28 @@ fn decode_across_the_last_aligned_address() {
     assert_eq!(instr_next_ip(&instructions[0]), 0);
     assert_eq!(instructions[1].ip, 0);
 }
+
+fn valid(word: u32) -> bool {
+    decode_one(&word.to_le_bytes(), 0x1000).unwrap().valid
+}
+
+#[test]
+fn logical_immediate_rejects_reserved_element_masks() {
+    for (bad, good) in [
+        (0x9240_fc20, 0x9240_f820), // 64-bit element of all ones
+        (0x3200_f820, 0x3200_f020), // zero-length element
+        (0x3240_0020, 0x3200_0020), // 64-bit element in W form
+        (0x1200_bc20, 0x1200_b820), // 16-bit element of all ones
+    ] {
+        assert!(valid(good), "{good:#x}");
+        assert!(!valid(bad), "{bad:#x}");
+    }
+}
+
+#[test]
+fn reserved_register_processing_selector_does_not_alias_scalar_ops() {
+    for good in [0x9a80_0020, 0x9ac2_0820, 0x5ac0_1020, 0x9a02_0020] {
+        assert!(valid(good));
+        assert!(!valid(good | 1 << 21));
+    }
+}

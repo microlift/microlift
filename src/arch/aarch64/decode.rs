@@ -16,8 +16,23 @@ pub struct A64Instr {
 }
 
 // yaxpeax 0.4 accepts reserved shift encodings for these scalar instruction classes.
-fn valid_encoding(inst: &RawInst) -> bool {
+fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     use Operand::{ImmShift, RegShift, Register, RegisterOrSP};
+    // Data-processing (register), op1 = 0: bit 21 is fixed at zero.
+    if word & 0x1f20_0000 == 0x1a20_0000 {
+        return false;
+    }
+    // Logical immediates encode a rotated run of ones shorter than its element.
+    if word & 0x1f80_0000 == 0x1200_0000 {
+        let n = (word >> 22) & 1;
+        let imms = (word >> 10) & 63;
+        let pattern = (n << 6) | (!imms & 63);
+        if (word >> 31 == 0 && n != 0) || pattern < 2 {
+            return false;
+        }
+        let levels = (1 << pattern.ilog2()) - 1;
+        return imms & levels != levels;
+    }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
         (
@@ -53,7 +68,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
             Ok(inst) => out.push(A64Instr {
                 ip: cur_ip,
                 inst,
-                valid: valid_encoding(&inst),
+                valid: valid_encoding(u32::from_le_bytes(word.try_into().unwrap()), &inst),
             }),
             Err(_) => out.push(A64Instr {
                 ip: cur_ip,
