@@ -1864,6 +1864,8 @@ impl<'a> Lifter<'a> {
         let rounded = self.builder.ins().fcvt_to_uint_sat(types::I64, rounded);
         let large = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rounded, mag);
         let small = self.builder.ins().icmp(IntCC::UnsignedLessThan, rounded, mag);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 1 << 5);
         let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, src, 0);
         self.directed_float_bits(bits, rc, neg, large, small)
     }

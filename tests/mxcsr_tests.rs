@@ -692,3 +692,16 @@ fn flush_to_zero_discards_exact_subnormal_narrowing_results() {
         }
     }
 }
+
+#[test]
+fn signed_to_float_marks_precision_without_clearing_previous_exceptions() {
+    for v in [false, true] {
+        for n in [16777216u32, 16777217] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= 1 << 2;
+            ctx.xmm.0[1] = [u64::from(n) << 32, 1];
+            let out = sse_result(&[0x0f, 0x5b, 0xc1, 0xc3], ctx, v);
+            assert_eq!(out.mxcsr & 63, 4 | if n % 2 != 0 { 0x20 } else { 0 });
+        }
+    }
+}
