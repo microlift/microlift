@@ -76,6 +76,8 @@ fn fold_byte(
     let offset = b.ins().uextend(types::I64, index);
     let offset = b.ins().ishl_imm_u(offset, 2);
     let address = b.ins().iadd(table, offset);
+    // table_bytes serializes entries in little-endian order on every target.
+    let flags = flags.with_endianness(cranelift_codegen::ir::Endianness::Little);
     let entry = b.ins().load(types::I32, flags, address, 0);
     let shifted = b.ins().ushr_imm_u(crc, 8);
     b.ins().bxor(shifted, entry)

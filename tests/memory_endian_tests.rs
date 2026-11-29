@@ -19,3 +19,17 @@ fn guest_loads_and_stores_keep_guest_byte_order_on_a_big_endian_target() {
     let func = lift_to_function::<Aarch64>(&bytes, 0x1000, LifterConfig::default()).unwrap();
     assert_eq!(access_endianness(&func, GUEST_MEMORY_ID), [Endianness::Little; 2]);
 }
+
+#[test]
+fn crc32c_reads_its_serialized_table_in_little_endian_order() {
+    use microlift::arch::x86_64::X86_64;
+    use microlift::core::{alias::CONST_DATA_ID, lift_to_code};
+
+    let bytes = [0xf2, 0x0f, 0x38, 0xf0, 0xc1, 0xc3]; // crc32 eax, cl
+    for outline_helpers in [false, true] {
+        let config = LifterConfig { outline_helpers, ..Default::default() };
+        let code = lift_to_code::<X86_64>(&bytes, 0x1000, config).unwrap();
+        let func = if outline_helpers { &code.helpers[0].func } else { &code.func };
+        assert_eq!(access_endianness(func, CONST_DATA_ID), [Endianness::Little]);
+    }
+}
