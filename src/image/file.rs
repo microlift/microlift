@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -130,7 +130,7 @@ impl Header {
             return Err(malformed("not a microlift image"));
         }
         let version = u32::from_le_bytes(header[8..12].try_into().expect("four bytes"));
-        if version != FORMAT_VERSION {
+        if !(2..=FORMAT_VERSION).contains(&version) {
             return Err(malformed(&format!(
                 "format version {version}, this build reads {FORMAT_VERSION}"
             )));
@@ -624,6 +624,11 @@ fn encode_decision(decision: &ImportDecision, out: &mut Vec<u8>) {
                 varint::put_bytes(out, s.as_bytes());
             }
         }
+        ImportDecision::ConfiguredBridge { name, layout } => {
+            out.push(4);
+            varint::put_bytes(out, name.as_bytes());
+            varint::put_bytes(out, layout.as_bytes());
+        }
         ImportDecision::Bridge { name } => {
             out.push(3);
             varint::put_bytes(out, name.as_bytes());
@@ -713,6 +718,10 @@ impl<'a> View<'a> {
                     provider: r.str()?.into(),
                     name: r.str()?.into(),
                     abi: r.str()?.into(),
+                },
+                4 => ImportDecision::ConfiguredBridge {
+                    name: r.str()?.into(),
+                    layout: r.str()?.into(),
                 },
                 3 => ImportDecision::Bridge {
                     name: r.str()?.into(),
