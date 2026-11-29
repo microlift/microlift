@@ -1860,3 +1860,15 @@ fn sqrt_separates_denormal_inputs_from_negative_invalids() {
         }
     }
 }
+
+#[test]
+fn trig_unmasked_denormals_preserve_all_stack_registers() {
+    for op in [0xfe, 0xff, 0xfb, 0xf2] {
+        let mut c = stack_context(1, true);
+        c.fpu_cw &= !2;
+        c.fpr[0] = [17, 0];
+        let out = run_test(&[0xd9, op, 0xc3], c);
+        assert_eq!(out.fpu_sw & 0x8082, 0x8082);
+        assert_eq!((out.fpu_tag, out.fpu_top, out.fpr), (1, 0, c.fpr));
+    }
+}

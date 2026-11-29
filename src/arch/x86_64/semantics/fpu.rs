@@ -1187,12 +1187,17 @@ impl<'a> Lifter<'a> {
         let unsupported = self.fpu_invalid_operand(value);
         let invalid = self.builder.ins().bor(invalid, unsupported);
         let empty = self.fpu_empty(0);
-        let mut invalid = self.builder.ins().band_not(invalid, empty);
+        let mut available = self.builder.ins().bxor_imm_u(empty, 1);
         if pair {
             let free = self.fpu_empty(7);
-            invalid = self.builder.ins().band(invalid, free);
+            available = self.builder.ins().band(available, free);
         }
+        let invalid = self.builder.ins().band(invalid, available);
+        let denormal = self.fpu_denormal(value);
+        let denormal = self.builder.ins().band(denormal, available);
+        let blocked_de = self.fpu_exception(denormal, 2);
         let blocked = self.fpu_exception(invalid, 1);
+        let blocked = self.builder.ins().bor(blocked, blocked_de);
         self.fpu_begin_result(blocked)
     }
 
