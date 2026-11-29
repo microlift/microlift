@@ -37,6 +37,7 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
     }
 
     match instruction.mnemonic() {
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => ControlFlow::invalid(),
         Mnemonic::Jmp => {
             // Only near-branch jumps have a static target; indirect ones would report a bogus 0.
             if matches!(

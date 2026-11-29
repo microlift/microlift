@@ -2996,9 +2996,11 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let next = A::instr_next_ip(inst);
             match cf.kind {
                 ControlFlowKind::Invalid => {
-                    // Post-invalid bytes are a re-sync point.
-                    leaders.insert(next);
-                    work.push(next);
+                    // Re-sync only when more guest bytes follow in this region.
+                    if self.in_region(next) {
+                        leaders.insert(next);
+                        work.push(next);
+                    }
                 }
                 ControlFlowKind::Fallthrough => {
                     work.push(next);

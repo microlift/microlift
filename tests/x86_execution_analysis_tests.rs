@@ -212,3 +212,17 @@ fn the_last_guest_byte_can_belong_to_a_jump_table_dispatch() {
     assert_eq!(tables[&ip].targets, [ip]);
     assert!(analyze_jump_tables(&code, ip + 1, &[data]).is_empty());
 }
+
+#[test]
+fn explicit_undefined_opcodes_have_no_fallthrough() {
+    use microlift::arch::{
+        ControlFlowKind,
+        x86_64::decode::{control_flow, decode_one},
+    };
+    for bytes in [&[0x0f, 0x0b][..], &[0x0f, 0xb9, 0xc0], &[0x0f, 0xff, 0xc0]] {
+        assert_eq!(
+            control_flow(&decode_one(bytes, 0).unwrap()).kind,
+            ControlFlowKind::Invalid
+        );
+    }
+}
