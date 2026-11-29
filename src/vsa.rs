@@ -14,7 +14,7 @@ use crate::arch::ControlFlowKind;
 use crate::cfg::ResolvedTargets;
 use crate::context::MemorySegment;
 use iced_x86::{
-    Decoder, DecoderOptions, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess,
+    Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess,
     OpKind, Register,
 };
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -946,18 +946,34 @@ pub fn resolved_indirect_targets(
     base: u64,
     segments: &[MemorySegment],
 ) -> ResolvedTargets {
-    let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
-    let mut instructions = Vec::new();
-    while decoder.can_decode() {
-        instructions.push(decoder.decode());
-    }
-
     let mut all_segments = Vec::with_capacity(segments.len() + 1);
     all_segments.push(MemorySegment::new(base, bytes.to_vec(), false));
     all_segments.extend(segments.iter().cloned());
 
     let mut vsa = ValueSetAnalyzer::with_segments(all_segments);
-    vsa.analyze(&instructions);
+    let mut entries = vec![base];
+    let mut decoded = HashSet::new();
+    let mut instructions = Vec::new();
+    loop {
+        for inst in crate::cfg::decode_reachable::<crate::arch::x86_64::X86_64>(bytes, base, &entries) {
+            if decoded.insert(inst.ip()) {
+                instructions.push(inst);
+            }
+        }
+        vsa.analyze(&instructions);
+        let mut missing = BTreeSet::new();
+        for inst in &instructions {
+            if let Some(targets) = vsa.indirect_targets(inst) {
+                missing.extend(targets.into_iter().filter(|pc| {
+                    pc.wrapping_sub(base) < bytes.len() as u64 && !decoded.contains(pc)
+                }));
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        entries = missing.into_iter().collect();
+    }
 
     let mut out = ResolvedTargets::default();
     for inst in &instructions {

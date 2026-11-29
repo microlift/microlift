@@ -1307,3 +1307,10 @@ fn series_indirect_target_uses_decoded_register_width() {
     analyzer.analyze(&instructions);
     assert_eq!(analyzer.indirect_targets(&instructions[1]), Some(vec![0x1234]));
 }
+
+#[test]
+fn series_resolver_decodes_actual_branch_entries_after_inline_data() {
+    // Jump over the first byte of a MOVABS-looking data word and then dispatch.
+    let code = [0xeb, 1, 0xb8, 0xb8, 0x34, 0x12, 0, 0];
+    assert_eq!(dispatch_after(&code), Some(vec![0x1234]));
+}
