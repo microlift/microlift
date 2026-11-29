@@ -22,6 +22,12 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     if word & 0x3b20_4c00 == 0x3820_0800 {
         return false;
     }
+    if word & 0x9fbe_0c00 == 0x0e20_0800
+        && matches!(inst.opcode, Opcode::FABS | Opcode::FNEG | Opcode::FCMEQ |
+            Opcode::FCMGT | Opcode::FCMGE | Opcode::FCMLT | Opcode::FCMLE)
+    {
+        return false;
+    }
     // Scalar fixed-point conversions allow 1..=register_bits fractional bits.
     if word & 0x7f20_0000 == 0x1e00_0000 {
         let rmode = (word >> 19) & 3;

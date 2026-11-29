@@ -518,3 +518,14 @@ fn vector_exact_integer_rounding_keeps_arrangement_and_precision() {
     }
     assert!(!valid(0x2e61_e981)); // .1d is unavailable
 }
+
+#[test]
+fn floating_unary_and_zero_comparisons_check_the_opcode_selector() {
+    for (bad, good) in [
+        (0x4e20_f82a, 0x4ea0_f82a), // fabs v10.4s, v1.4s
+        (0x4e60_c841, 0x4ee0_c841), // fcmgt v1.2d, v2.2d, #0.0
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
