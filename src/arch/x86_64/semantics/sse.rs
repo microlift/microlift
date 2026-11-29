@@ -2493,8 +2493,10 @@ impl<'a> Lifter<'a> {
     /// MINSS / MINSD / MINPS / MINPD, MAXSS / MAXSD / MAXPS / MAXPD.
     /// Not IEEE `minNum`/`maxNum` and not commutative: the result is the destination only when the strict compare holds, else the
     /// *source* (covers NaN operands and `min(+0.0, -0.0)`), so `select(dst < src, dst, src)` is exact; Cranelift's `fmin`/`fmax` cannot be used.
-    fn fp_min_max(min: bool) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
+    fn fp_min_max(min: bool, daz: Value) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
         move |b, x, y| {
+            let x = fp_input(b, daz, x);
+            let y = fp_input(b, daz, y);
             let cc = if min {
                 FloatCC::LessThan
             } else {
@@ -2513,7 +2515,8 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> crate::Result<()> {
         let who = if min { "minsd" } else { "maxsd" };
-        self.scalar_double_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.scalar_double_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// MINPD / MAXPD - packed double-precision minimum/maximum of both lanes.
@@ -2531,7 +2534,8 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, who, false, op)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.packed_double_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// MINSS / MAXSS - scalar single-precision minimum/maximum of the low 32
@@ -2542,7 +2546,8 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> crate::Result<()> {
         let who = if min { "minss" } else { "maxss" };
-        self.scalar_single_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.scalar_single_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// MINPS / MAXPS - packed single-precision minimum/maximum of all four lanes.
@@ -2560,7 +2565,8 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, who, true, op)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.packed_single_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// SQRTSD - scalar double-precision square root of the *source*; only the destination's low lane is written (bits[127:64] preserved).

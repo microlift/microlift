@@ -813,3 +813,24 @@ fn daz_converts_denormals_before_building_float_comparison_masks() {
         }
     }
 }
+
+#[test]
+fn daz_minmax_returns_the_source_signed_zero_after_a_tie() {
+    for v in [false, true] {
+        for daz in [false, true] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= u32::from(daz) << 6;
+            ctx.xmm.0[1] = [1, (1u64 << 63) | 1];
+            ctx.xmm.0[2][0] = 0xabcdef0180000000;
+            ctx.xmm.0[3][0] = 1;
+            // minpd xmm0,xmm1; maxss xmm2,xmm3
+            let out = sse_result(
+                &[0x66, 0x0f, 0x5d, 0xc1, 0xf3, 0x0f, 0x5f, 0xd3, 0xc3],
+                ctx,
+                v,
+            );
+            assert_eq!(out.xmm.0[0], [0, (1u64 << 63) | u64::from(!daz)]);
+            assert_eq!(out.xmm.0[2][0], 0xabcdef0100000000 | u64::from(!daz));
+        }
+    }
+}
