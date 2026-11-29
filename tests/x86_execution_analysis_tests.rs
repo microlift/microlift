@@ -354,3 +354,24 @@ fn far_return_restores_the_popped_code_selector() {
         .reg(|ctx| { ctx.rsp = frame.as_mut_ptr() as u64; ctx.cs = 0x23; }).run();
     assert_eq!(out.ctx.cs, 0x33);
 }
+
+#[test]
+fn zero_trip_addr32_rep_strings_publish_the_zero_extended_count() {
+    let src = 0x1234_5678_0000_5678;
+    let dst = 0x4321_8765_0000_8765;
+    for (opcode, expected_src, expected_dst) in [
+        (0xa4, 0x5678, 0x8765), // MOVSB
+        (0xaa, src, 0x8765),    // STOSB
+        (0xac, src, dst),       // LODSB
+    ] {
+        let out = LiftTest::new(&[0x67, 0xf3, opcode, 0x0f, 0x0b])
+            .no_unicorn()
+            .reg(|ctx| {
+                ctx.rcx = 0xaaaa_3333_0000_0000;
+                ctx.rsi = src;
+                ctx.rdi = dst;
+            })
+            .run();
+        assert_eq!((out.ctx.rcx, out.ctx.rsi, out.ctx.rdi), (0, expected_src, expected_dst));
+    }
+}

@@ -430,7 +430,7 @@ impl<'a> Lifter<'a> {
         if !Self::has_rep_prefix(instruction) {
             return body(self, size, addr_size, instruction.segment_prefix());
         }
-        let (count_reg, _, _) = Self::string_addr_regs(addr_size);
+        let (count_reg, src_reg, dst_reg) = Self::string_addr_regs(addr_size);
 
         let body_block = self.builder.create_block();
         let done_block = self.builder.create_block();
@@ -440,6 +440,19 @@ impl<'a> Lifter<'a> {
         }
 
         let count = self.get_reg_val(count_reg)?;
+        // The addr32 fast-string forms also publish their 32-bit indices for
+        // an empty run. LODS leaves the source index alone on that path.
+        if count_reg == Register::ECX {
+            self.set_reg_val(count_reg, count)?;
+            if let Some(kind) = bulk {
+                let dst = self.get_reg_val(dst_reg)?;
+                self.set_reg_val(dst_reg, dst)?;
+                if matches!(kind, BulkChunk::Move) {
+                    let src = self.get_reg_val(src_reg)?;
+                    self.set_reg_val(src_reg, src)?;
+                }
+            }
+        }
         let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
         self.builder
             .ins()
