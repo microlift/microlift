@@ -499,7 +499,8 @@ fn test_nested_in_region_calls() {
 /// `RETFQ` pops a 64-bit offset, so the exit trampoline is recognised; RSP advances by 16.
 #[test]
 fn test_retfq_to_trampoline() {
-    let out = LiftTest::new(&[0x48, 0xCB]).no_unicorn().run(); // retfq
+    let mut frame = [0u64, 0x33];
+    let out = LiftTest::new(&[0x48, 0xCB]).reg(|c| c.rsp = frame.as_mut_ptr() as u64).no_unicorn().run(); // retfq
     assert_eq!(out.exit, ExitReason::Return);
     assert_eq!(
         out.ctx.rsp,
@@ -533,7 +534,7 @@ fn test_retfd_in_region_target() {
         0x48, 0x83, 0xEC, 0x08,
         // mov dword [rsp], 0x1016
         0xC7, 0x04, 0x24, 0x16, 0x10, 0x00, 0x00,
-        // mov dword [rsp+4], 0x33 (CS, discarded)
+        // mov dword [rsp+4], 0x33 (CS)
         0xC7, 0x44, 0x24, 0x04, 0x33, 0x00, 0x00, 0x00,
         // retf
         0xCB,

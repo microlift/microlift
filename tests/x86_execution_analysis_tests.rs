@@ -346,3 +346,11 @@ fn a_full_width_guard_bounds_an_index_copied_from_its_low_dword() {
     assert!(tables[&0x1008].bounded);
     assert_eq!(tables[&0x1008].targets, [0x3000, 0x4000]);
 }
+
+#[test]
+fn far_return_restores_the_popped_code_selector() {
+    let mut frame = [0u64, 0x1234_0033];
+    let out = LiftTest::new(&[0x48, 0xcb]).no_unicorn()
+        .reg(|ctx| { ctx.rsp = frame.as_mut_ptr() as u64; ctx.cs = 0x23; }).run();
+    assert_eq!(out.ctx.cs, 0x33);
+}
