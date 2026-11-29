@@ -480,3 +480,14 @@ fn indexed_scalar_sqrdmlsh_requires_the_unsigned_encoding_selector() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn scalar_pairwise_half_reductions_reject_reserved_size() {
+    for (bad, good) in [
+        (0x5e70_f9b2, 0x5e30_f9b2), // fmaxp h18, v13.2h
+        (0x5e70_d820, 0x5e30_d820), // faddp h0, v1.2h
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
