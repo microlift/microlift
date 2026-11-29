@@ -360,6 +360,7 @@ fn read_targets(
         if bound.is_none() && !region.contains(&target) {
             break;
         }
+        addr.checked_add(u64::from(access.entry_size))?; // exclusive end of the dependency
         entries = i + 1;
         if !targets.contains(&target) {
             targets.push(target);
@@ -371,6 +372,13 @@ fn read_targets(
 
 /// Reads `size` bytes from non-writable segments only (same rule as [`crate::vsa`]).
 fn read_ro(segments: &[MemorySegment], addr: u64, size: u8) -> Option<u64> {
+    let last = addr.checked_add(u64::from(size) - 1)?;
+    if segments.iter().any(|seg| {
+        seg.writable && !seg.data.is_empty()
+            && (seg.contains(addr) || (addr..=last).contains(&seg.address))
+    }) {
+        return None;
+    }
     segments
         .iter()
         .filter(|seg| !seg.writable)

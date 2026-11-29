@@ -135,3 +135,22 @@ fn address_overridden_table_bases_wrap_at_32_bits() {
     let tables = analyze_jump_tables(&code, 0x1000, &[data]);
     assert_eq!(tables[&0x1005].table, 8);
 }
+
+#[test]
+fn recovery_cannot_publish_an_overflowing_table_extent() {
+    let code = [
+        0x48, 0x83, 0xf8, 0, 0x77, 0x40, // cmp rax,0; ja default
+        0x48, 0xc7, 0xc1, 0xf8, 0xff, 0xff, 0xff, // mov rcx,-8
+        0xff, 0x24, 0xc1, // jmp [rcx+rax*8]
+    ];
+    let data = MemorySegment::new(u64::MAX - 7, 0x1000u64.to_le_bytes().to_vec(), false);
+    assert!(analyze_jump_tables(&code, 0x1000, &[data]).is_empty());
+}
+
+#[test]
+fn a_writable_overlay_invalidates_a_read_only_table_entry() {
+    let code = [0xff, 0x24, 0xc5, 0, 0x20, 0, 0]; // jmp [rax*8+0x2000]
+    let word = MemorySegment::new(0x2000, 0x1000u64.to_le_bytes().to_vec(), false);
+    let overlay = MemorySegment::new(0x2003, vec![0], true);
+    assert!(analyze_jump_tables(&code, 0x1000, &[word, overlay]).is_empty());
+}
