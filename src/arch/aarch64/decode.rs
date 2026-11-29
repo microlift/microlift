@@ -63,6 +63,7 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::SB, _) => word & 0xf00 == 0,
         (Opcode::BFCVT, _) => word & 0xffff_fc00 == 0x1e63_4000,
         (Opcode::FADDP | Opcode::FMAXP | Opcode::FMINP | Opcode::FMAXNMP | Opcode::FMINNMP,
          [Operand::SIMDRegister(SIMDSizeCode::H, _), ..]) => word & (1 << 22) == 0,

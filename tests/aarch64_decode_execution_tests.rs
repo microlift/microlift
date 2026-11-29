@@ -529,3 +529,14 @@ fn floating_unary_and_zero_comparisons_check_the_opcode_selector() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn speculation_barrier_uses_the_zero_crm_selector() {
+    for (bad, good) in [
+        (0xd503_31ff, 0xd503_30ff), // sb
+        (0xd503_3fff, 0xd503_30ff), // sb
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
