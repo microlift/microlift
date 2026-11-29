@@ -275,3 +275,19 @@ fn direct_call_propagates_the_callee_entry_state() {
     assert_eq!(vsa.value_sets[&0x1010].get(Register::RSP), ValueSet::Constant(0x1ff8));
     assert_eq!(vsa.value_sets[&0x100f].get(Register::RAX), ValueSet::Top);
 }
+
+#[test]
+fn a_preserving_syscall_handler_cannot_preserve_pre_instruction_rcx_or_r11() {
+    let code = [
+        0xb9, 1, 0, 0, 0,       // mov ecx, 1
+        0x41, 0xbb, 2, 0, 0, 0, // mov r11d, 2
+        0x0f, 0x05,             // syscall
+        0xc3,
+    ];
+    let insts = decode_at(&code, 0x1000);
+    let mut vsa = ValueSetAnalyzer::new().with_syscall_clobbers(vec![]);
+    vsa.analyze(&insts);
+    let after = &vsa.value_sets[&insts[3].ip()];
+    assert_eq!(after.get(Register::RCX), ValueSet::Top);
+    assert_eq!(after.get(Register::R11), ValueSet::Top);
+}

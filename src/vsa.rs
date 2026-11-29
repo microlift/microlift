@@ -587,6 +587,9 @@ impl ValueSetAnalyzer {
                 }
             }
             Mnemonic::Syscall => {
+                // SYSCALL itself writes these before the configured callback runs.
+                out.set(Register::RCX, ValueSet::Top);
+                out.set(Register::R11, ValueSet::Top);
                 // Falls through; iced does not report RAX as written, so the clobber is explicit.
                 let clobbers: &[Register] = if self.conservative {
                     ALL_GPRS
