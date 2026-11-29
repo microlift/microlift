@@ -1889,3 +1889,17 @@ fn finite_nonzero_in_range_trig_results_report_precision() {
         }
     }
 }
+
+#[test]
+fn sqrt_rounds_the_exact_root_in_the_guest_direction() {
+    for rc in 0..4 {
+        let mut c = stack_context(1, true);
+        set_phys(&mut c, 0, 2.0);
+        c.fpu_cw = (c.fpu_cw & !0xc00) | rc << 10;
+        let out = run_test(&[0xd9, 0xfa, 0xc3], c);
+        assert_eq!(
+            out.fpr[0],
+            [0xb504_f333_f9de_6484 + u64::from(rc == 2), 0x3fff]
+        );
+    }
+}

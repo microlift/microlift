@@ -227,7 +227,7 @@ fn one_helper_per_kernel_however_many_sites() {
         vec![
             F80Kernel::Add.symbol(),
             F80Kernel::Div.symbol(),
-            F80Kernel::Sqrt.symbol(),
+            F80Kernel::SqrtControlled.symbol(),
         ]
     );
 }

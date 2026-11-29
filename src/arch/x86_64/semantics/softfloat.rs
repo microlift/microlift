@@ -774,6 +774,11 @@ fn isqrt128(b: &mut FunctionBuilder, n0: Value) -> (Value, Value) {
 }
 
 pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, Value) {
+    let cw = b.ins().iconst(types::I32, 0x37f);
+    emit_f80_sqrt_cw(b, am, ase, cw)
+}
+
+pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, cw: Value) -> (Value, Value) {
     let sign = sign_of(b, ase);
     let ebiased = exp_of(b, ase);
     let a_nan = is_nan(b, am, ase);
@@ -803,7 +808,14 @@ pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, 
     let q = b.ins().ireduce(types::I64, q128);
 
     // sqrt is never exactly halfway: round up iff the remainder exceeds the truncated root.
-    let round_up = b.ins().icmp(IntCC::UnsignedGreaterThan, rem, q128);
+    let nearest = b.ins().icmp(IntCC::UnsignedGreaterThan, rem, q128);
+    let zero = zero128(b);
+    let inexact = b.ins().icmp(IntCC::NotEqual, rem, zero);
+    let rc = b.ins().band_imm_u(cw, 0xc00);
+    let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+    let upward = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
+    let directed = b.ins().band(upward, inexact);
+    let round_up = b.ins().select(use_nearest, nearest, directed);
     let inc = b.ins().uextend(types::I64, round_up);
     let (sig_r, exp_carry) = round_significand(b, q, inc);
 
@@ -1334,18 +1346,21 @@ pub enum F80Kernel {
     Mul,
     Div,
     Sqrt,
+    /// Square root using the guest control word. The original two-argument helper keeps its ABI.
+    SqrtControlled,
     /// Sine or cosine selected by a third `phase` argument, on `|x| < 2^63` (see [`emit_f80_trig`]).
     Trig,
     /// Compare, returning one byte: 0 greater, 1 less, 2 equal, 3 unordered.
     Cmp,
 }
 
-pub const F80_KERNELS: [F80Kernel; 7] = [
+pub const F80_KERNELS: [F80Kernel; 8] = [
     F80Kernel::Add,
     F80Kernel::Sub,
     F80Kernel::Mul,
     F80Kernel::Div,
     F80Kernel::Sqrt,
+    F80Kernel::SqrtControlled,
     F80Kernel::Trig,
     F80Kernel::Cmp,
 ];
@@ -1359,6 +1374,7 @@ impl F80Kernel {
             F80Kernel::Mul => "__microlift_f80_mul",
             F80Kernel::Div => "__microlift_f80_div",
             F80Kernel::Sqrt => "__microlift_f80_sqrt",
+            F80Kernel::SqrtControlled => "__microlift_f80_sqrt_cw",
             F80Kernel::Trig => "__microlift_f80_trig",
             F80Kernel::Cmp => "__microlift_f80_cmp_ordering",
         }
@@ -1367,7 +1383,7 @@ impl F80Kernel {
     /// Number of 80-bit operands (one `(mant, se)` pair each).
     fn operand_count(self) -> usize {
         match self {
-            F80Kernel::Sqrt | F80Kernel::Trig => 1,
+            F80Kernel::Sqrt | F80Kernel::SqrtControlled | F80Kernel::Trig => 1,
             _ => 2,
         }
     }
@@ -1379,8 +1395,7 @@ impl F80Kernel {
             sig.params.push(AbiParam::new(types::I64));
             sig.params.push(AbiParam::new(types::I32));
         }
-        if self == F80Kernel::Trig {
-            // The quadrant phase selecting sin vs cos.
+        if matches!(self, F80Kernel::Trig | F80Kernel::SqrtControlled) {
             sig.params.push(AbiParam::new(types::I32));
         }
         match self {
@@ -1411,6 +1426,10 @@ impl F80Kernel {
                 let result = b.ins().select(unord, unordered, ordered);
                 b.ins().return_(&[result]);
             }
+            F80Kernel::SqrtControlled => {
+                let (m, se) = emit_f80_sqrt_cw(b, p[0], p[1], p[2]);
+                b.ins().return_(&[m, se]);
+            }
             F80Kernel::Sqrt => {
                 let (m, se) = emit_f80_sqrt(b, p[0], p[1]);
                 b.ins().return_(&[m, se]);
@@ -1425,7 +1444,7 @@ impl F80Kernel {
                     F80Kernel::Sub => emit_f80_sub(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Mul => emit_f80_mul(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Div => emit_f80_div(b, p[0], p[1], p[2], p[3]),
-                    F80Kernel::Sqrt | F80Kernel::Trig | F80Kernel::Cmp => {
+                    F80Kernel::Sqrt | F80Kernel::SqrtControlled | F80Kernel::Trig | F80Kernel::Cmp => {
                         unreachable!("handled above")
                     }
                 };

@@ -972,6 +972,7 @@ impl<'a> Lifter<'a> {
                 F80Kernel::Sub => softfloat::emit_f80_sub(b, args[0], args[1], args[2], args[3]),
                 F80Kernel::Mul => softfloat::emit_f80_mul(b, args[0], args[1], args[2], args[3]),
                 F80Kernel::Div => softfloat::emit_f80_div(b, args[0], args[1], args[2], args[3]),
+                F80Kernel::SqrtControlled => softfloat::emit_f80_sqrt_cw(b, args[0], args[1], args[2]),
                 F80Kernel::Sqrt => softfloat::emit_f80_sqrt(b, args[0], args[1]),
                 F80Kernel::Trig => softfloat::emit_f80_trig(b, args[0], args[1], args[2]),
                 F80Kernel::Cmp => {
@@ -1138,7 +1139,10 @@ impl<'a> Lifter<'a> {
     /// FSQRT - square root of `ST(0)` (bit-exact 80-bit).
     pub(super) fn handle_fsqrt(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let (rm, rse) = self.f80_value_kernel(F80Kernel::Sqrt, &[m, se]);
+        let ctx = self.fpu_ctx_ptr();
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let cw = self.builder.ins().uextend(types::I32, cw);
+        let (rm, rse) = self.f80_value_kernel(F80Kernel::SqrtControlled, &[m, se, cw]);
         let nan = self.fpu_is_quiet_nan((rm, rse));
         let quiet = self.fpu_is_quiet_nan((m, se));
         let invalid = self.builder.ins().band_not(nan, quiet);
