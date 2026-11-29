@@ -1100,6 +1100,11 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    fn fpu_decode_cw(&mut self, cw: Value) -> Value {
+        let writable = self.builder.ins().band_imm_u(cw, 0x1f3f);
+        self.builder.ins().bor_imm_u(writable, 0x40)
+    }
+
     /// FLDCW - load the control word from a 16-bit memory operand.
     pub(super) fn handle_fldcw(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let ptr = self.get_mem_ptr(instruction, 0)?;
@@ -1109,6 +1114,7 @@ impl<'a> Lifter<'a> {
             .load(types::I16, self.guest_flags, ptr, 0);
         let ctx = self.fpu_ctx_ptr();
         let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
+        let cw = self.fpu_decode_cw(cw);
         self.ctx_store(cw, ctx, cw_off);
         Ok(())
     }
@@ -1363,6 +1369,7 @@ impl<'a> Lifter<'a> {
         let ctx = self.fpu_ctx_ptr();
         let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
         let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let cw = self.fpu_decode_cw(cw);
         self.ctx_store(cw, ctx, cw_off);
         self.ctx_store(sw, ctx, sw_off);
 

@@ -340,7 +340,7 @@ fn test_fnstenv_fldenv_roundtrip() {
     ctx.fpu_tag = 0b0011_0000;
     let out = run_test(&bytes, ctx);
 
-    assert_eq!(out.fpu_cw, 0x0300, "the saved CW came back over FNINIT's");
+    assert_eq!(out.fpu_cw, 0x0340, "FLDENV forces reserved bit 6 high");
     assert_eq!(out.fpu_top, 4);
     assert_eq!(out.fpu_sw & !0x3800, 0x4200);
     assert_eq!(out.fpu_tag, 0b0011_0000, "live registers restored");

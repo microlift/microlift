@@ -1002,3 +1002,13 @@ fn test_fsin_full_80_bit_precision() {
         );
     }
 }
+
+#[test]
+fn fldcw_forces_architectural_reserved_bits() {
+    for (cw, expected) in [(0u16, 0x0040), (0xffff, 0x1f7f)] {
+        let mut ctx = RegisterContext::default();
+        ctx.rax = &cw as *const u16 as u64;
+        let out = run_test(&[0xd9, 0x28, 0xc3], ctx);
+        assert_eq!(out.fpu_cw, expected);
+    }
+}
