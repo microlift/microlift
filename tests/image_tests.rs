@@ -585,3 +585,19 @@ fn cached_import_answers_distinguish_argument_placement_and_variadic_calls() {
     variadic.symbol.is_ellipsis_function = true;
     assert_ne!(answer(original), answer(variadic));
 }
+
+#[test]
+fn a_jit_body_stays_aligned_after_an_odd_number_of_got_slots() {
+    let jit = JitCompiler::new(pic_isa()).unwrap();
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        ..Default::default()
+    };
+    let bytes = [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]; // lea rax,[rip]; ret
+    let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config.clone()).unwrap();
+    let object = jit.compiler().compile(code).unwrap();
+    assert_eq!(object.code.targets, [GotTarget::GuestSlide]);
+    let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config).unwrap();
+    let region = jit.compile(code).unwrap().region;
+    assert!((region.link_target as u64).is_multiple_of(microlift::image::TEXT_ALIGN));
+}
