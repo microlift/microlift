@@ -586,6 +586,7 @@ impl RunOutcome {
 
     /// Mutates the retained context (e.g. advance `rip`, fill `rax`/`rdx`) and re-enters.
     pub fn resume_with(mut self, f: impl FnOnce(&mut RegisterContext)) -> RunOutcome {
+        self.harness.ctx = self.ctx;
         f(&mut self.harness.ctx);
         let exit = self.harness.enter();
         RunOutcome {
