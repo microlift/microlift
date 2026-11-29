@@ -1832,3 +1832,18 @@ fn additional_unicorn_snapshots_keep_both_tls_bases() {
     let out = UnicornOracle::new().run(&[0xc3], CODE_VA, &init, &[], BUDGET);
     assert_eq!((out.state().fs_base, out.state().gs_base), (init.fs_base, init.gs_base));
 }
+
+#[test]
+fn additional_x87_control_word_survives_an_import_service() {
+    use microlift::testkit::trampoline::{ImportOracle, ImportTable};
+    // fldcw [rdi]; call 0x1100; fnstcw [rdi+2]; movzx eax,word [rdi+2]; ret
+    let code = [0xd9,0x2f, 0xe8,0xf9,0,0,0, 0xd9,0x7f,2, 0x0f,0xb7,0x47,2, 0xc3];
+    let mut words = [0x077fu16, 0];
+    let mut init = CpuState::zeroed();
+    init.gpr[gpr::RDI] = words.as_mut_ptr() as u64;
+    let mut handler = |_, _: &mut CpuState| {};
+    let mut imports = ImportTable::new([0x1100], &mut handler);
+    let out = UnicornOracle::new().run_with_imports(&code, CODE_VA, &init, &[], BUDGET, &mut imports);
+    assert!(out.is_halted());
+    assert_eq!(out.state().gpr[gpr::RAX], 0x077f);
+}

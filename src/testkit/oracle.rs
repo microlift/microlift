@@ -523,9 +523,6 @@ pub mod unicorn {
             uc.reg_write(RegisterX86::GS_BASE, st.gs_base)?;
             // MXCSR is not in `CpuState`: seed the reset value (Unicorn starts at zero, all exceptions unmasked).
             uc.reg_write(RegisterX86::MXCSR, crate::context::MXCSR_RESET as u64)?;
-            // Same for the x87 environment: Microlift starts at the `FNINIT` word with all registers empty.
-            uc.reg_write(RegisterX86::FPCW, crate::context::X87_CW_RESET as u64)?;
-            uc.reg_write(RegisterX86::FPTAG, 0xFFFF)?;
             for (i, &reg) in XMM_REG.iter().enumerate() {
                 let mut bytes = [0u8; 16];
                 bytes[0..8].copy_from_slice(&st.xmm[i][0].to_le_bytes());
@@ -610,6 +607,13 @@ pub mod unicorn {
                         reason: OracleExit::Emulator($e as i32),
                     }
                 };
+            }
+
+            // Initialize x87 once; import services preserve the live stack and control word.
+            if let Err(e) = uc.reg_write(RegisterX86::FPCW, crate::context::X87_CW_RESET as u64)
+                .and_then(|()| uc.reg_write(RegisterX86::FPTAG, 0xffff))
+            {
+                bail!(e);
             }
 
             let code_page = page_base(code_va);
