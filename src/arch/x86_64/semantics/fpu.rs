@@ -1313,6 +1313,14 @@ impl<'a> Lifter<'a> {
         (r[0], r[1], r[2])
     }
 
+    fn fpu_compare_denormal(&mut self, a: F80, b_denormal: Value, unord: Value, empty: Value) -> Value {
+        let a_denormal = self.fpu_denormal(a);
+        let denormal = self.builder.ins().bor(a_denormal, b_denormal);
+        let unavailable = self.builder.ins().bor(unord, empty);
+        let denormal = self.builder.ins().band_not(denormal, unavailable);
+        self.fpu_exception(denormal, 2)
+    }
+
     fn fpu_compare_invalid(&mut self, inst: &Instruction, a: F80, b: F80, unordered: Value) -> Value {
         use iced_x86::Mnemonic::*;
         if matches!(inst.mnemonic(), Fucom | Fucomp | Fucompp | Fucomi | Fucomip) {
@@ -1325,18 +1333,18 @@ impl<'a> Lifter<'a> {
     }
 
     /// Resolve a compare's raw 80-bit source (and stack index): `FCOM`/`FUCOM` take `ST(i)` or memory; the `...I` forms two `ST` operands.
-    fn fpu_cmp_src(&mut self, instruction: &Instruction) -> crate::Result<(Value, Value)> {
+    fn fpu_cmp_src(&mut self, instruction: &Instruction) -> crate::Result<(F80, Value)> {
         if instruction.op_count() == 0 {
             // `fcom`/`fucom` with no operand compare against ST(1).
-            return Ok(self.fpu_read_st_raw(1));
+            return Ok(self.fpu_register_operand(1));
         }
         // The source is the last operand.
         let op_index = instruction.op_count() - 1;
         match self.operand_kind(instruction, op_index) {
-            OpKind::Memory => Ok(self.fpu_load_mem_f80(instruction, op_index)?.0),
+            OpKind::Memory => self.fpu_load_mem_f80(instruction, op_index),
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, op_index)?;
-                Ok(self.fpu_read_st_raw(i))
+                Ok(self.fpu_register_operand(i))
             }
             other => Err(MicroliftError::UnsupportedInstruction {
                 mnemonic: format!("fpu-cmp-src-{:?}", other),
@@ -1351,13 +1359,14 @@ impl<'a> Lifter<'a> {
         pops: u8,
     ) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
-        let b = self.fpu_cmp_src(instruction)?;
+        let (b, b_denormal) = self.fpu_cmp_src(instruction)?;
         let empty = self.fpu_operands_empty(instruction);
         let blocked = self.fpu_exception(empty, 0x41);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
         let invalid = self.fpu_compare_invalid(instruction, a, b, unord);
         let blocked_invalid = self.fpu_exception(invalid, 1);
         let blocked = self.builder.ins().bor(blocked, blocked_invalid);
+        let blocked_denormal = self.fpu_compare_denormal(a, b_denormal, unord, empty);
         self.fpu_clear_c1();
         let done = self.fpu_begin_result(blocked);
         let unord = self.builder.ins().bor(unord, empty);
@@ -1376,6 +1385,7 @@ impl<'a> Lifter<'a> {
         let cc = self.builder.ins().bor(cc, c0);
 
         self.fpu_store_cc(cc);
+        if pops != 0 { self.fpu_skip_result(blocked_denormal, done); }
         for _ in 0..pops {
             self.fpu_pop();
         }
@@ -1390,13 +1400,14 @@ impl<'a> Lifter<'a> {
         pop: bool,
     ) -> crate::Result<()> {
         let a = self.fpu_read_st_raw(0);
-        let b = self.fpu_cmp_src(instruction)?;
+        let (b, b_denormal) = self.fpu_cmp_src(instruction)?;
         let empty = self.fpu_operands_empty(instruction);
         let blocked = self.fpu_exception(empty, 0x41);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
         let invalid = self.fpu_compare_invalid(instruction, a, b, unord);
         let blocked_invalid = self.fpu_exception(invalid, 1);
         let blocked = self.builder.ins().bor(blocked, blocked_invalid);
+        let blocked_denormal = self.fpu_compare_denormal(a, b_denormal, unord, empty);
         self.fpu_clear_c1();
         let zero = self.builder.ins().iconst(types::I8, 0);
         self.set_flag(X86Flag::Overflow, zero)?;
@@ -1412,6 +1423,7 @@ impl<'a> Lifter<'a> {
         self.set_flag(X86Flag::Carry, cf)?;
 
         if pop {
+            self.fpu_skip_result(blocked_denormal, done);
             self.fpu_pop();
         }
         self.fpu_end_result(done);
@@ -1423,12 +1435,14 @@ impl<'a> Lifter<'a> {
         let a = self.fpu_read_st_raw(0);
         let zero_mant = self.builder.ins().iconst(types::I64, 0);
         let zero_se = self.builder.ins().iconst(types::I32, 0);
+        let b_denormal = self.builder.ins().iconst(types::I8, 0);
         let empty = self.fpu_empty(0);
         let blocked = self.fpu_exception(empty, 0x41);
         let (unord, eq, lt) = self.fpu_cmp_predicates(a, (zero_mant, zero_se));
         let invalid = self.fpu_compare_invalid(instruction, a, (zero_mant, zero_se), unord);
         let blocked_invalid = self.fpu_exception(invalid, 1);
         let blocked = self.builder.ins().bor(blocked, blocked_invalid);
+        self.fpu_compare_denormal(a, b_denormal, unord, empty);
         self.fpu_clear_c1();
         let done = self.fpu_begin_result(blocked);
         let unord = self.builder.ins().bor(unord, empty);

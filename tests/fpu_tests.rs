@@ -1821,3 +1821,21 @@ fn exact_binary_arithmetic_clears_previous_round_up() {
         assert_eq!(out.fpu_sw & 0x220, 0x20);
     }
 }
+
+#[test]
+fn comparisons_signal_denormal_and_defer_pops_when_unmasked() {
+    for masked in [true, false] {
+        for (code, pops) in [
+            ([0xde, 0xd9, 0xc3], 2),
+            ([0xdf, 0xf1, 0xc3], 1),
+            ([0xd9, 0xe4, 0xc3], 0),
+        ] {
+            let mut c = stack_context(3, true);
+            c.fpu_cw = (c.fpu_cw & !2) | (u16::from(masked) << 1);
+            c.fpr[0] = [17, 0x8000];
+            let out = run_test(&code, c);
+            assert_eq!(out.fpu_top, if masked { pops } else { 0 });
+            assert_eq!(out.fpu_sw & 0x8082, if masked { 2 } else { 0x8082 });
+        }
+    }
+}
