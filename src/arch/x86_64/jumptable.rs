@@ -36,9 +36,9 @@ const MAX_CONST_DEPTH: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JumpTableKind {
-    /// The entry is the target address, zero-extended.
+    /// The loaded entry is the target address.
     Absolute,
-    /// Signed displacement from `anchor` (the RIP-relative `lea` address, usually the table itself).
+    /// Displacement from `anchor` (the RIP-relative `lea` address, usually the table itself).
     Relative { anchor: u64 },
 }
 
@@ -104,6 +104,7 @@ pub fn analyze_jump_tables(
 
 struct TableAccess {
     load_idx: usize,
+    signed: bool,
     table: u64,
     entry_size: u8,
     index: Register,
@@ -118,9 +119,9 @@ fn match_jump_table(
 ) -> Option<JumpTable> {
     let jmp = &instrs[jmp_idx];
 
-    let (access, kind) = match jmp.op0_kind() {
+    let (access, kind, add32) = match jmp.op0_kind() {
         // `jmp qword ptr [table + idx*8]`: the load is the dispatch.
-        OpKind::Memory => (table_access(instrs, jmp_idx, jmp)?, JumpTableKind::Absolute),
+        OpKind::Memory => (table_access(instrs, jmp_idx, jmp)?, JumpTableKind::Absolute, false),
         // `jmp reg`: walk back to the definition of `reg`.
         OpKind::Register => {
             let reg = jmp.op0_register();
@@ -135,7 +136,7 @@ fn match_jump_table(
     }
 
     let bound = find_bound(instrs, &access, branch_targets);
-    let (targets, entries) = read_targets(&access, kind, bound, segments, region)?;
+    let (targets, entries) = read_targets(&access, kind, add32, bound, segments, region)?;
 
     Some(JumpTable {
         jump_ip: jmp.ip(),
@@ -154,7 +155,7 @@ fn match_target_expr(
     instrs: &[Instruction],
     def_idx: usize,
     reg: Register,
-) -> Option<(TableAccess, JumpTableKind)> {
+) -> Option<(TableAccess, JumpTableKind, bool)> {
     let def = &instrs[def_idx];
 
     if def.mnemonic() == Mnemonic::Add
@@ -164,22 +165,25 @@ fn match_target_expr(
         // One operand is the entry, the other the RIP-relative anchor; either order.
         let (dst, src) = (def.op0_register(), def.op1_register());
 
+        if dst.size() < 4 {
+            return None; // The untouched upper bits still contribute to the jump.
+        }
         if let Some(anchor) = resolve_const(instrs, def_idx, src, 0) {
             let load_idx = find_def(instrs, def_idx, dst)?;
             let access = table_load(instrs, load_idx)?;
-            return Some((access, JumpTableKind::Relative { anchor }));
+            return Some((access, JumpTableKind::Relative { anchor }, dst.size() == 4));
         }
         if let Some(anchor) = resolve_const(instrs, def_idx, dst, 0) {
             let load_idx = find_def(instrs, def_idx, src)?;
             let access = table_load(instrs, load_idx)?;
-            return Some((access, JumpTableKind::Relative { anchor }));
+            return Some((access, JumpTableKind::Relative { anchor }, dst.size() == 4));
         }
         return None;
     }
 
     let _ = reg;
     let access = table_load(instrs, def_idx)?;
-    Some((access, JumpTableKind::Absolute))
+    Some((access, JumpTableKind::Absolute, false))
 }
 
 fn table_load(instrs: &[Instruction], idx: usize) -> Option<TableAccess> {
@@ -220,6 +224,7 @@ fn table_access(instrs: &[Instruction], idx: usize, inst: &Instruction) -> Optio
 
     Some(TableAccess {
         load_idx: idx,
+        signed: inst.mnemonic() == Mnemonic::Movsxd && inst.op0_register().size() == 8,
         table,
         entry_size,
         index,
@@ -305,6 +310,7 @@ fn find_bound(instrs: &[Instruction], access: &TableAccess, branch_targets: &BTr
 fn read_targets(
     access: &TableAccess,
     kind: JumpTableKind,
+    add32: bool,
     bound: Option<u64>,
     segments: &[MemorySegment],
     region: &std::ops::Range<u64>,
@@ -329,12 +335,16 @@ fn read_targets(
             None if bound.is_some() => return None,
             None => break,
         };
-        let target = match kind {
-            JumpTableKind::Absolute => raw,
-            JumpTableKind::Relative { anchor } => {
-                anchor.wrapping_add(sign_extend(raw, access.entry_size) as u64)
-            }
+        let entry = if access.signed {
+            sign_extend(raw, access.entry_size) as u64
+        } else {
+            raw
         };
+        let target = match kind {
+            JumpTableKind::Absolute => entry,
+            JumpTableKind::Relative { anchor } => anchor.wrapping_add(entry),
+        };
+        let target = if add32 { u64::from(target as u32) } else { target };
         // Unbounded: stop at the first entry that does not point back into the region.
         if bound.is_none() && !region.contains(&target) {
             break;

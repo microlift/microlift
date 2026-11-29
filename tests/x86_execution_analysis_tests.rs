@@ -1,6 +1,7 @@
 #![cfg(feature = "testkit")]
 
 use microlift::testkit::prelude::*;
+use microlift::{arch::x86_64::jumptable::analyze_jump_tables, context::MemorySegment};
 
 #[test]
 fn syscall_saves_pc_and_flags_before_the_callback() {
@@ -88,4 +89,38 @@ fn transactional_begin_and_abort_are_control_transfers() {
     );
     let abort = control_flow(&decode_one(&[0xc6, 0xf8, 1], 0x2000).unwrap());
     assert_eq!(abort.kind, ControlFlowKind::IndirectBranch);
+}
+
+#[test]
+fn signed_absolute_and_unsigned_relative_table_entries_use_their_load_width() {
+    // The guard fixes the count at one, allowing a target outside the region.
+    let guard = [0x48, 0x83, 0xff, 0, 0x77, 0x40]; // cmp rdi,0; ja default
+    let data = MemorySegment::new(0x2000, 0xffff_f000u32.to_le_bytes().to_vec(), false);
+    for (load, suffix, expected) in [
+        (&[0x48, 0x63][..], &[][..], 0xffff_ffff_ffff_f000),
+        (&[0x8b][..], &[0x48, 0x01, 0xca][..], 0x1_0000_1000),
+    ] {
+        let mut code = guard.to_vec();
+        code.extend([0xb9, 0, 0x20, 0, 0]); // mov ecx,0x2000
+        code.extend(load);
+        code.extend([0x14, 0xb9]); // edx/rdx,[rcx+rdi*4]
+        code.extend(suffix); // add rdx,rcx, for the relative form
+        let jmp = 0x1000 + code.len() as u64;
+        code.extend([0xff, 0xe2]); // jmp rdx
+        let tables = analyze_jump_tables(&code, 0x1000, std::slice::from_ref(&data));
+        assert_eq!(tables[&jmp].targets, [expected]);
+    }
+}
+
+#[test]
+fn relative_table_addition_wraps_at_the_destination_width() {
+    let data = MemorySegment::new(0x2000, 0x1010u32.to_le_bytes().to_vec(), false);
+    let code = [
+        0xb9, 0xf0, 0xff, 0xff, 0xff, // mov ecx,0xfffffff0
+        0x8b, 0x14, 0xbd, 0, 0x20, 0, 0, // mov edx,[rdi*4+0x2000]
+        0x01, 0xca, // add edx,ecx
+        0xff, 0xe2, // jmp rdx
+    ];
+    let tables = analyze_jump_tables(&code, 0x1000, &[data]);
+    assert_eq!(tables[&0x100e].targets, [0x1000]);
 }
