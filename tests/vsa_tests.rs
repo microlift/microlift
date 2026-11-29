@@ -1218,3 +1218,13 @@ fn a_relocation_inside_a_wider_load_invalidates_its_value() {
 fn high_half_targets_sort_after_low_addresses() {
     assert_eq!(make_multiple(&[-1, 0, i64::MIN, 7]).targets(), [0, 7, 1 << 63, u64::MAX]);
 }
+
+#[test]
+fn additional_reanalysis_replaces_register_facts() {
+    let mut vsa = ValueSetAnalyzer::new();
+    for value in [1, 2] {
+        let instructions = decode_at(&[0xb8, value, 0, 0, 0, 0xff, 0xe0], 0x1000);
+        vsa.analyze(&instructions);
+        assert_eq!(vsa.indirect_jump_targets(&instructions[1]), Some(vec![u64::from(value)]));
+    }
+}

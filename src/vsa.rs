@@ -441,6 +441,7 @@ impl ValueSetAnalyzer {
     /// Runs a worklist analysis over decoded instructions to a fixpoint; merges widen
     /// ([`RegisterValueSet::widen`]) to guarantee termination.
     pub fn analyze(&mut self, instructions: &[Instruction]) {
+        self.value_sets.clear();
         if instructions.is_empty() {
             return;
         }
