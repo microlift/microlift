@@ -155,6 +155,34 @@ fn correct_instruction(word: u32, inst: &mut RawInst) {
     }
 }
 
+// The decoder recognizes indexed FP16 long multiplies but misses their vector forms.
+fn vector_fp16_long(word: u32) -> Option<RawInst> {
+    use Operand::{Nothing, SIMDRegisterElements};
+    use SIMDSizeCode::{D, H, Q, S};
+    let high = match word & 0xbf60_fc00 {
+        0x0e20_ec00 => false,
+        0x2e20_cc00 => true,
+        _ => return None,
+    };
+    let sub = word & (1 << 23) != 0;
+    let opcode = match (high, sub) {
+        (false, false) => Opcode::FMLAL,
+        (false, true) => Opcode::FMLSL,
+        (true, false) => Opcode::FMLAL2,
+        (true, true) => Opcode::FMLSL2,
+    };
+    let (dest, source) = if word & (1 << 30) != 0 { (Q, D) } else { (D, S) };
+    Some(RawInst {
+        opcode,
+        operands: [
+            SIMDRegisterElements(dest, (word & 31) as u16, S),
+            SIMDRegisterElements(source, ((word >> 5) & 31) as u16, H),
+            SIMDRegisterElements(source, ((word >> 16) & 31) as u16, H),
+            Nothing,
+        ],
+    })
+}
+
 pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
     let decoder = InstDecoder::default();
     let mut out = Vec::new();
@@ -163,9 +191,9 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
         let word = &bytes[offset..offset + 4];
         let cur_ip = ip.wrapping_add(offset as u64);
         let mut reader = U8Reader::new(word);
-        match decoder.decode(&mut reader) {
-            Ok(mut inst) => {
-                let bits = u32::from_le_bytes(word.try_into().unwrap());
+        let bits = u32::from_le_bytes(word.try_into().unwrap());
+        match decoder.decode(&mut reader).ok().or_else(|| vector_fp16_long(bits)) {
+            Some(mut inst) => {
                 correct_instruction(bits, &mut inst);
                 out.push(A64Instr {
                     ip: cur_ip,
@@ -173,7 +201,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
                     valid: valid_encoding(bits, &inst),
                 });
             }
-            Err(_) => out.push(A64Instr {
+            None => out.push(A64Instr {
                 ip: cur_ip,
                 inst: RawInst {
                     opcode: Opcode::Invalid,

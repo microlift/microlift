@@ -315,3 +315,24 @@ fn complex_vector_arithmetic_rejects_the_reserved_size() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn vector_fp16_widening_ops_deliver_the_correct_opcode_and_registers() {
+    use yaxpeax_arm::armv8::a64::{Opcode, Operand, SIMDSizeCode::*};
+    for (word, op) in [
+        (0x0e33_ec41u32, Opcode::FMLAL), (0x2e33_cc41, Opcode::FMLAL2),
+        (0x0eb3_ec41, Opcode::FMLSL), (0x2eb3_cc41, Opcode::FMLSL2),
+    ] {
+        for (q, dst, src) in [(0, D, S), (1 << 30, Q, D)] {
+            let i = decode_one(&(word | q).to_le_bytes(), 0).unwrap();
+            assert!(i.valid);
+            assert_eq!(i.inst.opcode, op);
+            assert_eq!(i.inst.operands, [
+                Operand::SIMDRegisterElements(dst, 1, S),
+                Operand::SIMDRegisterElements(src, 2, H),
+                Operand::SIMDRegisterElements(src, 19, H),
+                Operand::Nothing,
+            ]);
+        }
+    }
+}
