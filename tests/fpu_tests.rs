@@ -1603,3 +1603,22 @@ fn trigonometric_invalids_preserve_the_original_stack_when_unmasked() {
         }
     }
 }
+
+#[test]
+fn real_loads_and_memory_arithmetic_observe_the_original_signaling_nan() {
+    for (opc, raw) in [(0xd9, 0x7f800042u64), (0xdd, 0x7ff0000000000042)] {
+        for masked in [true, false] {
+            let mut ctx = stack_context(1, masked);
+            ctx.rax = (&raw as *const u64) as u64;
+            let out = run_test(&[opc, 0x00, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 1, 1);
+            assert_eq!(out.fpu_top, if masked { 7 } else { 0 });
+            let op = if opc == 0xd9 { 0xd8 } else { 0xdc };
+            let out = run_test(&[op, 0x00, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 1, 1);
+            if !masked {
+                assert_eq!(out.fpr[0], ctx.fpr[0]);
+            }
+        }
+    }
+}

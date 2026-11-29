@@ -570,20 +570,23 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<(Value, Value)> {
         let ptr = self.get_mem_ptr(instruction, op_index)?;
         match instruction.memory_size() {
-            MemorySize::Float32 => {
-                let f32v = self
-                    .builder
-                    .ins()
-                    .load(types::F32, self.guest_flags, ptr, 0);
-                let f64v = self.builder.ins().fpromote(types::F64, f32v);
-                Ok(self.f64_to_f80(f64v))
-            }
-            MemorySize::Float64 => {
-                let f64v = self
-                    .builder
-                    .ins()
-                    .load(types::F64, self.guest_flags, ptr, 0);
-                Ok(self.f64_to_f80(f64v))
+            MemorySize::Float32 | MemorySize::Float64 => {
+                let single = instruction.memory_size() == MemorySize::Float32;
+                let ty = if single { types::F32 } else { types::F64 };
+                let int = if single { types::I32 } else { types::I64 };
+                let x = self.builder.ins().load(ty, self.guest_flags, ptr, 0);
+                let bits = self.builder.ins().bitcast(int, MemFlagsData::new(), x);
+                let x = if single { self.builder.ins().fpromote(types::F64, x) } else { x };
+                let (mant, se) = self.f64_to_f80(x);
+                // Promotion may already have quieted an sNaN. Restore the source class until
+                // the consuming instruction can apply its invalid-operation mask.
+                let quiet_bit = if single { 1 << 22 } else { 1 << 51 };
+                let quiet = self.builder.ins().band_imm_u(bits, quiet_bit);
+                let signaling = self.builder.ins().icmp_imm_s(IntCC::Equal, quiet, 0);
+                let special = self.fpu_is_quiet_nan((mant, se));
+                let signaling = self.builder.ins().band(signaling, special);
+                let raw = self.builder.ins().band_imm_u(mant, !(1i64 << 62));
+                Ok((self.builder.ins().select(signaling, raw, mant), se))
             }
             MemorySize::Float80 => {
                 let mant = self
@@ -641,7 +644,22 @@ impl<'a> Lifter<'a> {
     /// FLD - push a floating-point value: `FLD m32/m64/m80` (`flds`/`fldl`/`fldt`) and `FLD ST(i)`; exact.
     pub(super) fn handle_fld(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let (mant, se) = match self.operand_kind(instruction, 0) {
-            OpKind::Memory => self.fpu_load_mem_f80(instruction, 0)?,
+            OpKind::Memory => {
+                let raw = self.fpu_load_mem_f80(instruction, 0)?;
+                if instruction.memory_size() != MemorySize::Float80 {
+                    let invalid = self.fpu_invalid_operand(raw);
+                    let space = self.fpu_empty(7);
+                    let raised = self.builder.ins().band(invalid, space);
+                    let blocked = self.fpu_exception(raised, 1);
+                    let done = self.fpu_begin_result(blocked);
+                    let quiet = self.builder.ins().bor_imm_u(raw.0, 1 << 62);
+                    let mant = self.builder.ins().select(invalid, quiet, raw.0);
+                    self.fpu_push_raw(mant, raw.1);
+                    self.fpu_end_result(done);
+                    return Ok(());
+                }
+                raw
+            }
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, 0)?;
                 let empty = self.fpu_empty(i);
