@@ -87,6 +87,7 @@ impl GuestCodeMap {
             .buffer
             .get_srclocs_sorted()
             .iter()
+            .filter(|srcloc| srcloc.start < srcloc.end)
             .filter_map(|srcloc| {
                 Some(GuestCodeRange {
                     start: srcloc.start,
@@ -100,6 +101,7 @@ impl GuestCodeMap {
 
     /// From sorted, non-overlapping ranges.
     pub fn from_ranges(mut ranges: Vec<GuestCodeRange>) -> Self {
+        ranges.retain(|r| !r.is_empty());
         ranges.sort_by_key(|r| r.start);
         Self { ranges }
     }
@@ -203,4 +205,14 @@ mod tests {
         assert_eq!(map.guest_addresses(), vec![0x1000, 0x2000]);
         assert_eq!(map.code_size_for(0x1000), 8);
     }
+    #[test]
+    fn an_empty_mapping_cannot_hide_the_mapping_for_real_code() {
+        let map = GuestCodeMap::from_ranges(vec![
+            GuestCodeRange { start: 4, end: 8, guest_va: 0x1000 },
+            GuestCodeRange { start: 4, end: 4, guest_va: 0x1001 },
+        ]);
+        assert_eq!(map.lookup(5), Some(0x1000));
+        assert_eq!(map.guest_addresses(), [0x1000]);
+    }
+
 }
