@@ -53,7 +53,7 @@ pub struct BasicBlock {
 
 impl BasicBlock {
     pub fn len(&self) -> u64 {
-        self.end - self.start
+        self.end.wrapping_sub(self.start)
     }
 
     /// Never true for blocks from [`discover_cfg`].
@@ -88,13 +88,13 @@ impl Cfg {
     }
 
     pub fn in_region(&self, addr: u64) -> bool {
-        addr >= self.base && addr < self.end
+        addr.wrapping_sub(self.base) < self.end.wrapping_sub(self.base)
     }
 }
 
 /// Discovers the CFG of code whose first byte is at `base`.
 pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
-    let end = base + bytes.len() as u64;
+    let end = base.wrapping_add(bytes.len() as u64);
     let instructions = A::decode_region(bytes, base);
 
     let mut order: Vec<u64> = Vec::with_capacity(instructions.len());
@@ -115,7 +115,7 @@ pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
         match cf.kind {
             ControlFlowKind::DirectBranch | ControlFlowKind::CondBranch => {
                 for &t in &cf.static_targets {
-                    if t >= base && t < end {
+                    if t.wrapping_sub(base) < bytes.len() as u64 {
                         leaders.insert(t);
                     }
                 }
@@ -124,7 +124,7 @@ pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
             ControlFlowKind::Call { static_target } => {
                 // A call does not end a block, but an in-region callee is a leader.
                 if let Some(t) = static_target {
-                    if t >= base && t < end {
+                    if t.wrapping_sub(base) < bytes.len() as u64 {
                         leaders.insert(t);
                     }
                 }
@@ -244,20 +244,19 @@ pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
 /// control flow, so embedded data is never decoded, but code reached only indirectly is missed.
 /// Each address is decoded once; invalid encodings are kept but not followed.
 pub fn decode_reachable<A: GuestArch>(bytes: &[u8], base: u64, entries: &[u64]) -> Vec<A::Instr> {
-    let end = base + bytes.len() as u64;
     let mut decoded: BTreeMap<u64, A::Instr> = BTreeMap::new();
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     let mut work: Vec<u64> = entries.to_vec();
 
     while let Some(addr) = work.pop() {
-        if addr < base || addr >= end {
+        let off = addr.wrapping_sub(base);
+        if off >= bytes.len() as u64 {
             continue;
         }
         if !seen.insert(addr) {
             continue;
         }
-        let off = (addr - base) as usize;
-        let Some(inst) = A::decode_one(&bytes[off..], addr) else {
+        let Some(inst) = A::decode_one(&bytes[off as usize..], addr) else {
             continue;
         };
 
@@ -439,6 +438,16 @@ mod tests {
         let cfg = discover_cfg::<X86_64>(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3], 0x1000);
         assert!(cfg.successors(0x1000).any(|edge| edge.to == 0x1006));
         assert_eq!(cfg.entry().unwrap().successors, [0x1006]);
+    }
+
+    #[test]
+    fn a_region_can_end_on_the_last_guest_byte() {
+        let cfg = discover_cfg::<X86_64>(&[0xc3], u64::MAX);
+        assert_eq!(cfg.entry().unwrap().len(), 1);
+        assert!(cfg.in_region(u64::MAX));
+        assert!(!cfg.in_region(0));
+        let reachable = decode_reachable::<X86_64>(&[0xc3], u64::MAX, &[u64::MAX]);
+        assert_eq!(reachable.len(), 1);
     }
 
 }
