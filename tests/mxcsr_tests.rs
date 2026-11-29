@@ -615,3 +615,23 @@ fn signed_integer_to_float_uses_guest_rounding_in_scalar_and_packed_forms() {
         }
     }
 }
+
+#[test]
+fn rounding_with_daz_flushes_signed_subnormal_lanes_before_rounding() {
+    let code = [
+        0x66, 0x0f, 0x3a, 0x09, 0xc1, 1, // roundpd xmm0,xmm1,down
+        0x66, 0x0f, 0x3a, 0x0a, 0xd3, 2, // roundss xmm2,xmm3,up
+        0xc3,
+    ];
+    for vector in [false, true] {
+        for daz in [false, true] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= u32::from(daz) << 6;
+            ctx.xmm.0[1] = [(1 << 63) | 1, 1];
+            ctx.xmm.0[3] = [1, 0];
+            let out = LiftTest::new(&code).with_config(|c| c.use_vector_xmm = vector).ctx(ctx).run().ctx;
+            assert_eq!(out.xmm.0[0], [if daz { (-0.0f64).to_bits() } else { (-1.0f64).to_bits() }, 0]);
+            assert_eq!(out.xmm.0[2][0], if daz { 0 } else { u64::from(1.0f32.to_bits()) });
+        }
+    }
+}

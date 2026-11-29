@@ -90,10 +90,14 @@ pub(super) fn fdiv_x86<'a>(
     move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fdiv(x, y))
 }
 
-/// RCP and RSQRT treat single-precision denormals as signed zero regardless of MXCSR.
-pub(super) fn flush_f32_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
+/// Replace each subnormal with a zero carrying its sign bit.
+pub(super) fn flush_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
     let ty = b.func.dfg.value_type(value);
-    let min = b.ins().f32const(f32::MIN_POSITIVE);
+    let min = if ty.lane_type() == types::F32 {
+        b.ins().f32const(f32::MIN_POSITIVE)
+    } else {
+        b.ins().f64const(f64::MIN_POSITIVE)
+    };
     let min = if ty.is_vector() { b.ins().splat(ty, min) } else { min };
     let mag = b.ins().fabs(value);
     let tiny = b.ins().fcmp(FloatCC::LessThan, mag, min);
@@ -105,6 +109,12 @@ pub(super) fn flush_f32_subnormal(b: &mut FunctionBuilder, value: Value) -> Valu
     } else {
         b.ins().select(tiny, signed_zero, value)
     }
+}
+
+pub(super) fn round_input(b: &mut FunctionBuilder, mode: RoundMode, daz: Value, x: Value) -> Value {
+    let flushed = flush_subnormal(b, x);
+    let x = b.ins().select(daz, flushed, x);
+    apply_round(b, mode, x)
 }
 
 /// The rounding a `ROUND*` instruction's `imm8` selects.
@@ -324,9 +334,19 @@ impl<'a> Lifter<'a> {
         RoundMode::Mxcsr(self.mxcsr_rc())
     }
 
-    fn mxcsr_rc(&mut self) -> Value {
+    fn mxcsr_value(&mut self) -> Value {
         let ctx = self.builder.use_var(self.state.context_ptr);
-        let mxcsr = self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32);
+        self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32)
+    }
+
+    fn mxcsr_daz(&mut self) -> Value {
+        let mxcsr = self.mxcsr_value();
+        let bit = self.builder.ins().band_imm_u(mxcsr, 1 << 6);
+        self.builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
+    }
+
+    fn mxcsr_rc(&mut self) -> Value {
+        let mxcsr = self.mxcsr_value();
         let bits = self.builder.ins().ushr_imm_u(mxcsr, 13);
         self.builder.ins().band_imm_u(bits, 3)
     }
@@ -2564,13 +2584,14 @@ impl<'a> Lifter<'a> {
     /// scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
+        let daz = self.mxcsr_daz();
         let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = round_input(&mut self.builder, mode, daz, x);
         let bits = self
             .builder
             .ins()
@@ -2582,13 +2603,14 @@ impl<'a> Lifter<'a> {
     /// ROUNDSS - see [`Self::handle_roundsd`]; bits[127:32] are preserved.
     pub(super) fn handle_roundss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundss")?;
+        let daz = self.mxcsr_daz();
         let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "roundss")?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = round_input(&mut self.builder, mode, daz, x);
         let bits = self
             .builder
             .ins()
@@ -2599,13 +2621,14 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPD - both 64-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundpd(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let daz = self.mxcsr_daz();
         let mode = self.round_mode(instruction.immediate8());
-        if self.try_packed_round_spec(instruction, "roundpd", false, mode)? {
+        if self.try_packed_round_spec(instruction, "roundpd", false, mode, daz)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundpd")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_round(b, mode, x);
+        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| round_input(b, mode, daz, x);
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &round);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2615,13 +2638,14 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPS - all four 32-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundps(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let daz = self.mxcsr_daz();
         let mode = self.round_mode(instruction.immediate8());
-        if self.try_packed_round_spec(instruction, "roundps", true, mode)? {
+        if self.try_packed_round_spec(instruction, "roundps", true, mode, daz)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_round(b, mode, x);
+        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| round_input(b, mode, daz, x);
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &round);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -3301,11 +3325,11 @@ impl<'a> Lifter<'a> {
         sqrt: bool,
     ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
         move |b, _x, y| {
-            let y = flush_f32_subnormal(b, y);
+            let y = flush_subnormal(b, y);
             let y = if sqrt { fp_sqrt_x86(nan, b, y) } else { y };
             let one = b.ins().f32const(1.0);
             let result = b.ins().fdiv(one, y);
-            if sqrt { result } else { flush_f32_subnormal(b, result) }
+            if sqrt { result } else { flush_subnormal(b, result) }
         }
     }
 

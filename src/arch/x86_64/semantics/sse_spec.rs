@@ -1,4 +1,4 @@
-use super::sse::{PackedWidth, RoundMode, apply_round};
+use super::sse::{PackedWidth, RoundMode};
 use super::sse_int::HorizOp;
 use crate::core::specialize::{Spec, SpecTarget};
 use crate::lifter::Lifter;
@@ -29,6 +29,7 @@ impl<'a> Lifter<'a> {
         who: &str,
         single: bool,
         mode: RoundMode,
+        daz: Value,
     ) -> crate::Result<bool> {
         if !self.specialized(Spec::PackedFpRound) {
             return Ok(false);
@@ -38,7 +39,7 @@ impl<'a> Lifter<'a> {
 
         let src = self.read_xmm_src_vec(instruction, 1)?;
         let x = self.vec_bitcast(src, fty);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = super::sse::round_input(&mut self.builder, mode, daz, x);
 
         let r = self.vec_bitcast(r, types::I64X2);
         self.set_xmm_vec(dst_idx, r);
