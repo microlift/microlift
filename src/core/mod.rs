@@ -1640,13 +1640,22 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
     }
 
+    // Low-level AOT callers can supply a C ABI different from the build machine's.
+    // An internal body convention (notably the pinned tail ABI) is not a C callback ABI.
+    fn host_callback_abi(&self) -> CallConv {
+        match self.builder.func.signature.call_conv {
+            cc @ (CallConv::SystemV | CallConv::WindowsFastcall | CallConv::AppleAarch64) => cc,
+            _ => get_host_calling_conv(),
+        }
+    }
+
     pub fn analysis_call_sig(&mut self) -> SigRef {
         match self.analysis_call_sig {
             Some(sig) => sig,
             None => {
                 let sig = self
                     .builder
-                    .import_signature(Signature::new(get_host_calling_conv()));
+                    .import_signature(Signature::new(self.host_callback_abi()));
                 self.analysis_call_sig = Some(sig);
                 sig
             }
@@ -1768,7 +1777,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if let Some(&sig) = self.callback_sigs.get(&extra) {
             return sig;
         }
-        let mut sig = Signature::new(get_host_calling_conv());
+        let mut sig = Signature::new(self.host_callback_abi());
         for _ in 0..=extra {
             sig.params.push(AbiParam::new(types::I64));
         }
@@ -3315,4 +3324,20 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.finalize_data_indices();
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn additional_callback_uses_the_region_host_abi() {
+    let foreign = if get_host_calling_conv() == CallConv::WindowsFastcall {
+        CallConv::SystemV
+    } else {
+        CallConv::WindowsFastcall
+    };
+    let mut function = Function::with_name_signature(UserFuncName::user(0, 0), Signature::new(foreign));
+    let mut ctx = FunctionBuilderContext::new();
+    let builder = FunctionBuilder::new(&mut function, &mut ctx);
+    let mut engine = LiftEngine::<crate::arch::x86_64::X86_64>::with_config(builder, LifterConfig::default());
+    let sig = engine.callback_sig(0);
+    assert_eq!(engine.builder.func.dfg.signatures[sig].call_conv, foreign);
 }
