@@ -501,7 +501,7 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
 /// Static facts about a lifted program that keep the Unicorn cross-check sound.
 #[cfg(feature = "unicorn-oracle")]
 struct ProgramFacts {
-    /// Packed-EFLAGS mask of flags left undefined at exit (last writer wins).
+    /// Packed-EFLAGS mask of flags undefined on any reachable exit.
     undefined_rflags: u64,
     /// Whether any instruction writes memory that is not `RSP`-relative.
     writes_data_mem: bool,
@@ -552,6 +552,7 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
     }
 
     let mut factory = InstructionInfoFactory::new();
+    let instructions = crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[entry]);
     let mut undefined = 0u32;
     let mut writes_data_mem = false;
     let mut writes_stack = false;
@@ -561,7 +562,39 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
     let mut has_vex = false;
     let mut uses_selector = false;
 
-    for insn in crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[entry]) {
+    // A call can return to any reachable continuation. Track a union there so no
+    // callee's undefined output gets lost just because it was laid out later.
+    let by_ip: std::collections::HashMap<_, _> = instructions.iter().map(|i| (i.ip(), i)).collect();
+    let returns: Vec<_> = instructions.iter().filter(|i| i.flow_control() == FlowControl::Call)
+        .map(|i| i.next_ip()).collect();
+    let mut inputs = std::collections::HashMap::from([(entry, 0u32)]);
+    let mut work = vec![entry];
+    while let Some(at) = work.pop() {
+        let Some(&insn) = by_ip.get(&at) else { continue; };
+        let before = inputs[&at];
+        reads_undefined_flags |= before & insn.rflags_read() != 0;
+        let after = (before & !insn.rflags_modified()) | insn.rflags_undefined();
+        let mut flow = |to| {
+            if !by_ip.contains_key(&to) {
+                undefined |= after;
+            } else if inputs.get(&to).is_none_or(|&old| old | after != old) {
+                *inputs.entry(to).or_default() |= after;
+                work.push(to);
+            }
+        };
+        match insn.flow_control() {
+            FlowControl::ConditionalBranch => { flow(insn.near_branch_target()); flow(insn.next_ip()); }
+            FlowControl::UnconditionalBranch | FlowControl::Call => flow(insn.near_branch_target()),
+            FlowControl::Return => {
+                for &pc in &returns { flow(pc); }
+                undefined |= after;
+            }
+            FlowControl::Next => flow(insn.next_ip()),
+            _ => undefined |= after,
+        }
+    }
+
+    for insn in instructions {
         if insn.is_invalid() {
             continue;
         }
@@ -572,11 +605,6 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
             insn.op_kind(op) == iced_x86::OpKind::Register && insn.op_register(op).is_segment_register()
         );
         has_vex |= insn.encoding() != EncodingKind::Legacy;
-
-        reads_undefined_flags |= undefined & insn.rflags_read() != 0;
-
-        // Last writer wins: defined values re-define a flag, undefined ones undefine it.
-        undefined = (undefined & !insn.rflags_modified()) | insn.rflags_undefined();
 
         let info = factory.info(&insn);
         for m in info.used_memory() {
@@ -747,4 +775,14 @@ fn extra_static_checker_skips_embedded_data_before_a_reachable_syscall() {
     // Conversely, unreachable data that spells SYSCALL cannot veto a real comparison.
     let facts = analyze_from(&[0xeb, 2, 0x0f, 0x05, 0xc3], 0x1000, 0x1000);
     assert!(!facts.has_syscall);
+}
+
+#[cfg(all(test, feature = "unicorn-oracle"))]
+#[test]
+fn series_flag_mask_covers_each_reachable_return() {
+    // je to ADD; IMUL; ret; ADD; ret. Only the IMUL exit leaves ZF undefined.
+    let bytes = [0x74, 4, 0x0f, 0xaf, 0xc1, 0xc3, 0x01, 0xc8, 0xc3];
+    let facts = analyze_from(&bytes, 0x1000, 0x1000);
+    assert_ne!(facts.undefined_rflags & (1 << 6), 0);
+    assert!(!facts.reads_undefined_flags);
 }
