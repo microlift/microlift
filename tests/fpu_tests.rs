@@ -1680,3 +1680,26 @@ fn narrowing_stores_leave_precision_and_rounding_direction_in_the_status_word() 
         }
     }
 }
+
+#[test]
+fn ieee_stores_handle_exact_tiny_results_and_overflow_before_committing() {
+    for (m, e, mask, sw, write) in [
+        (1 << 63, 0x407f, 0x3f, 0x228, true),
+        (1 << 63, 0x407f, 0x37, 0x8088, false),
+        (u64::MAX, 0x407e, 0x37, 0x8088, false),
+        (1 << 63, 0x3f80, 0x3f, 0, true),
+        (1 << 63, 0x3f80, 0x2f, 0x8090, false),
+        (1 << 63, 0x3f69, 0x3f, 0x30, true),
+        (u64::MAX, 0x3f80, 0x2f, 0x220, true),
+    ] {
+        let mut mem = 0x12345678u32;
+        let mut ctx = stack_context(1, true);
+        ctx.fpr[0] = [m, e];
+        ctx.fpu_cw = (ctx.fpu_cw & !0x3f) | mask;
+        ctx.rax = (&mut mem as *mut u32) as u64;
+        let out = run_test(&[0xd9, 0x18, 0xc3], ctx);
+        assert_eq!(out.fpu_sw & 0x82b8, sw);
+        assert_eq!(out.fpu_top, u16::from(write));
+        assert_eq!(mem != 0x12345678, write);
+    }
+}

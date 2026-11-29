@@ -314,7 +314,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// Round once to the memory operand's IEEE format and return its bits.
-    fn f80_store_bits(&mut self, mant: Value, se: Value, ty: Type) -> (Value, Value, Value) {
+    fn f80_store_bits(&mut self, mant: Value, se: Value, ty: Type, done: Block) -> (Value, Value, Value) {
         let (fraction_bits, max_exp) = if ty == types::I32 { (23, 0xff) } else { (52, 0x7ff) };
         let sign_shift = i64::from(ty.bits() - 1);
         let drop_bits = 63 - fraction_bits;
@@ -424,9 +424,36 @@ impl<'a> Lifter<'a> {
         let indefinite = (1i64 << sign_shift) | (max_exp << fraction_bits) | quiet_bit;
         let indefinite = self.builder.ins().iconst(types::I64, indefinite);
         let bits = self.builder.ins().select(unsupported, indefinite, bits);
-        let finite = self.builder.ins().bor(is_special, unsupported);
-        let inexact = self.builder.ins().band_not(inexact, finite);
-        (self.narrow_to(ty, bits), inexact, round_up)
+        let nonfinite = self.builder.ins().bor(is_special, unsupported);
+        let carried = self.builder.ins().icmp(IntCC::Equal, combined, inf_bits);
+        let overflow = self.builder.ins().bor(overflow, carried);
+        let overflow = self.builder.ins().band_not(overflow, nonfinite);
+        let blocked = self.fpu_exception(overflow, 8);
+        self.fpu_skip_result(blocked, done);
+
+        // Determine tininess at the target precision with an unbounded exponent.
+        let edge = self.builder.ins().icmp_imm_s(IntCC::Equal, e, 0);
+        let near_carry = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, mant, -(1i64 << (drop_bits - 1)));
+        let directed_carry = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, mant, -(1i64 << drop_bits));
+        let directed_carry = self.builder.ins().band(away, directed_carry);
+        let carry = self.builder.ins().select(nearest, near_carry, directed_carry);
+        let normal_after_round = self.builder.ins().band(edge, carry);
+        let tiny = self.builder.ins().band_not(subnormal, normal_after_round);
+        let tiny = self.builder.ins().band_not(tiny, is_zero_mant);
+        let tiny = self.builder.ins().band_not(tiny, nonfinite);
+        let ctx = self.fpu_ctx_ptr();
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let mask = self.builder.ins().band_imm_u(cw, 16);
+        let unmasked = self.builder.ins().icmp_imm_s(IntCC::Equal, mask, 0);
+        let report_tiny = self.builder.ins().bor(unmasked, inexact);
+        let underflow = self.builder.ins().band(tiny, report_tiny);
+        let blocked = self.fpu_exception(underflow, 16);
+        self.fpu_skip_result(blocked, done);
+
+        let inexact = self.builder.ins().bor(inexact, overflow);
+        let inexact = self.builder.ins().band_not(inexact, nonfinite);
+        let increased = self.builder.ins().select(overflow, to_inf, round_up);
+        (self.narrow_to(ty, bits), inexact, increased)
     }
 
     /// Convert an `f64` to a raw 80-bit value; exact.
@@ -763,7 +790,7 @@ impl<'a> Lifter<'a> {
                         let invalid = self.fpu_invalid_operand((mant, se));
                         let blocked = self.fpu_exception(invalid, 1);
                         self.fpu_skip_result(blocked, done);
-                        let (bits, inexact, increased) = self.f80_store_bits(mant, se, ty);
+                        let (bits, inexact, increased) = self.f80_store_bits(mant, se, ty, done);
                         self.fpu_precision(inexact, increased);
                         self.builder.ins().store(self.guest_flags, bits, ptr, 0);
                     }
