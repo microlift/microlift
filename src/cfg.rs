@@ -187,6 +187,7 @@ pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
                 ControlFlowKind::Invalid => true,
                 ControlFlowKind::Call { static_target } => {
                     if let Some(t) = static_target {
+                        successors.push(t);
                         edges.push(Edge {
                             from: start,
                             to: t,
@@ -431,6 +432,13 @@ mod tests {
         let cfg = discover_cfg::<X86_64>(&[0x90], 0x1000);
         assert_eq!(cfg.entry().unwrap().successors, [0x1001]);
         assert_eq!(cfg.edges, [Edge { from: 0x1000, to: 0x1001, kind: EdgeKind::Fallthrough }]);
+    }
+
+    #[test]
+    fn a_direct_call_target_appears_in_the_block_successor_list() {
+        let cfg = discover_cfg::<X86_64>(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3], 0x1000);
+        assert!(cfg.successors(0x1000).any(|edge| edge.to == 0x1006));
+        assert_eq!(cfg.entry().unwrap().successors, [0x1006]);
     }
 
 }
