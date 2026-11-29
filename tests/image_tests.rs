@@ -562,3 +562,13 @@ fn a_region_records_the_symbols_its_outlined_helper_loads() {
     let symbols = view.shared().unwrap();
     assert!(slots.iter().any(|&i| symbols[i as usize] == SharedEntry::Host(symbol.clone())));
 }
+
+#[test]
+fn a_slid_image_invalidates_at_its_lift_time_bytes() {
+    let file = image_file(LifterConfig::default(), &[0x90, 0xc3], &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide: 0x5000 });
+    let entry = DEFAULT_LIFT_BASE + 0x5000;
+    let mut cache = microlift::runtime::CodeCache::new();
+    cache.insert(region_at(&image, entry).unwrap().translation);
+    assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE, 1), [entry]);
+}
