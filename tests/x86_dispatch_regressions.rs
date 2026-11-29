@@ -24,3 +24,9 @@ fn function_call_abi_does_not_preserve_gprs_across_int80() {
     let post = ValueSetAnalyzer::new().with_standard_abi().transfer(&pre, &int);
     assert_eq!(post.get(Register::RAX), ValueSet::Top);
 }
+
+#[test]
+fn address_bits_materialized_with_or_reach_indirect_dispatch() {
+    // mov eax,0x2000; or eax,0x38
+    assert_eq!(jump_targets(&[0xb8, 0, 0x20, 0, 0, 0x83, 0xc8, 0x38]), Some(vec![0x2038]));
+}

@@ -551,8 +551,14 @@ impl ValueSetAnalyzer {
             }
             Mnemonic::Or => {
                 if inst.op0_kind() == OpKind::Register {
-                    // Not tracked precisely.
-                    write_reg(&mut out, inst.op0_register(), ValueSet::Top);
+                    let lhs = self.eval_operand(state, inst, 0);
+                    let rhs = self.eval_operand(state, inst, 1);
+                    let result = match (lhs, rhs) {
+                        (ValueSet::Constant(a), ValueSet::Constant(b)) => ValueSet::Constant(a | b),
+                        (ValueSet::Constant(0), value) | (value, ValueSet::Constant(0)) => value,
+                        _ => ValueSet::Top,
+                    };
+                    write_reg(&mut out, inst.op0_register(), result);
                 }
             }
             Mnemonic::Lea => {
