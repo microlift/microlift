@@ -481,6 +481,11 @@ fn require_no_helpers(code: LiftedCode) -> crate::Result<(Function, Vec<u64>)> {
             names.join(", ")
         )));
     }
+    if !code.data_objects.is_empty() || !code.link_sites.is_empty() {
+        return Err(crate::MicroliftError::CraneliftError(
+            "a bare Function cannot carry constant tables or link cells; use lift_to_code".into(),
+        ));
+    }
     Ok((code.func, code.analysis_call_targets))
 }
 
