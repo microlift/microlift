@@ -1548,7 +1548,40 @@ impl<'a> Lifter<'a> {
         let inexact = self.builder.ins().bor(large, small);
         self.mxcsr_raise(inexact, 0x20);
         let rc = self.mxcsr_rc();
-        self.fp_round_magnitude(r, large, small, rc)
+        let directed = self.fp_round_magnitude(r, large, small, rc);
+        // At exponent zero the unbounded rounded significand may carry into
+        // the smallest normal binade. Rounding away carries one ulp earlier.
+        let neg = self.builder.ins().bitcast(ft.as_int(), MemFlagsData::new(), r);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, neg, 0);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let away = self.builder.ins().select(neg, down, up);
+        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let ulps = self.builder.ins().ishl_imm_u(one, p + 1);
+        let max = self.builder.ins().isub(ulps, one);
+        let cut = self.builder.ins().imul(den, max);
+        let away_tiny = self.builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, num, cut);
+        let near_cut = self.builder.ins().ishl_imm_u(cut, 1);
+        let near_cut = self.builder.ins().iadd(near_cut, den);
+        let twice = self.builder.ins().ishl_imm_u(num, 1);
+        let near_tiny = self.builder.ins().icmp(IntCC::UnsignedLessThan, twice, near_cut);
+        let toward = self.builder.ins().iconst(types::I8, 1);
+        let edge = self.builder.ins().select(away, away_tiny, toward);
+        let edge = self.builder.ins().select(nearest, near_tiny, edge);
+        let at_boundary = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+        let below = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 0);
+        let tiny = self.builder.ins().band(at_boundary, edge);
+        let tiny = self.builder.ins().bor(below, tiny);
+        let underflow = self.builder.ins().band(inexact, tiny);
+        self.mxcsr_raise(underflow, 0x10);
+        let mxcsr = self.mxcsr_value();
+        let mask = (1 << 15) | (1 << 11);
+        let fm = self.builder.ins().band_imm_u(mxcsr, mask);
+        let ftz = self.builder.ins().icmp_imm_s(IntCC::Equal, fm, mask);
+        let flush = self.builder.ins().band(ftz, underflow);
+        let mag = self.builder.ins().fabs(directed);
+        let signed_zero = self.builder.ins().bxor(directed, mag);
+        self.builder.ins().select(flush, signed_zero, directed)
     }
 
     /// Arithmetic on one lane or a whole vector, including SSE3 reductions.

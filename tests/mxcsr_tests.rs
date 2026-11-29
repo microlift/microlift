@@ -1278,3 +1278,20 @@ fn products_and_quotients_set_precision_only_for_inexact_results() {
         }
     }
 }
+
+#[test]
+fn tiny_inexact_products_raise_underflow_even_if_the_result_rounds_to_zero() {
+    for v in [false, true] {
+        for (csr, low) in [(0x1f80, 0), (0x5f80, 1), (0xdf80, 0)] {
+            let out = numeric_result(
+                &[0xf2, 0x0f, 0x59, 0xc1],
+                [1, 0],
+                [0.5f64.to_bits(), 0],
+                csr,
+                v,
+            );
+            assert_eq!(out.mxcsr & 0x3f, 0x32);
+            assert_eq!(out.xmm.0[0][0], low);
+        }
+    }
+}
