@@ -99,6 +99,18 @@ impl<'a> Lifter64<'a> {
             Opcode::BL => self.handle_bl(instr),
             Opcode::BLR => self.handle_blr(op0),
             Opcode::RET => self.handle_ret(op0),
+            Opcode::BRK => {
+                let Operand::Imm16(code) = op0 else {
+                    return Err(Self::bad_operand("brk", op0));
+                };
+                let pc = self.runtime_addr(instr.ip);
+                self.sync_to_context(Some(pc), ExitReason::Breakpoint)?;
+                self.write_exit_code(u32::from(code));
+                self.resumes_at(self.current_ip);
+                self.emit_host_return();
+                self.block_terminated = true;
+                Ok(())
+            }
             Opcode::SVC => self.handle_svc(),
             Opcode::HINT => Ok(()),
             // Without PAC enforcement sign/authenticate round-trips; modelled as no-ops.

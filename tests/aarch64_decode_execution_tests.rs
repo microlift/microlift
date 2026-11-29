@@ -88,3 +88,15 @@ fn register_branch_delivers_the_target_without_modifying_lr() {
     assert_eq!(out.exit_reason, ExitReason::UnknownJump as u32);
     assert_eq!(out.exit_code, TransferKind::IndirectJump as u32);
 }
+
+#[test]
+fn breakpoint_reports_the_instruction_and_comment() {
+    let ctx = run(&[0xd280_0020, 0xd422_4680, 0xd280_0040], Default::default());
+    assert_eq!(ctx.x[0], 1);
+    assert_eq!(ctx.pc, 0x1004);
+    assert_eq!(
+        ctx.exit_reason,
+        microlift::context::ExitReason::Breakpoint as u32
+    );
+    assert_eq!(ctx.exit_code, 0x1234);
+}
