@@ -697,6 +697,13 @@ impl ValueSetAnalyzer {
                 let boolean = ValueSet::Constant(0).join(&ValueSet::Constant(1));
                 write_reg(&mut out, inst.op0_register(), boolean);
             }
+            Mnemonic::Push | Mnemonic::Pop if inst.code_size() == iced_x86::CodeSize::Code64 => {
+                let step = ValueSet::Constant(i64::from(inst.stack_pointer_increment()));
+                out.set(Register::RSP, state.get(Register::RSP).abstract_add(&step));
+                if inst.mnemonic() == Mnemonic::Pop && inst.op0_kind() == OpKind::Register {
+                    write_reg(&mut out, inst.op0_register(), ValueSet::Top);
+                }
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();

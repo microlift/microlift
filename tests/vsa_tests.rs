@@ -1292,3 +1292,8 @@ fn series_dispatch_after_sign_extending_accumulator() {
 fn series_dispatch_after_setting_the_low_offset_bit() {
     assert_eq!(dispatch_after(&[0xb8, 0, 0x30, 0, 0, 0x0f, 0x95, 0xc0]), Some(vec![0x3000, 0x3001]));
 }
+
+#[test]
+fn series_dispatch_after_adjusting_the_stack() {
+    assert_eq!(dispatch_after(&[0xbc, 0x20, 0x10, 0, 0, 0x53, 0x48, 0x89, 0xe0]), Some(vec![0x1018]));
+}
