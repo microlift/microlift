@@ -1066,8 +1066,7 @@ impl<'a> Lifter<'a> {
         let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
         let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
         let sw = self.ctx_load(types::I16, ctx, off);
-        let cleared = self.builder.ins().band_imm_u(sw, !SW_C1);
-        let sw = self.builder.ins().select(empty, cleared, sw);
+        let sw = self.builder.ins().band_imm_u(sw, !SW_C1);
         let unmasked = self.builder.ins().band_not(flags, cw);
         let unmasked = self.builder.ins().band_imm_u(unmasked, 0x3f);
         let blocked = self.builder.ins().icmp_imm_s(IntCC::NotEqual, unmasked, 0);

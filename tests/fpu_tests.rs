@@ -1811,3 +1811,13 @@ fn arithmetic_honors_denormal_inputs_before_writing_or_popping() {
         }
     }
 }
+
+#[test]
+fn exact_binary_arithmetic_clears_previous_round_up() {
+    for code in [0xc1, 0xc9, 0xe1, 0xe9, 0xf1, 0xf9] {
+        let mut c = stack_context(3, true);
+        c.fpu_sw = 0x220;
+        let out = run_test(&[0xd8, code, 0xc3], c);
+        assert_eq!(out.fpu_sw & 0x220, 0x20);
+    }
+}
