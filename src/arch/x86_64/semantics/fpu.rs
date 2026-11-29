@@ -118,9 +118,38 @@ impl<'a> Lifter<'a> {
         let top = self.fpu_load_top();
         let dec = self.builder.ins().iadd_imm_s(top, -1);
         let new_top = self.builder.ins().band_imm_u(dec, 7);
+        let tag = self.fpu_load_tag();
+        let slot = self.builder.ins().ushr(tag, new_top);
+        let full = self.builder.ins().band_imm_u(slot, 1);
+        let full = self.builder.ins().icmp_imm_s(IntCC::NotEqual, full, 0);
+        let ctx = self.fpu_ctx_ptr();
+        let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, off);
+        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let clear = self.builder.ins().band_imm_u(sw, !SW_C1);
+        let fault = self.builder.ins().bor_imm_u(sw, SW_C1 | 0x41);
+        let fault = self.fpu_pending_status(fault, cw);
+        let sw = self.builder.ins().select(full, fault, clear);
+        self.ctx_store(sw, ctx, off);
+
+        let mask = self.builder.ins().band_imm_u(cw, 1);
+        let unmasked = self.builder.ins().icmp_imm_s(IntCC::Equal, mask, 0);
+        let skip = self.builder.ins().band(full, unmasked);
+        let push = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.ins().brif(skip, done, &[], push, &[]);
+        self.builder.switch_to_block(push);
+        self.builder.seal_block(push);
+        let indefinite = self.builder.ins().iconst(types::I64, 0xc000_0000_0000_0000u64 as i64);
+        let special = self.builder.ins().iconst(types::I32, 0xffff);
+        let mant = self.builder.ins().select(full, indefinite, mant);
+        let se = self.builder.ins().select(full, special, se);
         self.fpu_store_top(new_top);
-        self.fpu_write_st_raw(0, mant, se);
+        self.fpu_write_phys_raw(new_top, mant, se);
         self.fpu_set_tag_phys(new_top, true);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
     }
 
     /// Pop: mark `ST(0)` empty in the tag word and increment `TOP`.

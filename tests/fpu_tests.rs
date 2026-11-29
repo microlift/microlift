@@ -1234,3 +1234,21 @@ fn exact_x87_cancellation_produces_negative_zero_under_round_down() {
         }
     }
 }
+
+#[test]
+fn x87_load_checks_the_destination_tag_and_reports_stack_overflow() {
+    for masked in [false, true] {
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_cw = (ctx.fpu_cw & !1) | u16::from(masked);
+        ctx.fpu_tag = 0x80;
+        ctx.fpr[7] = [1 << 63, 0x4000];
+        let out = run_test(&[0xd9, 0xe8, 0xc3], ctx);
+        assert_eq!(out.fpu_sw & 0x82c1, if masked { 0x0241 } else { 0x82c1 });
+        assert_eq!(out.fpu_top, if masked { 7 } else { 0 });
+        assert_eq!(out.fpu_tag, 0x80);
+        assert_eq!(out.fpr[7], if masked { [0xc000_0000_0000_0000, 0xffff] } else { ctx.fpr[7] });
+    }
+    let ctx = RegisterContext { fpu_sw: 0x200, ..Default::default() };
+    let out = run_test(&[0xd9, 0xe8, 0xc3], ctx);
+    assert_eq!(out.fpu_sw & 0x200, 0);
+}
