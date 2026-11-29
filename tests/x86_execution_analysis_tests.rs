@@ -311,3 +311,24 @@ fn interpreted_system_moves_do_not_advertise_transparent_flag_effects() {
         assert!(flag_effects(&decode_one(&code, 0).unwrap()).is_none());
     }
 }
+
+#[test]
+fn spill_placement_can_use_the_last_offset_without_wrapping_the_next_one() {
+    use microlift::{
+        core::abi::{ArgLocation, CallAbi, StackArgs},
+        function_traits::FunctionArgumentType::*,
+    };
+    let mut abi = CallAbi::sysv_amd64().with_stack_args(StackArgs {
+        reserved_bytes: u32::MAX - 7,
+        slot_bytes: 8,
+    });
+    abi.int_arg_regs.clear();
+    assert_eq!(
+        abi.place_args(&[None, UnsignedWord]).unwrap()[0].1,
+        ArgLocation::Stack(u32::MAX - 7)
+    );
+    assert!(
+        abi.place_args(&[None, UnsignedWord, UnsignedWord])
+            .is_none()
+    );
+}

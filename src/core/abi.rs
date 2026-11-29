@@ -60,7 +60,7 @@ impl CallAbi {
         let mut placed = Vec::new();
         let mut int_idx = 0usize;
         let mut fp_idx = 0usize;
-        let mut stack_off = self.stack_args.map_or(0, |s| s.reserved_bytes);
+        let mut stack_off = self.stack_args.map(|s| s.reserved_bytes);
 
         for &ty in arg_types.iter().skip(1) {
             if matches!(
@@ -103,9 +103,9 @@ impl CallAbi {
                 }
                 None => {
                     let stack = self.stack_args?;
-                    let loc = ArgLocation::Stack(stack_off);
-                    stack_off += stack.slot_bytes;
-                    loc
+                    let offset = stack_off?;
+                    stack_off = offset.checked_add(stack.slot_bytes);
+                    ArgLocation::Stack(offset)
                 }
             };
             placed.push((ty, loc));
