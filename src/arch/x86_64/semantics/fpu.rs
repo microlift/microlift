@@ -491,7 +491,7 @@ impl<'a> Lifter<'a> {
 
     /// Convert a raw 80-bit value to `i64`: `truncate` rounds toward zero (`FISTTP`), otherwise use the x87 rounding control.
     /// Out-of-range saturates to the integer indefinite (`0x8000_0000_0000_0000`).
-    fn f80_to_i64(&mut self, mant: Value, se: Value, truncate: bool) -> Value {
+    fn f80_to_i64(&mut self, mant: Value, se: Value, truncate: bool) -> (Value, Value) {
         let sign_sh = self.builder.ins().ushr_imm_u(se, 15);
         let sign = self.builder.ins().band_imm_u(sign_sh, 1);
         let exp80 = self.builder.ins().band_imm_u(se, 0x7FFF);
@@ -542,16 +542,17 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .icmp_imm_s(IntCC::SignedLessThan, shift, 0);
-        let indef = self.builder.ins().iconst(types::I64, i64::MIN);
-        // A magnitude with bit 63 set can only represent i64::MIN; its encoding
-        // already equals the integer indefinite, for either sign.
+        // The negative endpoint is valid, even though its bits equal integer indefinite.
         let high_bit = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, mag, 0);
-        let overflow = self.builder.ins().bor(too_large, high_bit);
+        let endpoint = self.builder.ins().icmp_imm_s(IntCC::Equal, mag, i64::MIN);
+        let valid_min = self.builder.ins().band(is_neg, endpoint);
+        let excess = self.builder.ins().band_not(high_bit, valid_min);
+        let overflow = self.builder.ins().bor(too_large, excess);
         let nonzero_exp = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exp80, 0);
         let no_integer_bit = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
         let invalid = self.builder.ins().band(nonzero_exp, no_integer_bit);
         let overflow = self.builder.ins().bor(overflow, invalid);
-        self.builder.ins().select(overflow, indef, signed)
+        (signed, overflow)
     }
 
     /// Load a floating-point memory operand (`m32`/`m64`/`m80`) as a raw 80-bit pair; exact.
@@ -748,7 +749,7 @@ impl<'a> Lifter<'a> {
         truncate: bool,
     ) -> crate::Result<()> {
         let (mant, se) = self.fpu_read_st_raw(0);
-        let int64 = self.f80_to_i64(mant, se, truncate);
+        let (int64, invalid) = self.f80_to_i64(mant, se, truncate);
 
         let ptr = self.get_mem_ptr(instruction, 0)?;
         let ty = match instruction.memory_size() {
@@ -759,19 +760,28 @@ impl<'a> Lifter<'a> {
                 mnemonic: format!("fist-mem-{other:?}"),
             }),
         };
-        let result = if ty == types::I64 {
-            int64
+        let (value, invalid) = if ty == types::I64 {
+            (int64, invalid)
         } else {
             let narrow = self.builder.ins().ireduce(ty, int64);
             let widened = self.builder.ins().sextend(types::I64, narrow);
-            let fits = self.builder.ins().icmp(IntCC::Equal, widened, int64);
-            let indefinite = self.builder.ins().iconst(ty, -(1i64 << (ty.bits() - 1)));
-            self.builder.ins().select(fits, narrow, indefinite)
+            let outside = self.builder.ins().icmp(IntCC::NotEqual, widened, int64);
+            (narrow, self.builder.ins().bor(invalid, outside))
         };
+        let empty = self.fpu_empty(0);
+        self.fpu_clear_c1();
+        let blocked_stack = self.fpu_exception(empty, 0x41);
+        let invalid = self.builder.ins().bor(invalid, empty);
+        let blocked_invalid = self.fpu_exception(invalid, 1);
+        let blocked = self.builder.ins().bor(blocked_stack, blocked_invalid);
+        let done = self.fpu_begin_result(blocked);
+        let indefinite = self.builder.ins().iconst(ty, (-1i64) << (ty.bits() - 1));
+        let result = self.builder.ins().select(invalid, indefinite, value);
         self.builder.ins().store(self.guest_flags, result, ptr, 0);
         if pop {
             self.fpu_pop();
         }
+        self.fpu_end_result(done);
         Ok(())
     }
 

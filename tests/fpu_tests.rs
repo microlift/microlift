@@ -1474,3 +1474,25 @@ fn ordered_and_quiet_x87_compares_distinguish_signaling_from_quiet_nan() {
         }
     }
 }
+
+#[test]
+fn invalid_integer_stores_respect_masks_and_accept_the_signed_endpoint() {
+    for (a, tag, invalid) in [
+        ([1 << 63, 0xc03e], 1, false),
+        ([1 << 63, 0x403e], 1, true),
+        ([0, 0], 0, true),
+    ] {
+        for masked in [false, true] {
+            let mut dst = 42i64;
+            let mut ctx = stack_context(tag, masked);
+            ctx.fpr[0] = a;
+            ctx.rax = (&mut dst as *mut i64) as u64;
+            let out = run_test(&[0xdf, 0x38, 0xc3], ctx);
+            let write = !invalid || masked;
+            assert_eq!(dst, if write { i64::MIN } else { 42 });
+            assert_eq!(out.fpu_top, u16::from(write));
+            assert_eq!(out.fpu_sw & 1, u16::from(invalid));
+            assert_eq!(out.fpu_sw & 0x40, if tag == 0 { 0x40 } else { 0 });
+        }
+    }
+}
