@@ -1467,13 +1467,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     pub fn outlined_helper(
         &mut self,
         name: &'static str,
-        signature: Signature,
+        mut signature: Signature,
         build: impl FnOnce(&mut FunctionBuilder),
     ) -> FuncRef {
         if let Some(&func_ref) = self.helper_refs.get(name) {
             return func_ref;
         }
 
+        // Helpers are cached by name across regions, including pinned and unpinned callers.
+        signature.call_conv = CallConv::Fast;
         // The index in the name is cosmetic; `finish` rewrites it.
         let mut func = Function::with_name_signature(UserFuncName::user(0, 0), signature.clone());
         let mut helper_ctx = FunctionBuilderContext::new();

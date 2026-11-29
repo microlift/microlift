@@ -383,3 +383,17 @@ fn analysis_mode_stays_self_contained() {
     let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config).expect("lift");
     assert!(code.helpers.is_empty());
 }
+
+#[test]
+fn additional_pinned_and_unpinned_regions_share_the_same_helper_abi() {
+    use microlift::{arch::x86_64::pin, core::{link::BlockLinkConfig, pin::PinnedAbi}};
+    let helper_abi = |config| {
+        let lift = lift_to_code::<X86_64>(&[0xd9, 0xff, 0xc3], DEFAULT_LIFT_BASE, config).unwrap();
+        lift.helpers[0].func.signature.clone()
+    };
+    let pinned = LifterConfig {
+        block_link: Some(BlockLinkConfig::new(16).pinned(PinnedAbi::new().with(pin::RSP))),
+        ..Default::default()
+    };
+    assert_eq!(helper_abi(pinned), helper_abi(LifterConfig::default()));
+}
