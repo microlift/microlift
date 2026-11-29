@@ -92,7 +92,7 @@ pub fn analyze_jump_tables(
     let mut out = HashMap::new();
     for idx in 0..instructions.len() {
         let inst = &instructions[idx];
-        if inst.mnemonic() != Mnemonic::Jmp {
+        if inst.mnemonic() != Mnemonic::Jmp || inst.is_jmp_far_indirect() {
             continue;
         }
         if !matches!(inst.op0_kind(), OpKind::Register | OpKind::Memory) {

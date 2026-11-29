@@ -242,3 +242,10 @@ fn system_and_virtual_machine_entry_end_interpreted_batches() {
         );
     }
 }
+
+#[test]
+fn far_pointer_tables_are_not_flat_guest_addresses() {
+    let code = [0x66, 0xff, 0x2c, 0x85, 0, 0x20, 0, 0]; // jmp far [rax*4+0x2000]
+    let table = MemorySegment::new(0x2000, 0x1000u32.to_le_bytes().to_vec(), false);
+    assert!(analyze_jump_tables(&code, 0x1000, &[table]).is_empty());
+}
