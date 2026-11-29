@@ -205,15 +205,8 @@ pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
             let next_is_leader = leaders.contains(next);
             i += 1;
             if ends_block || i >= order.len() || next_is_leader {
-                // Fell into a new leader: add a fallthrough edge unless already transferred unconditionally.
-                let unconditional = matches!(
-                    terminator,
-                    ControlFlowKind::DirectBranch
-                        | ControlFlowKind::Ret
-                        | ControlFlowKind::IndirectBranch
-                        | ControlFlowKind::Invalid
-                );
-                if !ends_block && next_is_leader && !unconditional {
+                // A final fallthrough may leave the scanned region.
+                if !ends_block {
                     successors.push(*next);
                     edges.push(Edge {
                         from: start,
@@ -433,4 +426,11 @@ mod tests {
         assert!(t.calls.is_empty());
         assert!(t.branches.is_empty());
     }
+    #[test]
+    fn fallthrough_out_of_the_scanned_bytes_is_a_successor() {
+        let cfg = discover_cfg::<X86_64>(&[0x90], 0x1000);
+        assert_eq!(cfg.entry().unwrap().successors, [0x1001]);
+        assert_eq!(cfg.edges, [Edge { from: 0x1000, to: 0x1001, kind: EdgeKind::Fallthrough }]);
+    }
+
 }
