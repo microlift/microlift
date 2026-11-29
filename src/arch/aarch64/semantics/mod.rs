@@ -88,7 +88,8 @@ impl<'a> Lifter64<'a> {
             Opcode::STRB | Opcode::STURB => self.handle_str(op0, op1, Some(types::I8)),
             Opcode::STRH | Opcode::STURH => self.handle_str(op0, op1, Some(types::I16)),
             Opcode::STP | Opcode::STNP => self.handle_stp(op0, op1, op2),
-            Opcode::LDP | Opcode::LDNP => self.handle_ldp(op0, op1, op2),
+            Opcode::LDP | Opcode::LDNP => self.handle_ldp(op0, op1, op2, false),
+            Opcode::LDPSW => self.handle_ldp(op0, op1, op2, true),
             Opcode::B => self.handle_b(instr, TransferKind::DirectJump),
             Opcode::Bcc(14 | 15) | Opcode::BCcc(14 | 15) => {
                 self.handle_b(instr, TransferKind::ConditionalJump)
@@ -723,14 +724,19 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `LDP Rt, Rt2, [addr]`: load a pair from consecutive slots, original address; writeback applied once after. See [`Self::handle_stp`].
-    fn handle_ldp(&mut self, op0: Operand, op1: Operand, op2: Operand) -> crate::Result<()> {
+    fn handle_ldp(&mut self, op0: Operand, op1: Operand, op2: Operand, signed_words: bool) -> crate::Result<()> {
         let (t1, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldp", op0))?;
         let (t2, _, _) = decode_reg(op1).ok_or_else(|| Self::bad_operand("ldp", op1))?;
         let ty = size_ty(sz);
-        let elem = ty.bytes() as i32;
+        let mem_ty = if signed_words { types::I32 } else { ty };
         let (addr, wb) = self.mem_address(op2)?;
-        let v1 = self.builder.ins().load(ty, self.guest_flags, addr, 0);
-        let v2 = self.builder.ins().load(ty, self.guest_flags, addr, elem);
+        let v1 = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
+        let v2 = self.builder.ins().load(mem_ty, self.guest_flags, addr, mem_ty.bytes() as i32);
+        let (v1, v2) = if signed_words {
+            (self.builder.ins().sextend(ty, v1), self.builder.ins().sextend(ty, v2))
+        } else {
+            (v1, v2)
+        };
         self.write_reg_val(t1, false, ty, v1);
         self.write_reg_val(t2, false, ty, v2);
         self.apply_writeback(wb);

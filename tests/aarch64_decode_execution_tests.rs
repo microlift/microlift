@@ -731,3 +731,12 @@ fn signed_byte_halfword_and_word_loads_respect_x_and_w_destinations() {
     assert_eq!(out.x[2], 0xffff_fe01);
     assert_eq!(out.x[3], 0xffff_ffff_80ff_fe01);
 }
+
+#[test]
+fn signed_word_pairs_use_adjacent_words_and_sign_extend_both() {
+    let words = [-9i32, i32::MIN, 19, 23];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = words.as_ptr() as u64;
+    let out = run(&[0x6940_0820, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[2]), ((-9i64) as u64, i32::MIN as i64 as u64));
+}
