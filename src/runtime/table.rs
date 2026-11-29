@@ -54,6 +54,9 @@ impl LinkTable {
     /// silently evicting the set's oldest row (a row is a hint; watch
     /// [`CacheStats::miss_rate`](super::CacheStats::miss_rate)).
     pub fn publish(&mut self, entry: BlockLinkEntry) {
+        if entry.guest_pc == 0 {
+            return;
+        }
         let set = self.set(entry.guest_pc);
         if let Some(row) = self.rows[set.clone()]
             .iter_mut()
@@ -73,6 +76,9 @@ impl LinkTable {
 
     /// Removes the row for `pc` if its set holds one; returns whether cleared.
     pub fn retract(&mut self, pc: u64) -> bool {
+        if pc == 0 {
+            return false;
+        }
         let set = self.set(pc);
         match self.rows[set].iter_mut().find(|row| row.guest_pc == pc) {
             Some(row) => {
@@ -89,6 +95,9 @@ impl LinkTable {
     }
 
     pub fn get(&self, pc: u64) -> Option<&BlockLinkEntry> {
+        if pc == 0 {
+            return None;
+        }
         self.rows[self.set(pc)]
             .iter()
             .find(|row| row.guest_pc == pc)
@@ -207,6 +216,16 @@ mod tests {
         table.publish(row(c));
         assert_eq!(table.get(a), Some(&row(a)));
         assert_eq!(table.get(c), Some(&row(c)));
+    }
+
+    #[test]
+    fn additional_zero_pc_is_the_empty_row_sentinel() {
+        let mut table = LinkTable::new(BlockLinkConfig::new(16));
+        assert_eq!(table.get(0), None);
+        assert!(!table.retract(0));
+        table.publish(row(0));
+        assert_eq!(table.occupancy(), 0);
+        assert_eq!(table.get(0), None);
     }
 
 }
