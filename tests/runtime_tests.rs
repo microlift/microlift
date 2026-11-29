@@ -422,3 +422,18 @@ fn installing_a_return_ring_preserves_published_rows_and_detachment() {
     assert!(runtime.ctx.link_table.is_null());
     assert!(!runtime.ctx.callret_base.is_null());
 }
+
+#[test]
+fn an_owned_translation_accepts_resume_points_in_any_order() {
+    use microlift::backend::CompiledRegion;
+    use microlift::runtime::jit::JitRegion;
+    let entries = vec![0x2000, 0x1000, 0x2000];
+    let region = CompiledRegion {
+        entry: std::ptr::null(),
+        link_target: std::ptr::null(),
+        link_cells: std::ptr::null_mut(),
+    };
+    let translation = Translation::from_owned(region, 0, entries, vec![], vec![], vec![], JitRegion::owner());
+    assert!(translation.covers(0x1000));
+    assert_eq!(translation.resume_points, [0x1000, 0x2000]);
+}

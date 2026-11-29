@@ -106,12 +106,14 @@ impl Translation {
     pub fn from_owned(
         region: CompiledRegion,
         image_base: u64,
-        resume_points: Vec<u64>,
+        mut resume_points: Vec<u64>,
         covered: Vec<Range<u64>>,
         data_dependencies: Vec<Range<u64>>,
         link_sites: Vec<LinkSite>,
         owner: Arc<dyn CodeOwner>,
     ) -> Self {
+        resume_points.sort_unstable();
+        resume_points.dedup();
         Self {
             entry: region.entry,
             link_target: region.link_target,
