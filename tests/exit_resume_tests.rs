@@ -227,3 +227,13 @@ fn an_ordinary_branch_target_is_not_offered() {
     );
     assert_eq!(out.ctx.r15, 7, "no guest state touched");
 }
+
+#[test]
+fn resuming_uses_edits_to_the_public_context() {
+    // CPUID exits to the host; the resumed ADD consumes its answer.
+    let mut first = LiftTest::new(&[0x0f, 0xa2, 0x83, 0xc0, 1, 0xc3]).run();
+    assert_eq!(first.exit, ExitReason::Cpuid);
+    first.ctx.rax = 41;
+    let done = first.resume();
+    assert_eq!(done.ctx.rax, 42);
+}

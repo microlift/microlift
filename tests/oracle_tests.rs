@@ -108,3 +108,22 @@ fn identity_arena_backs_a_guest_load() {
         "guest load through the identity arena must observe the written value"
     );
 }
+
+#[test]
+fn additional_mxcsr_rounding_mode_survives_oracle_state_conversion() {
+    let mut seed = microlift::context::RegisterContext::default();
+    seed.mxcsr |= 3 << 13;
+    let mut recovered = microlift::context::RegisterContext::default();
+    CpuState::from_ctx(&seed).apply_to_ctx(&mut recovered);
+    assert_eq!(recovered.mxcsr, seed.mxcsr);
+}
+
+#[test]
+fn additional_reserved_eflags_bits_do_not_cause_an_oracle_difference() {
+    let a = CpuState::zeroed();
+    let mut b = a;
+    b.rflags = 2; // EFLAGS bit one reads as one on hardware.
+    assert!(diff_states(&a, &b, DiffOptions::default()).is_empty());
+    b.rflags |= 1; // CF is modeled and must still differ.
+    assert!(!diff_states(&a, &b, DiffOptions::default()).is_empty());
+}

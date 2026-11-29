@@ -112,3 +112,9 @@ fn code_len(bytes: &[u8], trampoline: Option<u64>, triple: &str) -> usize {
         .min()
         .expect("at least one sample")
 }
+
+#[test]
+fn the_default_stack_sentinel_follows_the_configured_trampoline() {
+    let out = LiftTest::new(&[0xc3]).exit_trampoline(Some(0x7abc)).run();
+    assert_eq!(out.exit, ExitReason::Return);
+}
