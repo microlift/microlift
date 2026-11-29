@@ -10,6 +10,7 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{MachReloc, RelocTarget};
 
 use super::{CodeObject, GotRef, GotRefKind, GotTarget, RegionMeta, RegionObject, TEXT_ALIGN};
+use crate::arch::x86_64::native_sse;
 use crate::core::srcloc::{GuestCodeMap, SourceLocMap};
 use crate::core::symbol::{DataTarget, HostSymbol};
 use crate::core::{HelperFunction, LiftedCode};
@@ -43,10 +44,15 @@ impl PicCompiler {
     /// Compiles `code`: the body at offset 0, then the entry thunk if it has one.
     pub fn compile(&self, code: LiftedCode) -> crate::Result<RegionObject> {
         crate::backend::check_region(&code, self.isa())?;
+        let mut code = code;
+        let mut bodies = native_sse::bind(&mut code, self.isa().triple().architecture, false);
         let helpers: Vec<(&'static str, Arc<CodeObject>)> = code
             .helpers
             .into_iter()
-            .map(|helper| Ok((helper.name, self.helper(helper)?)))
+            .map(|helper| {
+                let native = bodies.remove(helper.name);
+                Ok((helper.name, self.helper(helper, native)?))
+            })
             .collect::<crate::Result<_>>()?;
 
         let functions = code.imports.len() + helpers.len();
@@ -109,7 +115,11 @@ impl PicCompiler {
         })
     }
 
-    fn helper(&self, helper: HelperFunction) -> crate::Result<Arc<CodeObject>> {
+    fn helper(
+        &self,
+        helper: HelperFunction,
+        native: Option<Vec<u8>>,
+    ) -> crate::Result<Arc<CodeObject>> {
         if let Some(done) = self.lock().get(helper.name) {
             return Ok(Arc::clone(done));
         }
@@ -121,7 +131,11 @@ impl PicCompiler {
             )))
         };
         let mut object = CodeObject::default();
-        self.compile_into(&mut object, helper.func, None, &names)?;
+        if let Some(bytes) = native {
+            object.text = bytes;
+        } else {
+            self.compile_into(&mut object, helper.func, None, &names)?;
+        }
         let object = Arc::new(object);
         // Two threads may both compile a helper; the first one stored is shared.
         Ok(Arc::clone(self.lock().entry(helper.name).or_insert(object)))

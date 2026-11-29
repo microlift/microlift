@@ -6,6 +6,7 @@
 
 use crate::MicroliftError;
 use crate::arch::x86_64::context::{MXCSR_MASK, RegisterContext};
+use crate::arch::x86_64::native_sse::{Op, Shape};
 use crate::arch::x86_64::semantics::helpers::xmm_register_index;
 use crate::arch::x86_64::semantics::sse_vec::{B, PackedFpOp};
 use crate::core::GeneratedNan;
@@ -40,6 +41,17 @@ pub(super) fn fp_sqrt_x86(nan: GeneratedNan, b: &mut FunctionBuilder, x: Value) 
 /// One guest operation, including the intermediate operations in reductions.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum FpOp { Add, Sub, Mul, Div }
+
+impl FpOp {
+    fn native(self) -> Op {
+        match self {
+            Self::Add => Op::Add,
+            Self::Sub => Op::Sub,
+            Self::Mul => Op::Mul,
+            Self::Div => Op::Div,
+        }
+    }
+}
 
 /// Comparisons of an exact product or quotient with the nearest result and
 /// with the unbounded-exponent overflow and tininess limits.
@@ -1644,6 +1656,10 @@ impl<'a> Lifter<'a> {
 
     /// Arithmetic on one lane or a whole vector, including SSE3 reductions.
     pub(super) fn fp_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
+        self.with_native_fp(op.native(), a, b, |s| s.portable_arithmetic(op, a, b))
+    }
+
+    fn portable_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
         let daz = self.mxcsr_daz();
         let a = fp_input(&mut self.builder, daz, a);
         let b = fp_input(&mut self.builder, daz, b);
@@ -1706,6 +1722,59 @@ impl<'a> Lifter<'a> {
         } else {
             self.builder.ins().select(invalid, indefinite, r)
         }
+    }
+
+    fn packed_arithmetic(
+        &mut self,
+        instruction: &Instruction,
+        who: &str,
+        single: bool,
+        op: FpOp,
+    ) -> crate::Result<()> {
+        self.packed_native_fp(instruction, who, single, op.native(), |s, a, b| {
+            s.portable_arithmetic(op, a, b)
+        })
+    }
+
+    /// Keep the default split XMM layout portable, with one native packed
+    /// operation over both halves when the code generator supplies a SIMD leaf.
+    fn packed_native_fp(
+        &mut self,
+        instruction: &Instruction,
+        who: &str,
+        single: bool,
+        op: Op,
+        lane: impl Fn(&mut Self, Value, Value) -> Value,
+    ) -> crate::Result<()> {
+        let dst = self.xmm_operand_index(instruction, 0, who)?;
+        let b = self.read_xmm_src(instruction, 1)?;
+        let a = if op == Op::Sqrt {
+            b
+        } else {
+            (self.get_xmm_lo(dst), self.get_xmm_hi(dst))
+        };
+        let (lo, hi) = self.packed_native_halves(op, single, a, b, lane);
+        self.set_xmm_lo(dst, lo);
+        self.set_xmm_hi(dst, hi);
+        Ok(())
+    }
+
+    fn packed_native_halves(
+        &mut self,
+        op: Op,
+        single: bool,
+        a: (Value, Value),
+        b: (Value, Value),
+        lane: impl Fn(&mut Self, Value, Value) -> Value,
+    ) -> (Value, Value) {
+        let shape = if single { Shape::Ps } else { Shape::Pd };
+        self.with_native_fp_pair(op, shape, a, b, |s| {
+            if single {
+                (s.f32_pair_arith(a.0, b.0, &lane), s.f32_pair_arith(a.1, b.1, &lane))
+            } else {
+                (s.f64_bits_arith(a.0, b.0, &lane), s.f64_bits_arith(a.1, b.1, &lane))
+            }
+        })
     }
 
     /// Apply `op` to two `f64` raw `I64` bit patterns, returning the result's bits.
@@ -1792,62 +1861,36 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// Shared SSE3 horizontal double ops (`HADDPD`/`HSUBPD`): dst's two lanes combine into the low lane, src's into the high.
-    /// Both operands are read before either result is written (`haddpd xmm0, xmm0`).
-    fn horizontal_double_arith(
+    /// Gather the even and odd elements before completing all horizontal lane
+    /// pairs with one packed add/sub. The source may alias the destination.
+    fn horizontal_fp_arithmetic(
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
+        single: bool,
+        op: FpOp,
     ) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
-        let dst_lo = self.get_xmm_lo(dst_idx);
-        let dst_hi = self.get_xmm_hi(dst_idx);
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-
-        let res_lo = self.f64_bits_arith(dst_lo, dst_hi, &op);
-        let res_hi = self.f64_bits_arith(src_lo, src_hi, &op);
-
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
+        let dst = self.xmm_operand_index(instruction, 0, who)?;
+        let a = (self.get_xmm_lo(dst), self.get_xmm_hi(dst));
+        let b = self.read_xmm_src(instruction, 1)?;
+        let (even, odd) = if single {
+            let deinterleave = |s: &mut Self, (lo, hi)| {
+                let (x0, x1) = s.split_dwords(lo);
+                let (x2, x3) = s.split_dwords(hi);
+                (s.join_dwords(x0, x2), s.join_dwords(x1, x3))
+            };
+            let (ae, ao) = deinterleave(self, a);
+            let (be, bo) = deinterleave(self, b);
+            ((ae, be), (ao, bo))
+        } else {
+            ((a.0, b.0), (a.1, b.1))
+        };
+        let (lo, hi) = self.packed_native_halves(op.native(), single, even, odd, |s, a, b| {
+            s.portable_arithmetic(op, a, b)
+        });
+        self.set_xmm_lo(dst, lo);
+        self.set_xmm_hi(dst, hi);
         Ok(())
-    }
-
-    /// Shared SSE3 horizontal single ops (`HADDPS`/`HSUBPS`): each 64-bit half gives one lane; dst's halves fill the low half, src's the high.
-    fn horizontal_single_arith(
-        &mut self,
-        instruction: &Instruction,
-        who: &str,
-        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
-    ) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
-        let dst_lo = self.get_xmm_lo(dst_idx);
-        let dst_hi = self.get_xmm_hi(dst_idx);
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-
-        let r0 = self.f32_pair_horizontal(dst_lo, &op);
-        let r1 = self.f32_pair_horizontal(dst_hi, &op);
-        let r2 = self.f32_pair_horizontal(src_lo, &op);
-        let r3 = self.f32_pair_horizontal(src_hi, &op);
-
-        let res_lo = self.join_dwords(r0, r1);
-        let res_hi = self.join_dwords(r2, r3);
-
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
-        Ok(())
-    }
-
-    /// Apply `op` to the two packed `f32` lanes of a 64-bit half, returning the single 32-bit result's bits.
-    fn f32_pair_horizontal(
-        &mut self,
-        bits: Value,
-        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
-    ) -> Value {
-        let lane0 = self.builder.ins().ireduce(types::I32, bits);
-        let lane1_64 = self.builder.ins().ushr_imm_u(bits, 32);
-        let lane1 = self.builder.ins().ireduce(types::I32, lane1_64);
-        self.f32_bits_arith(lane0, lane1, op)
     }
 
     /// Two 32-bit values as one 64-bit half, `lo` in bits [31:0].
@@ -1936,7 +1979,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "haddpd", false, false)? {
             return Ok(());
         }
-        self.horizontal_double_arith(instruction, "haddpd", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
+        self.horizontal_fp_arithmetic(instruction, "haddpd", false, FpOp::Add)
     }
 
     /// HSUBPD - horizontal subtract: `dst[0] - dst[1]`, then `src[0] - src[1]`.
@@ -1944,7 +1987,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "hsubpd", false, true)? {
             return Ok(());
         }
-        self.horizontal_double_arith(instruction, "hsubpd", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
+        self.horizontal_fp_arithmetic(instruction, "hsubpd", false, FpOp::Sub)
     }
 
     /// HADDPS - horizontal add of adjacent single-precision lane pairs.
@@ -1952,7 +1995,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "haddps", true, false)? {
             return Ok(());
         }
-        self.horizontal_single_arith(instruction, "haddps", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
+        self.horizontal_fp_arithmetic(instruction, "haddps", true, FpOp::Add)
     }
 
     /// HSUBPS - horizontal subtract of adjacent single-precision lane pairs.
@@ -1960,7 +2003,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "hsubps", true, true)? {
             return Ok(());
         }
-        self.horizontal_single_arith(instruction, "hsubps", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
+        self.horizontal_fp_arithmetic(instruction, "hsubps", true, FpOp::Sub)
     }
 
     /// ADDSUBPS - subtract in the even single lanes, add in the odd: `dst[2i] -= src[2i]`, `dst[2i+1] += src[2i+1]`.
@@ -2091,7 +2134,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "addpd", false, PackedFpOp::Add)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "addpd", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
+        self.packed_arithmetic(instruction, "addpd", false, FpOp::Add)
     }
 
     /// SUBPD - packed double-precision subtract of both 64-bit lanes.
@@ -2099,7 +2142,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "subpd", false, PackedFpOp::Sub)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "subpd", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
+        self.packed_arithmetic(instruction, "subpd", false, FpOp::Sub)
     }
 
     /// ADDSS - scalar single-precision add of the low 32 bits; bits[127:32] of
@@ -2131,7 +2174,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "mulps", true, PackedFpOp::Mul)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "mulps", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
+        self.packed_arithmetic(instruction, "mulps", true, FpOp::Mul)
     }
 
     fn signed_to_float_bits(&mut self, src: Value, float: Type, rc: Value) -> Value {
@@ -2753,7 +2796,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "mulpd", false, PackedFpOp::Mul)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "mulpd", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
+        self.packed_arithmetic(instruction, "mulpd", false, FpOp::Mul)
     }
 
     /// DIVPD - packed double-precision divide of both 64-bit lanes.
@@ -2761,7 +2804,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "divpd", false, PackedFpOp::Div)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "divpd", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
+        self.packed_arithmetic(instruction, "divpd", false, FpOp::Div)
     }
 
     /// ADDPS - packed single-precision add of all four 32-bit lanes.
@@ -2769,7 +2812,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "addps", true, PackedFpOp::Add)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "addps", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
+        self.packed_arithmetic(instruction, "addps", true, FpOp::Add)
     }
 
     /// SUBPS - packed single-precision subtract of all four 32-bit lanes.
@@ -2777,7 +2820,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "subps", true, PackedFpOp::Sub)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "subps", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
+        self.packed_arithmetic(instruction, "subps", true, FpOp::Sub)
     }
 
     /// DIVPS - packed single-precision divide of all four 32-bit lanes.
@@ -2785,7 +2828,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "divps", true, PackedFpOp::Div)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "divps", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
+        self.packed_arithmetic(instruction, "divps", true, FpOp::Div)
     }
 
     /// MINSS / MINSD / MINPS / MINPD, MAXSS / MAXSD / MAXPS / MAXPD.
@@ -2929,6 +2972,13 @@ impl<'a> Lifter<'a> {
         self.builder.ins().bitcast(ty, MemFlagsData::new(), corrected)
     }
 
+    fn portable_sqrt_scalar(&mut self, x: Value) -> Value {
+        let x = self.fp_operand(x);
+        let nan = self.generated_nan();
+        let nearest = fp_sqrt_x86(nan, &mut self.builder, x);
+        self.round_sqrt(x, nearest)
+    }
+
     /// SQRTSD - scalar double-precision square root of the *source*; only the destination's low lane is written (bits[127:64] preserved).
     pub(super) fn handle_sqrtsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtsd")?;
@@ -2937,10 +2987,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let x = self.fp_operand(x);
-        let nan = self.generated_nan();
-        let nearest = fp_sqrt_x86(nan, &mut self.builder, x);
-        let r = self.round_sqrt(x, nearest);
+        let r = self.with_native_fp(Op::Sqrt, x, x, |s| s.portable_sqrt_scalar(x));
         let bits = self
             .builder
             .ins()
@@ -2958,10 +3005,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let x = self.fp_operand(x);
-        let nan = self.generated_nan();
-        let nearest = fp_sqrt_x86(nan, &mut self.builder, x);
-        let r = self.round_sqrt(x, nearest);
+        let r = self.with_native_fp(Op::Sqrt, x, x, |s| s.portable_sqrt_scalar(x));
         let bits = self
             .builder
             .ins()
@@ -2976,21 +3020,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "sqrtpd", false, PackedFpOp::Sqrt)? {
             return Ok(());
         }
-        let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtpd")?;
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        // Unary op as a binary one ignoring its second argument.
-        let nan = self.generated_nan();
-        let daz = self.mxcsr_daz();
-        let sqrt = move |s: &mut Lifter<'a>, x: Value, _y: Value| {
-            let x = fp_input(&mut s.builder, daz, x);
-            let nearest = fp_sqrt_x86(nan, &mut s.builder, x);
-            s.round_sqrt(x, nearest)
-        };
-        let res_lo = self.f64_bits_arith(src_lo, src_lo, &sqrt);
-        let res_hi = self.f64_bits_arith(src_hi, src_hi, &sqrt);
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
-        Ok(())
+        self.packed_native_fp(instruction, "sqrtpd", false, Op::Sqrt, |s, _, b| s.portable_sqrt_scalar(b))
     }
 
     /// SQRTPS - packed single-precision square root of all four lanes of the
@@ -2999,20 +3029,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "sqrtps", true, PackedFpOp::Sqrt)? {
             return Ok(());
         }
-        let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtps")?;
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let nan = self.generated_nan();
-        let daz = self.mxcsr_daz();
-        let sqrt = move |s: &mut Lifter<'a>, x: Value, _y: Value| {
-            let x = fp_input(&mut s.builder, daz, x);
-            let nearest = fp_sqrt_x86(nan, &mut s.builder, x);
-            s.round_sqrt(x, nearest)
-        };
-        let res_lo = self.f32_pair_arith(src_lo, src_lo, &sqrt);
-        let res_hi = self.f32_pair_arith(src_hi, src_hi, &sqrt);
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
-        Ok(())
+        self.packed_native_fp(instruction, "sqrtps", true, Op::Sqrt, |s, _, b| s.portable_sqrt_scalar(b))
     }
 
     pub(super) fn round_fp(&mut self, mode: RoundMode, daz: Value, x: Value, suppress: bool) -> Value {

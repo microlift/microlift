@@ -6,6 +6,7 @@ pub mod context;
 pub mod decode;
 pub mod flag_effects;
 pub mod jumptable;
+pub(crate) mod native_sse;
 pub mod pin;
 pub mod regs;
 pub mod semantics;

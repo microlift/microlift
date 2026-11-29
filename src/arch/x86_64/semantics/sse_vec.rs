@@ -5,6 +5,7 @@
 //! [`Lifter::vec_shuffle`] is the key primitive: most shuffles/unpacks are a lift-time constant permutation of two inputs.
 
 use super::sse::{FpOp, F32_INDEFINITE, F64_INDEFINITE};
+use crate::arch::x86_64::native_sse::Op;
 use crate::core::GeneratedNan;
 use crate::lifter::Lifter;
 use cranelift::codegen::ir::ConstantData;
@@ -42,7 +43,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// [`Optimization::UnsafeImpreciseNaN`](crate::core::optimize::Optimization::UnsafeImpreciseNaN)
-    pub(super) fn generated_nan(&self) -> GeneratedNan {
+    pub(in crate::arch::x86_64) fn generated_nan(&self) -> GeneratedNan {
         if self
             .config
             .optimizations
@@ -247,18 +248,18 @@ impl<'a> Lifter<'a> {
             PackedFpOp::Sub => self.fp_arithmetic(FpOp::Sub, a, b),
             PackedFpOp::Mul => self.fp_arithmetic(FpOp::Mul, a, b),
             PackedFpOp::Div => self.fp_arithmetic(FpOp::Div, a, b),
-            PackedFpOp::Sqrt => {
-                let b = self.fp_operand(b);
-                let nearest = self.vec_fp_sqrt_x86(b);
+            PackedFpOp::Sqrt => self.with_native_fp(Op::Sqrt, b, b, |s| {
+                let b = s.fp_operand(b);
+                let nearest = s.vec_fp_sqrt_x86(b);
                 let mut result = nearest;
                 for i in 0..fty.lane_count() as u8 {
-                    let x = self.builder.ins().extractlane(b, i);
-                    let r = self.builder.ins().extractlane(nearest, i);
-                    let rounded = self.round_sqrt(x, r);
-                    result = self.builder.ins().insertlane(result, rounded, i);
+                    let x = s.builder.ins().extractlane(b, i);
+                    let r = s.builder.ins().extractlane(nearest, i);
+                    let rounded = s.round_sqrt(x, r);
+                    result = s.builder.ins().insertlane(result, rounded, i);
                 }
                 result
-            }
+            }),
             PackedFpOp::Min | PackedFpOp::Max => {
                 let daz = self.mxcsr_daz();
                 let a = super::sse::fp_input(&mut self.builder, daz, a);

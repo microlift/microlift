@@ -112,6 +112,8 @@ impl LifterConfig {
             live_immediates,
         } = self;
         let mut hasher = StableHasher::new();
+        // Old images performed SSE arithmetic in the ambient host floating-point state.
+        hasher.str("native-sse-v1");
         address_mode.hash(&mut hasher);
         interpreter_fallback.hash(&mut hasher);
         resumption.hash(&mut hasher);

@@ -91,7 +91,7 @@ Optimizations are held to the same standard. A target specialization may not cha
 
 * Flags are SSA. Dead flag math is removed by Cranelift in optimization phases, which is why emitted IR looks far messier than the source assembly and compiles into much cleaner machine code. When reading IR, it helps to run Cranelift's optimization passes first.
 * Register-context load/store is removed by the lifter's own optimizations (`lazy_register_sync`, on by default) and at `opt_level = speed` or above, by per-field alias regions Cranelift's egraph can see through.
-* Vectors. With `use_vector_xmm`, XMM state is native `I64X2` and SSE instructions become Cranelift vector ops. x86 NaN behavior is still emulated for exactness, which costs extra compares on hosts with different NaN rules.
+* Vectors. With `use_vector_xmm`, XMM state is stored as `I64X2`. Microlift’s JIT and artifact backends lower SSE add, subtract, multiply, divide and square root to native SSE on x86-64 and scalar FP or packed NEON on little-endian AArch64. Both XMM layouts use the guest MXCSR and restore the caller’s floating-point environment. Standalone Cranelift IR, caller-edited IR and other output architectures retain the portable arithmetic path.
 * Linking. Block linking is the biggest optimization: it lets lifted code resolve its own successors instead of returning to a dispatch loop, which can achieve performance improvements of ~20x depending on the guest.
 
 ## Execution modes

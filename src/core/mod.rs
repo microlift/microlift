@@ -3329,6 +3329,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         edges::split_argument_edges(self.builder.func);
         self.finalize_helper_indices();
         self.finalize_data_indices();
+        crate::arch::x86_64::native_sse::seal(self.builder.func);
         Ok(())
     }
 }

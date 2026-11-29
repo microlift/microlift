@@ -1,16 +1,18 @@
+mod raw;
+
 use crate::Result;
+use crate::arch::x86_64::native_sse;
 use crate::core::link::{BlockLinkEntry, CELL_SYMBOL, ENTRY_SIZE};
 use crate::core::srcloc::{GuestCodeMap, SourceLocMap};
 use crate::core::symbol::{DataImport, DataTarget, HostImport};
 use crate::core::{DataObject, HelperFunction, LiftedCode};
 use cranelift::prelude::*;
-use cranelift_codegen::ir::{Function, Opcode};
+use cranelift_codegen::ir::{ExternalName, Function, GlobalValueData, Opcode};
 use cranelift_codegen::settings::Configurable;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use cranelift_native::builder as native_builder;
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use object::{Object, ObjectSection};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use target_lexicon::{Architecture, Triple};
@@ -30,7 +32,7 @@ fn object_data_name(import: &DataImport) -> String {
 }
 
 /// A declared-but-uncompiled helper ([`declare_externals`] / [`define_helpers`]).
-type PendingHelper = (cranelift_module::FuncId, Function);
+type PendingHelper = (cranelift_module::FuncId, HelperFunction);
 
 /// Declares the namespace-0 externals (imports `0..n`, then helpers) before the lifted function,
 /// so `FuncId(i) == i`. Helper bodies are compiled later by [`define_helpers`].
@@ -61,7 +63,7 @@ fn declare_externals<M: Module>(
             let id = module
                 .declare_function(helper.name, Linkage::Local, &helper.func.signature)
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
-            Ok((id, helper.func))
+            Ok((id, helper))
         })
         .collect()
 }
@@ -103,7 +105,20 @@ pub(crate) fn check_region(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Resul
     let functions = code.imports.len() + code.helpers.len();
     let data =
         !code.link_sites.is_empty() as usize + code.data_objects.len() + code.data_imports.len();
-    for name in code.func.params.user_named_funcs().values() {
+    for (reference, name) in code.func.params.user_named_funcs().iter() {
+        if native_sse::is_metadata(name) {
+            // Only unreferenced names are metadata. Reject an actual call or address in this namespace.
+            let symbol = ExternalName::user(reference);
+            if !code.func.dfg.ext_funcs.values().any(|f| f.name == symbol)
+                && !code
+                    .func
+                    .global_values
+                    .values()
+                    .any(|v| matches!(v, GlobalValueData::Symbol { name, .. } if name == &symbol))
+            {
+                continue;
+            }
+        }
         let declared = match name.namespace {
             0 => functions,
             1 => data,
@@ -127,9 +142,19 @@ fn guest_code_map(ctx: &cranelift_codegen::Context, source_map: SourceLocMap) ->
         .unwrap_or_default()
 }
 
-fn define_helpers<M: Module>(module: &mut M, pending: Vec<PendingHelper>) -> Result<()> {
-    for (id, func) in pending {
-        let mut ctx = cranelift_codegen::Context::for_function(func);
+fn define_helpers<M: Module>(
+    module: &mut M,
+    pending: Vec<PendingHelper>,
+    bodies: native_sse::Bodies,
+) -> Result<()> {
+    for (id, helper) in pending {
+        if let Some(bytes) = bodies.get(helper.name) {
+            module
+                .define_function_bytes(id, 16, bytes, &[])
+                .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
+            continue;
+        }
+        let mut ctx = cranelift_codegen::Context::for_function(helper.func);
         module
             .define_function(id, &mut ctx)
             .map_err(|e| crate::MicroliftError::CraneliftError(format!("{e:?}")))?;
@@ -400,6 +425,8 @@ impl CraneliftBackend {
         code: LiftedCode,
     ) -> Result<(CompiledRegion, GuestCodeMap)> {
         check_region(&code, self.isa())?;
+        let mut code = code;
+        let bodies = native_sse::bind(&mut code, self.isa().triple().architecture, true);
         let source_map = code.source_map;
         let (function_names, data_names) = self.resolve_imports(&code);
         // First, so it is `DataId(0)` (`ExternalName::user(1, 0)`).
@@ -419,7 +446,7 @@ impl CraneliftBackend {
         // Read inside `define_region`, before the owning context is recycled.
         let (ids, map) = define_region(&mut self.module, code.func, code.entry_thunk, source_map)?;
 
-        define_helpers(&mut self.module, pending)?;
+        define_helpers(&mut self.module, pending, bodies)?;
         self.module
             .finalize_definitions()
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
@@ -563,9 +590,11 @@ impl ArtifactBackend {
         flags: Option<settings::Flags>,
         isa_settings: &[(&str, &str)],
     ) -> Result<(Vec<u8>, GuestCodeMap)> {
-        let source_map = code.source_map;
         let isa = Self::isa_for_region(triple, flags, isa_settings, has_tail_call(&code.func))?;
         check_region(&code, isa.as_ref())?;
+        let mut code = code;
+        let bodies = native_sse::bind(&mut code, isa.triple().architecture, true);
+        let source_map = code.source_map;
         let obj_builder =
             ObjectBuilder::new(isa, "lifted", cranelift_module::default_libcall_names())
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
@@ -584,7 +613,7 @@ impl ArtifactBackend {
 
         let (_id, map) = define_region(&mut module, code.func, code.entry_thunk, source_map)?;
 
-        define_helpers(&mut module, pending)?;
+        define_helpers(&mut module, pending, bodies)?;
 
         let product = module.finish();
         let bytes = product
@@ -611,8 +640,9 @@ impl ArtifactBackend {
 
     /// [`compile_to_raw`](Self::compile_to_raw) for a [`LiftedCode`].
     ///
-    /// Raw extraction drops the symbol table and all non-code (data tables, their relocations);
-    /// prefer [`compile_lifted_to_object`](Self::compile_lifted_to_object) with helpers or data.
+    /// Raw extraction binds native SSE helper calls inside the text section. It drops the
+    /// symbol table and non-code data. Use [`compile_lifted_to_object`](Self::compile_lifted_to_object)
+    /// for regions that depend on other helpers or data.
     pub fn compile_lifted_to_raw(
         code: LiftedCode,
         triple: Option<&str>,
@@ -632,18 +662,7 @@ impl ArtifactBackend {
         let obj = object::File::parse(&*obj_bytes)
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
 
-        let section = obj
-            .sections()
-            .find(|s| s.kind() == object::SectionKind::Text)
-            .ok_or_else(|| {
-                crate::MicroliftError::CraneliftError("failed to find text section".into())
-            })?;
-
-        let bytes = section
-            .data()
-            .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
-
-        Ok((bytes.to_vec(), map))
+        Ok((raw::text(&obj)?, map))
     }
 
     /// A Capstone engine for `triple` (host when `None`).

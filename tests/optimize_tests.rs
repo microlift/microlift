@@ -62,20 +62,20 @@ fn code_len(bytes: &[u8], optimizations: Optimizations, triple: &str) -> usize {
 /// Size check: an implementation ignoring the optimization would pass the tests above.
 #[test]
 fn unsafe_imprecise_nan_sheds_the_fixup() {
-    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        for (name, bytes) in [("mulss", MULSS), ("mulps", MULPS), ("sqrtss", SQRTSS)] {
-            let off = code_len(bytes, Optimizations::none(), triple);
-            let on = code_len(
-                bytes,
-                Optimizations::none().with(Optimization::UnsafeImpreciseNaN),
-                triple,
-            );
-            assert!(
-                on < off,
-                "{name} on {triple}: UnsafeImpreciseNaN ({on} bytes) should be smaller \
-                 than disabled ({off} bytes)"
-            );
-        }
+    // Native x86 already generates the exact indefinite under both policies.
+    let triple = "aarch64-unknown-linux-gnu";
+    for (name, bytes) in [("mulss", MULSS), ("mulps", MULPS), ("sqrtss", SQRTSS)] {
+        let off = code_len(bytes, Optimizations::none(), triple);
+        let on = code_len(
+            bytes,
+            Optimizations::none().with(Optimization::UnsafeImpreciseNaN),
+            triple,
+        );
+        assert!(
+            on < off,
+            "{name} on {triple}: UnsafeImpreciseNaN ({on} bytes) should be smaller \
+             than disabled ({off} bytes)"
+        );
     }
 }
 
