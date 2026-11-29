@@ -94,8 +94,11 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
          Opcode::CMLE | Opcode::CMLT | Opcode::CMTST,
          [Operand::SIMDRegisterElements(SIMDSizeCode::D, _, SIMDSizeCode::D), ..]) => false,
         (Opcode::FCMLA, [_, _, Operand::SIMDRegisterElementsLane(..), _]) => {
-            // A 64-bit vector of halves has only two complex pairs.
-            word & (1 << 30) != 0 || word & (1 << 11) == 0
+            if (word >> 22) & 3 == 2 {
+                word & (1 << 21) == 0 // S elements use H alone for the pair index.
+            } else {
+                word & (1 << 30) != 0 || word & (1 << 11) == 0
+            }
         }
         (Opcode::URECPE | Opcode::URSQRTE, _) => word & (1 << 22) == 0,
         (Opcode::FMAXV | Opcode::FMINV | Opcode::FMAXNMV | Opcode::FMINNMV, _) => {

@@ -652,3 +652,14 @@ fn rcpc_loads_require_the_fixed_source_field() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn indexed_single_precision_fcmla_reserves_the_low_selector() {
+    for (bad, good) in [
+        (0x6fa0_182a, 0x6f80_182a), // fcmla v10.4s, v1.4s, v0.s[1], #0
+        (0x6fa0_71d9, 0x6f80_71d9), // fcmla v25.4s, v14.4s, v0.s[0], #270
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
