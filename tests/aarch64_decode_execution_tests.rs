@@ -169,3 +169,16 @@ fn indexed_fp16_widening_multiplies_decode_the_source_half() {
         ));
     }
 }
+
+#[test]
+fn fixed_point_gpr_conversions_validate_scale_and_rounding() {
+    for (bad, good) in [
+        (0x1e18_7c20, 0x1e18_8020), // FCVTZS W: 33 versus 32 fractional bits
+        (0x1e02_7c20, 0x1e02_8020), // SCVTF W: 33 versus 32 fractional bits
+        (0x9e10_8020, 0x9e18_8020), // FCVTZS X: invalid rounding mode
+        (0x9e0a_8020, 0x9e02_8020), // SCVTF X: invalid rounding mode
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

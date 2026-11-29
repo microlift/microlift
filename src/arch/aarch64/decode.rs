@@ -18,6 +18,13 @@ pub struct A64Instr {
 // yaxpeax 0.4 accepts reserved shift encodings for these scalar instruction classes.
 fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     use Operand::{ImmShift, RegShift, Register, RegisterOrSP};
+    // Scalar fixed-point conversions allow 1..=register_bits fractional bits.
+    if word & 0x7f20_0000 == 0x1e00_0000 {
+        let rmode = (word >> 19) & 3;
+        if !matches!(rmode, 0 | 3) || (word >> 31 == 0 && word & (1 << 15) == 0) {
+            return false;
+        }
+    }
     // Advanced SIMD structure transfers have bit 31 fixed to zero; multiple
     // structures also reserve bit 21 (single structures use it as R).
     if word & 0x3e00_0000 == 0x0c00_0000
