@@ -1213,3 +1213,8 @@ fn a_relocation_inside_a_wider_load_invalidates_its_value() {
     vsa.analyze(&instructions);
     assert_eq!(vsa.indirect_targets(&instructions[0]), None);
 }
+
+#[test]
+fn high_half_targets_sort_after_low_addresses() {
+    assert_eq!(make_multiple(&[-1, 0, i64::MIN, 7]).targets(), [0, 7, 1 << 63, u64::MAX]);
+}

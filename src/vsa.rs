@@ -256,7 +256,7 @@ impl ValueSet {
     pub fn targets(&self) -> Vec<u64> {
         match self {
             ValueSet::Constant(c) => vec![*c as u64],
-            ValueSet::Multiple(s) => s.iter().map(|&v| v as u64).collect(),
+            ValueSet::Multiple(s) => s.range(0..).chain(s.range(..0)).map(|&v| v as u64).collect(),
             _ => vec![],
         }
     }
