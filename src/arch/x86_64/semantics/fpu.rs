@@ -491,7 +491,7 @@ impl<'a> Lifter<'a> {
 
     /// Convert a raw 80-bit value to `i64`: `truncate` rounds toward zero (`FISTTP`), otherwise use the x87 rounding control.
     /// Out-of-range saturates to the integer indefinite (`0x8000_0000_0000_0000`).
-    fn f80_to_i64(&mut self, mant: Value, se: Value, truncate: bool) -> (Value, Value) {
+    fn f80_to_i64(&mut self, mant: Value, se: Value, truncate: bool) -> (Value, Value, Value, Value) {
         let sign_sh = self.builder.ins().ushr_imm_u(se, 15);
         let sign = self.builder.ins().band_imm_u(sign_sh, 1);
         let exp80 = self.builder.ins().band_imm_u(se, 0x7FFF);
@@ -508,15 +508,15 @@ impl<'a> Lifter<'a> {
         let trunc_mag = self.builder.ins().select(below_one, zero, shifted);
         let is_neg = self.builder.ins().icmp_imm_s(IntCC::NotEqual, sign, 0);
 
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let unit = self.builder.ins().ishl(one, shift);
+        let mask = self.builder.ins().iadd_imm_s(unit, -1);
+        let rem = self.builder.ins().band(mant, mask);
+        let rem = self.builder.ins().select(below_one, mant, rem);
+        let fractional = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
         let mag = if truncate {
             trunc_mag
         } else {
-            let one = self.builder.ins().iconst(types::I64, 1);
-            let unit = self.builder.ins().ishl(one, shift);
-            let mask = self.builder.ins().iadd_imm_s(unit, -1);
-            let rem = self.builder.ins().band(mant, mask);
-            let rem = self.builder.ins().select(below_one, mant, rem);
-
             let sh = self.builder.ins().iadd_imm_s(shift, -1);
             let half = self.builder.ins().ishl(one, sh);
             let gt = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rem, half);
@@ -529,7 +529,6 @@ impl<'a> Lifter<'a> {
             let nearest = self.builder.ins().band(can_round, nearest);
 
             let (use_nearest, away) = self.fpu_rounding(is_neg);
-            let fractional = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
             let directed = self.builder.ins().band(away, fractional);
             let round_up = self.builder.ins().select(use_nearest, nearest, directed);
             let inc = self.builder.ins().uextend(types::I64, round_up);
@@ -552,7 +551,8 @@ impl<'a> Lifter<'a> {
         let no_integer_bit = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
         let invalid = self.builder.ins().band(nonzero_exp, no_integer_bit);
         let overflow = self.builder.ins().bor(overflow, invalid);
-        (signed, overflow)
+        let increased = self.builder.ins().icmp(IntCC::NotEqual, mag, trunc_mag);
+        (signed, overflow, fractional, increased)
     }
 
     /// Load a floating-point memory operand (`m32`/`m64`/`m80`) as a raw 80-bit pair; exact.
@@ -749,7 +749,7 @@ impl<'a> Lifter<'a> {
         truncate: bool,
     ) -> crate::Result<()> {
         let (mant, se) = self.fpu_read_st_raw(0);
-        let (int64, invalid) = self.f80_to_i64(mant, se, truncate);
+        let (int64, invalid, fractional, increased) = self.f80_to_i64(mant, se, truncate);
 
         let ptr = self.get_mem_ptr(instruction, 0)?;
         let ty = match instruction.memory_size() {
@@ -774,6 +774,15 @@ impl<'a> Lifter<'a> {
         let invalid = self.builder.ins().bor(invalid, empty);
         let blocked_invalid = self.fpu_exception(invalid, 1);
         let blocked = self.builder.ins().bor(blocked_stack, blocked_invalid);
+        let inexact = self.builder.ins().band_not(fractional, invalid);
+        self.fpu_exception(inexact, 1 << 5);
+        let rounded_up = self.builder.ins().band(inexact, increased);
+        let ctx = self.fpu_ctx_ptr();
+        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, sw_off);
+        let up = self.builder.ins().bor_imm_u(sw, SW_C1);
+        let sw = self.builder.ins().select(rounded_up, up, sw);
+        self.ctx_store(sw, ctx, sw_off);
         let done = self.fpu_begin_result(blocked);
         let indefinite = self.builder.ins().iconst(ty, (-1i64) << (ty.bits() - 1));
         let result = self.builder.ins().select(invalid, indefinite, value);

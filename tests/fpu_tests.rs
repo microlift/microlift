@@ -1496,3 +1496,24 @@ fn invalid_integer_stores_respect_masks_and_accept_the_signed_endpoint() {
         }
     }
 }
+
+#[test]
+fn inexact_integer_stores_publish_rounding_direction_even_with_precision_unmasked() {
+    for rc in 0..4 {
+        for mask in [0u16, 0x20] {
+            let mut dst = 0i32;
+            let mut ctx = stack_context(1, true);
+            ctx.fpu_cw = (ctx.fpu_cw & !0xc20) | rc << 10 | mask;
+            ctx.fpr[0] = [0xc000_0000_0000_0000, 0x3fff];
+            ctx.rax = (&mut dst as *mut i32) as u64;
+            let out = run_test(&[0xdb, 0x18, 0xc3], ctx);
+            let up = rc == 0 || rc == 2;
+            assert_eq!(out.fpu_top, 1);
+            assert_eq!(dst, if up { 2 } else { 1 });
+            assert_eq!(
+                out.fpu_sw & 0x82a0,
+                0x20 | if up { 0x200 } else { 0 } | if mask == 0 { 0x8080 } else { 0 }
+            );
+        }
+    }
+}
