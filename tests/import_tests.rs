@@ -641,3 +641,17 @@ fn rip_relative_tail_thunk_uses_the_registered_pointer_slot() {
     assert_eq!(lifted.imports.len(), 1);
     assert!(lifted.func.display().to_string().lines().any(|line| line.contains("call fn")));
 }
+
+#[test]
+fn a_fast_import_cannot_pass_or_return_the_internal_xmm_scratch_slot() {
+    use microlift::{arch::x86_64::X86_64, core::lift_to_code};
+    unsafe extern "C" fn identity(v: f64) -> f64 { v }
+    for bad_return in [false, true] {
+        let mut abi = CallAbi::sysv_amd64();
+        if bad_return { abi.fp_ret_reg = 16; } else { abi.fp_arg_regs[0] = 16; }
+        let mut config = LifterConfig::default();
+        config.register_fast_import(IMPORT_VA, DynamicSymbol::new("identity", trampoline_func!(identity, _)), abi);
+        let bytes = call_bytes(IMPORT_VA, LIFT_BASE + 5);
+        assert!(lift_to_code::<X86_64>(&bytes, LIFT_BASE, config).is_err());
+    }
+}

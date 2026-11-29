@@ -494,6 +494,9 @@ impl<'a> Lifter<'a> {
                 self.narrow_to(cl_ty, val)
             }
             ArgLocation::FpReg(idx) => {
+                if idx >= 16 {
+                    return Err(MicroliftError::UnsupportedRegister(format!("XMM{idx} for {ty:?}")));
+                }
                 // XMM lo (I64) -> narrow for F32 -> bitcast to the float type.
                 let lo = self.get_xmm_lo(idx);
                 let bits = if cl_ty == types::F32 {
@@ -528,6 +531,9 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<()> {
         match loc {
             ArgLocation::FpReg(idx) => {
+                if idx >= 16 {
+                    return Err(MicroliftError::UnsupportedRegister(format!("XMM{idx} for {ty:?}")));
+                }
                 // Float -> raw bits in the vector register's low half; the high half is cleared.
                 let bits = if ty == FunctionArgumentType::SinglePrecisionFp {
                     let i32_val =
