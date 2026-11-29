@@ -749,3 +749,13 @@ fn prefetch_hints_have_no_guest_register_or_flag_effect() {
     let out = run(&[0xf980_0020, 0xf890_0020, 0xd65f_03c0], ctx);
     assert_eq!((out.x[1], out.c), (0, 1));
 }
+
+#[test]
+fn privileged_calls_and_debug_state_changes_terminate_guest_blocks() {
+    use microlift::arch::{ControlFlowKind, aarch64::decode::control_flow};
+    for word in [0xd400_0022u32, 0xd400_0023, 0xd4a0_0021, 0xd4a0_0022, 0xd4a0_0023] {
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(inst.valid);
+        assert_eq!(control_flow(&inst).kind, ControlFlowKind::Invalid);
+    }
+}

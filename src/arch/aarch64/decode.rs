@@ -371,7 +371,8 @@ pub fn control_flow(i: &A64Instr) -> ControlFlow {
         Opcode::ERET | Opcode::ERETAA | Opcode::ERETAB | Opcode::DRPS => {
             ControlFlow::indirect_branch()
         }
-        Opcode::BRK | Opcode::HLT | Opcode::Invalid => ControlFlow::invalid(),
+        Opcode::BRK | Opcode::HLT | Opcode::DCPS1 | Opcode::DCPS2 | Opcode::DCPS3 |
+        Opcode::HVC | Opcode::SMC | Opcode::Invalid => ControlFlow::invalid(),
         _ => ControlFlow::fallthrough(),
     }
 }
