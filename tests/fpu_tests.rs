@@ -1142,3 +1142,24 @@ fn adding_and_subtracting_across_the_extended_normal_boundary() {
         assert_eq!(run_test(&[0xd8, 0xc1, 0xc3], ctx).fpr[0], expected);
     }
 }
+
+#[test]
+fn products_and_quotients_round_gradually_into_extended_subnormals() {
+    let bit = 1 << 63;
+    for (a, expected) in [
+        ([bit, 1], [bit >> 1, 0]),
+        ([1, 0], [0, 0]),
+        ([3, 0x8000], [2, 0x8000]),
+        ([5, 0], [2, 0]),
+        ([bit + 1, 1], [bit >> 1, 0]),
+        ([u64::MAX, 1], [bit, 1]),
+    ] {
+        for (op, exponent) in [(0xc9, 0x3ffe), (0xf1, 0x4000)] {
+            let mut ctx = RegisterContext::default();
+            ctx.fpu_tag = 3;
+            ctx.fpr[0] = a;
+            ctx.fpr[1] = [bit, exponent];
+            assert_eq!(run_test(&[0xd8, op, 0xc3], ctx).fpr[0], expected);
+        }
+    }
+}

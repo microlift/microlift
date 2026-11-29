@@ -2,7 +2,7 @@
 //!
 //! Free `emit_*` builders over raw `(mant: i64, se: i32)` pairs (explicit integer bit at 63; `se` = sign at bit 15, biased exponent below).
 //! Free so one body serves inline emission and outlined helpers ([`F80Kernel`]), the default.
-//! Subnormal results flush to zero, NaN results are the QNaN indefinite, and [`emit_f80_trig`] is reduced but not correctly rounded.
+//! NaN results are the QNaN indefinite, and [`emit_f80_trig`] is reduced but not correctly rounded.
 
 use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
@@ -179,6 +179,43 @@ fn clamp_over_under(
     (m, se)
 }
 
+/// Pack a normalized product or quotient. For a subnormal, round once using the
+/// unrounded significand and the discarded remainder at the original precision.
+fn pack_product(
+    b: &mut FunctionBuilder, sign: Value, exp: Value, sig: Value, round_up: Value, sticky: Value,
+) -> (Value, Value) {
+    let inc = b.ins().uextend(types::I64, round_up);
+    let (rounded, carry) = round_significand(b, sig, inc);
+    let normal_exp = b.ins().iadd(exp, carry);
+    let normal_se = compose_se(b, sign, normal_exp);
+    let (nm, nse) = clamp_over_under(b, sign, normal_exp, rounded, normal_se);
+
+    // With exp <= 0, bit -exp of sig is the guard bit for the subnormal result.
+    let guard_pos = b.ins().ineg(exp);
+    let at_guard = b.ins().ushr(sig, guard_pos);
+    let keep = b.ins().ushr_imm_u(at_guard, 1);
+    let guard = b.ins().band_imm_u(at_guard, 1);
+    let one = b.ins().iconst(types::I64, 1);
+    let guard_weight = b.ins().ishl(one, guard_pos);
+    let below = b.ins().iadd_imm_s(guard_weight, -1);
+    let lost = b.ins().band(sig, below);
+    let lost = b.ins().icmp_imm_s(IntCC::NotEqual, lost, 0);
+    let sticky = b.ins().bor(lost, sticky);
+    let sticky = b.ins().uextend(types::I64, sticky);
+    let odd_or_sticky = b.ins().bor(keep, sticky);
+    let increment = b.ins().band(guard, odd_or_sticky);
+    let denorm = b.ins().iadd(keep, increment);
+    let too_small = b.ins().icmp_imm_s(IntCC::SignedLessThan, exp, -63);
+    let zero = b.ins().iconst(types::I64, 0);
+    let denorm = b.ins().select(too_small, zero, denorm);
+    // Rounding the largest subnormal up produces the minimum normal.
+    let int_bit = b.ins().ushr_imm_u(denorm, 63);
+    let de = b.ins().ireduce(types::I32, int_bit);
+    let dse = compose_se(b, sign, de);
+    let tiny = b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, exp, 0);
+    (b.ins().select(tiny, denorm, nm), b.ins().select(tiny, dse, nse))
+}
+
 pub fn emit_f80_mul(
     b: &mut FunctionBuilder,
     am: Value,
@@ -236,17 +273,13 @@ pub fn emit_f80_mul(
     };
     let tie = b.ins().band(eq, odd);
     let round_up = b.ins().bor(gt, tie);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, sig, inc);
+    let sticky = b.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
 
     // Biased result exponent: ea + eb - bias + top + carry.
     let esum = b.ins().iadd(exp_a, exp_b);
     let esum = b.ins().iadd_imm_s(esum, -BIAS);
-    let esum = b.ins().iadd(esum, top);
-    let exp = b.ins().iadd(esum, exp_carry);
-
-    let nse = compose_se(b, sign, exp);
-    let (nm, nse) = clamp_over_under(b, sign, exp, sig_r, nse);
+    let exp = b.ins().iadd(esum, top);
+    let (nm, nse) = pack_product(b, sign, exp, sig, round_up, sticky);
     apply_specials_mul(b, nm, nse, sign, a_nan, b_nan, a_inf, b_inf, a_zero, b_zero)
 }
 
@@ -390,18 +423,15 @@ pub fn emit_f80_div(
         b.ins().bor(gt, tie)
     };
     let round_up = b.ins().select(is_big, round_big, round_small);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, sig, inc);
+    let extra_bit = b.ins().band(is_big, guard_big);
+    let sticky = b.ins().bor(r_nz, extra_bit);
 
     // Biased result exponent: ea - eb + (bias - 1) + is_big + carry.
     let ediff = b.ins().isub(exp_a, exp_b);
     let ediff = b.ins().iadd_imm_s(ediff, BIAS - 1);
     let big_adj = b.ins().uextend(types::I32, is_big);
-    let ediff = b.ins().iadd(ediff, big_adj);
-    let exp = b.ins().iadd(ediff, exp_carry);
-
-    let nse = compose_se(b, sign, exp);
-    let (nm, nse) = clamp_over_under(b, sign, exp, sig_r, nse);
+    let exp = b.ins().iadd(ediff, big_adj);
+    let (nm, nse) = pack_product(b, sign, exp, sig, round_up, sticky);
 
     let (zm, zse) = signed_zero(b, sign);
     let (im, ise) = inf(b, sign);
