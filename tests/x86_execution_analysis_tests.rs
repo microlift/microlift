@@ -249,3 +249,17 @@ fn far_pointer_tables_are_not_flat_guest_addresses() {
     let table = MemorySegment::new(0x2000, 0x1000u32.to_le_bytes().to_vec(), false);
     assert!(analyze_jump_tables(&code, 0x1000, &[table]).is_empty());
 }
+
+#[test]
+fn bridge_effects_require_representable_argument_and_return_registers() {
+    use iced_x86::Register;
+    use microlift::{
+        arch::x86_64::abi::abi_bridge_effects, core::abi::CallAbi,
+        function_traits::FunctionArgumentType::*,
+    };
+    let mut abi = CallAbi::sysv_amd64();
+    abi.int_arg_regs[0] = Register::FS.into();
+    assert!(abi_bridge_effects(&abi, &[None, UnsignedWord]).is_none());
+    abi.fp_ret_reg = 16;
+    assert!(abi_bridge_effects(&abi, &[DoublePrecisionFp]).is_none());
+}

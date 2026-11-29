@@ -61,11 +61,10 @@ pub fn abi_bridge_effects(
     for (_, loc) in abi.place_args(arg_types)? {
         match loc {
             ArgLocation::IntReg(r) => {
-                if let Some(idx) = gpr_index(x86_reg(r).ok()?) {
-                    reads = reads.with_gpr(idx);
-                }
+                reads = reads.with_gpr(gpr_index(x86_reg(r).ok()?)?);
             }
-            ArgLocation::FpReg(i) => reads = reads.with_vec(i),
+            ArgLocation::FpReg(i) if i < 16 => reads = reads.with_vec(i),
+            ArgLocation::FpReg(_) => return None,
             // Stack arguments go through SP, which sync always stores.
             ArgLocation::Stack(_) => {}
         }
@@ -78,11 +77,10 @@ pub fn abi_bridge_effects(
     {
         match ret {
             ArgLocation::IntReg(r) => {
-                if let Some(idx) = gpr_index(x86_reg(r).ok()?) {
-                    writes = writes.with_gpr(idx);
-                }
+                writes = writes.with_gpr(gpr_index(x86_reg(r).ok()?)?);
             }
-            ArgLocation::FpReg(i) => writes = writes.with_vec(i),
+            ArgLocation::FpReg(i) if i < 16 => writes = writes.with_vec(i),
+            ArgLocation::FpReg(_) => return None,
             ArgLocation::Stack(_) => return None,
         }
     }
