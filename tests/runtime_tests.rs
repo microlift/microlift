@@ -378,6 +378,67 @@ fn each_link_is_reported_once_with_the_exit_that_resolved_it() {
 }
 
 #[test]
+fn an_empty_write_preserves_the_cached_translation() {
+    let mut cache = CodeCache::new();
+    cache.insert(caller());
+    for start in [DEFAULT_LIFT_BASE + 1, 0x2000] {
+        assert!(cache.invalidate_range(start, 0).is_empty());
+    }
+    assert!(cache.peek(DEFAULT_LIFT_BASE).is_some());
+}
+
+#[test]
+fn empty_dependency_ranges_cover_no_pages_or_bytes() {
+    let mut cache = CodeCache::new();
+    let mut translation = caller();
+    translation.data_dependencies = vec![0..0, 0x2100..0x2100];
+    cache.insert(translation);
+    assert!(cache.invalidate_range(0x20ff, 2).is_empty());
+    assert!(cache.peek(DEFAULT_LIFT_BASE).is_some());
+}
+
+#[test]
+fn invalidating_an_old_region_keeps_replacement_entries_indexed() {
+    let mut cache = CodeCache::new();
+    let mut old = caller();
+    old.resume_points = vec![DEFAULT_LIFT_BASE, DEFAULT_LIFT_BASE + 1];
+    cache.insert(old);
+    let mut replacement = callee();
+    replacement.resume_points = vec![DEFAULT_LIFT_BASE + 1];
+    replacement.covered = vec![DEFAULT_LIFT_BASE + 0x40..DEFAULT_LIFT_BASE + 0x48];
+    cache.insert(replacement);
+    assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE, 1), [DEFAULT_LIFT_BASE]);
+    assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE + 0x40, 1), [DEFAULT_LIFT_BASE + 1]);
+}
+
+#[test]
+fn installing_a_return_ring_preserves_published_rows_and_detachment() {
+    let cache = Arc::new(RwLock::new(CodeCache::new()));
+    let mut runtime = ThreadRuntime::new(link_config(), cache);
+    runtime.publish(&callee());
+    runtime.detach_table();
+    let runtime = runtime.with_call_return(microlift::core::callret::CallRetConfig::new(8));
+    assert!(runtime.table().get(CALLEE).is_some());
+    assert!(runtime.ctx.link_table.is_null());
+    assert!(!runtime.ctx.callret_base.is_null());
+}
+
+#[test]
+fn an_owned_translation_accepts_resume_points_in_any_order() {
+    use microlift::backend::CompiledRegion;
+    use microlift::runtime::jit::JitRegion;
+    let entries = vec![0x2000, 0x1000, 0x2000];
+    let region = CompiledRegion {
+        entry: std::ptr::null(),
+        link_target: std::ptr::null(),
+        link_cells: std::ptr::null_mut(),
+    };
+    let translation = Translation::from_owned(region, 0, entries, vec![], vec![], vec![], JitRegion::owner());
+    assert!(translation.covers(0x1000));
+    assert_eq!(translation.resume_points, [0x1000, 0x2000]);
+}
+
+#[test]
 fn harness_translations_publish_points_and_link_sites_in_runtime_coordinates() {
     for (mode, slide) in [
         (AddressMode::Direct, 0),
@@ -400,4 +461,27 @@ fn harness_translations_publish_points_and_link_sites_in_runtime_coordinates() {
         assert_eq!(t.covered, [DEFAULT_LIFT_BASE..DEFAULT_LIFT_BASE + 5]);
         assert_eq!(t.image_base, DEFAULT_LIFT_BASE + 0x8000);
     }
+}
+
+#[test]
+fn extra_miss_rate_handles_a_hit_recorded_after_the_lookup_snapshot() {
+    use microlift::runtime::CacheStats;
+    let stats = CacheStats { lookups: 9, hits: 10, ..Default::default() };
+    assert_eq!(stats.miss_rate(), Some(0.0));
+}
+
+#[test]
+fn series_thread_publish_reports_zero_sentinel() {
+    let mut translation = caller();
+    translation.resume_points = vec![0];
+    let mut links = ThreadLinks::new(link_config(), None);
+    assert!(!links.publish_at(&translation, 0));
+}
+
+#[test]
+fn series_wrapping_write_retracts_low_guest_pages() {
+    let mut cache = CodeCache::new();
+    cache.insert(caller());
+    assert!(cache.invalidate_range(u64::MAX, DEFAULT_LIFT_BASE + 1).is_empty());
+    assert_eq!(cache.invalidate_range(u64::MAX, DEFAULT_LIFT_BASE + 2), [DEFAULT_LIFT_BASE]);
 }

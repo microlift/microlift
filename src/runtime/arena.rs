@@ -102,14 +102,25 @@ fn bump(
     map: fn(usize) -> std::io::Result<Chunk>,
 ) -> std::io::Result<(*mut u8, *mut u8)> {
     let mut chunk = chunk.lock().unwrap_or_else(|e| e.into_inner());
-    let fits = |c: &Chunk| c.used.next_multiple_of(align) + len <= c.len;
-    if !chunk.as_ref().is_some_and(fits) {
-        // The rest of a full chunk is abandoned; it was never touched, so it costs
-        // address space only.
-        *chunk = Some(map(CHUNK.max(len.next_multiple_of(page_size())))?);
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    if align == 0 {
+        return Err(invalid());
+    }
+    let offset = |c: &Chunk| {
+        let base = c.exec as usize;
+        base.checked_add(c.used)?.checked_next_multiple_of(align)?.checked_sub(base)
+    };
+    if !chunk.as_ref().is_some_and(|c| {
+        offset(c).and_then(|at| at.checked_add(len)).is_some_and(|end| end <= c.len)
+    }) {
+        // Allow for leading padding when the mapping itself need not have the requested alignment.
+        let page = page_size();
+        let padding = if page.is_multiple_of(align) { 0 } else { align - 1 };
+        let size = len.checked_add(padding).and_then(|n| n.checked_next_multiple_of(page));
+        *chunk = Some(map(CHUNK.max(size.ok_or_else(invalid)?))?);
     }
     let chunk = chunk.as_mut().expect("just mapped");
-    let at = chunk.used.next_multiple_of(align);
+    let at = offset(chunk).ok_or_else(invalid)?;
     chunk.used = at + len;
     // SAFETY: `at + len` is within the chunk, checked above.
     Ok(unsafe { (chunk.exec.add(at), chunk.write.add(at)) })
@@ -267,6 +278,18 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_placements_use_the_mapped_address() {
+        let mut storage = [0u8; 64];
+        let base = storage.as_mut_ptr();
+        let skip = if (base as usize).is_multiple_of(16) { 1 } else { 0 };
+        let ptr = base.wrapping_add(skip);
+        let chunk = Mutex::new(Some(Chunk { exec: ptr, write: ptr, len: 63, used: 0 }));
+        let (placed, _) = bump(&chunk, 8, 16, |_| unreachable!()).unwrap();
+        assert!((placed as usize).is_multiple_of(16));
+        assert!((placed as usize) >= ptr as usize);
+    }
 
     #[test]
     fn code_written_through_the_arena_runs() {
