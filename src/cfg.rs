@@ -219,6 +219,8 @@ pub fn discover_cfg<A: GuestArch>(bytes: &[u8], base: u64) -> Cfg {
             }
         }
 
+        let mut seen = BTreeSet::new();
+        successors.retain(|target| seen.insert(*target));
         blocks.push(BasicBlock {
             start,
             end: block_end,
@@ -359,6 +361,13 @@ pub fn resolved_indirect_targets<A: GuestArch>(
 mod tests {
     use super::*;
     use crate::arch::x86_64::X86_64;
+
+    #[test]
+    fn a_conditional_branch_to_its_fallthrough_has_one_successor() {
+        let cfg = discover_cfg::<X86_64>(&[0x74, 0, 0xc3], 0x1000);
+        assert_eq!(cfg.entry().unwrap().successors, [0x1002]);
+        assert_eq!(cfg.successors(0x1000).count(), 2);
+    }
 
     #[test]
     fn single_block_mov_ret() {
