@@ -165,7 +165,8 @@ impl<'a> Lifter<'a> {
         let x = if truncate {
             x
         } else {
-            self.builder.ins().nearest(x)
+            let mode = self.mxcsr_round_mode();
+            super::sse::apply_round(&mut self.builder, mode, x)
         };
         let sat = self.builder.ins().fcvt_to_sint_sat(ity, x);
 

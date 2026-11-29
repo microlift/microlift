@@ -524,3 +524,26 @@ fn roundpd_reads_live_mxcsr_only_when_requested() {
         }
     }
 }
+
+#[test]
+fn cvt_to_integers_obeys_mxcsr_and_cvtt_still_truncates() {
+    // CVTPS2DQ xmm0,xmm1; CVTTPS2DQ xmm2,xmm1; CVTSS2SI eax,xmm1.
+    let code = [
+        0x66, 0x0f, 0x5b, 0xc1, 0xf3, 0x0f, 0x5b, 0xd1, 0xf3, 0x0f, 0x2d, 0xc1, 0xc3,
+    ];
+    for vector in [false, true] {
+        let out = LiftTest::new(&code)
+            .with_config(|c| c.use_vector_xmm = vector)
+            .reg(|c| {
+                c.mxcsr = 0x1f80 | (1 << 13);
+                c.xmm.0[1] = [
+                    u64::from((-1.25f32).to_bits()) | u64::from(1.75f32.to_bits()) << 32,
+                    0,
+                ];
+            })
+            .run();
+        assert_eq!(out.ctx.xmm.0[0], [0x0000_0001_ffff_fffe, 0]);
+        assert_eq!(out.ctx.xmm.0[2], [0x0000_0001_ffff_ffff, 0]);
+        assert_eq!(out.ctx.rax, 0xffff_fffe);
+    }
+}

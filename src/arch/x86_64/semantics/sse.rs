@@ -2523,7 +2523,7 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with the mode chosen by `imm8`, not MXCSR;
+    /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with an immediate mode or MXCSR.RC;
     /// scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
@@ -2753,13 +2753,14 @@ impl<'a> Lifter<'a> {
     /// Convert one float (`F32`/`F64`) to a signed integer (`I32`/`I64`) with x86's out-of-range behaviour:
     /// NaN, infinity or out of range gives the *integer indefinite* (`INT_MIN`). `fcvt_to_sint_sat` already does so on the negative
     /// side, so only `UnorderedOrGreaterThanOrEqual` against `2^(width-1)` is patched.
-    /// `truncate` selects `CVTT*`; plain `CVT*` rounds per MXCSR.RC, whose reset value is the only mode modelled.
+    /// `truncate` selects `CVTT*`; plain `CVT*` rounds per MXCSR.RC.
     fn fp_to_sint_x86(&mut self, x: Value, ty: Type, truncate: bool) -> Value {
         let src_ty = self.builder.func.dfg.value_type(x);
         let x = if truncate {
             x
         } else {
-            self.builder.ins().nearest(x)
+            let mode = self.mxcsr_round_mode();
+            apply_round(&mut self.builder, mode, x)
         };
 
         let sat = self.builder.ins().fcvt_to_sint_sat(ty, x);
