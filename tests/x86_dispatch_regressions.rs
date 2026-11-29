@@ -77,3 +77,9 @@ fn a_bridge_register_must_hold_its_declared_integer_type() {
     assert!(abi_bridge_effects(&abi, &[F::UnsignedWord]).is_none());
     assert!(abi_bridge_effects(&abi, &[F::UnsignedHalfword, F::UnsignedByte]).is_some());
 }
+
+#[test]
+fn xmm_masks_do_not_alias_out_of_range_indices() {
+    use microlift::arch::x86_64::abi::xmm_mask;
+    assert_eq!(xmm_mask(&[0, 15, 16, 31, 32, 255]), xmm_mask(&[0, 15]));
+}

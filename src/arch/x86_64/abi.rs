@@ -39,11 +39,13 @@ pub fn gpr_mask(regs: &[Register]) -> RegMask {
     mask
 }
 
-/// [`RegMask`] over XMM indices (`0` = `XMM0`).
+/// [`RegMask`] over the 16 guest XMM registers. Other indices are ignored.
 pub fn xmm_mask(indices: &[u8]) -> RegMask {
     let mut mask = RegMask::NONE;
     for &idx in indices {
-        mask = mask.with_vec(idx);
+        if idx < 16 {
+            mask = mask.with_vec(idx);
+        }
     }
     mask
 }
