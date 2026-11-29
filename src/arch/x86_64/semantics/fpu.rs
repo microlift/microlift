@@ -602,7 +602,21 @@ impl<'a> Lifter<'a> {
             OpKind::Memory => self.fpu_load_mem_f80(instruction, 0)?,
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, 0)?;
-                self.fpu_read_st_raw(i)
+                let empty = self.fpu_empty(i);
+                let value = self.fpu_read_st_raw(i);
+                // Check the source before the push. Underflow takes precedence over a full destination.
+                let blocked = self.fpu_exception(empty, 0x41);
+                let done = self.fpu_begin_result(blocked);
+                let (mant, se) = self.fpu_indefinite_if(empty, value);
+                self.fpu_push_raw(mant, se);
+                self.fpu_end_result(done);
+                let ctx = self.fpu_ctx_ptr();
+                let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+                let sw = self.ctx_load(types::I16, ctx, off);
+                let clear = self.builder.ins().band_imm_u(sw, !SW_C1);
+                let sw = self.builder.ins().select(empty, clear, sw);
+                self.ctx_store(sw, ctx, off);
+                return Ok(());
             }
             other => {
                 return Err(MicroliftError::UnsupportedInstruction {

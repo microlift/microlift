@@ -1288,3 +1288,20 @@ fn fxch_substitutes_only_the_empty_stack_slots() {
         }
     }
 }
+
+#[test]
+fn fld_register_reports_source_underflow_before_destination_overflow() {
+    for tag in [1, 0x81] {
+        for masked in [false, true] {
+            let ctx = stack_context(tag, masked);
+            let out = run_test(&[0xd9, 0xc1, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 0x8241, if masked { 0x41 } else { 0x8041 });
+            assert_eq!(out.fpu_top, if masked { 7 } else { 0 });
+            if masked {
+                assert_eq!(out.fpr[7], INDEFINITE);
+            } else {
+                assert_eq!(out.fpr, ctx.fpr);
+            }
+        }
+    }
+}
