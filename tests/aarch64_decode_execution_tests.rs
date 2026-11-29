@@ -459,3 +459,14 @@ fn reverse_vector_elements_are_smaller_than_the_reversal_group() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn lane_inserts_require_a_full_destination_register() {
+    for (bad, good) in [
+        (0x0e02_1c30, 0x4e02_1c30), // mov v16.h[0], w1
+        (0x0e05_1d25, 0x4e05_1d25), // mov v5.b[2], w9
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

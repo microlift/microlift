@@ -118,7 +118,8 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
             (word >> 22) & 3 == 2
         }
         (Opcode::DUP, [Operand::SIMDRegisterElements(SIMDSizeCode::D, _, SIMDSizeCode::D), ..]) => false,
-        (Opcode::DUP | Opcode::SMOV | Opcode::UMOV | Opcode::INS, _) => word & 0x00c0_0000 == 0,
+        (Opcode::INS, _) => word & 0x40c0_0000 == 0x4000_0000,
+        (Opcode::DUP | Opcode::SMOV | Opcode::UMOV, _) => word & 0x00c0_0000 == 0,
         (Opcode::FCMP | Opcode::FCMPE, _) => word & 7 == 0,
         (Opcode::AUTIASPPC | Opcode::AUTIBSPPC, _) => word & 31 == 31,
         // Interleaving two or more structures requires multiple lanes.
