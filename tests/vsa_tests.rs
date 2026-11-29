@@ -1252,3 +1252,8 @@ fn series_dispatch_after_swapping_register_halves() {
 fn series_dispatch_after_conditional_pointer_selection() {
     assert_eq!(dispatch_after(&[0xb8, 1, 0, 0, 0, 0xbb, 2, 0, 0, 0, 0x0f, 0x44, 0xc3]), Some(vec![1, 2]));
 }
+
+#[test]
+fn series_dispatch_after_incrementing_a_low_word() {
+    assert_eq!(dispatch_after(&[0xb8, 0xff, 0xff, 1, 0, 0x66, 0xff, 0xc0]), Some(vec![0x10000]));
+}
