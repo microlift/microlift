@@ -303,3 +303,11 @@ fn segment_base_writes_feed_segmented_memory_reads() {
         );
     }
 }
+
+#[test]
+fn interpreted_system_moves_do_not_advertise_transparent_flag_effects() {
+    use microlift::arch::x86_64::{decode::decode_one, flag_effects::flag_effects};
+    for code in [[0x0f, 0x20, 0xc0], [0x0f, 0x23, 0xc0]] {
+        assert!(flag_effects(&decode_one(&code, 0).unwrap()).is_none());
+    }
+}

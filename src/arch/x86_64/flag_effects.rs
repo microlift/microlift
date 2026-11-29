@@ -34,6 +34,7 @@ pub fn flag_effects(i: &Instruction) -> Option<FlagEffects> {
         || i.has_rep_prefix()
         || i.has_repne_prefix()
         || uses_mmx_register(i)
+        || super::semantics::is_system_register_move(i)
         || i.is_invalid()
     {
         return None;

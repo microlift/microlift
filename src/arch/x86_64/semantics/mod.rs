@@ -132,8 +132,7 @@ fn is_pcmpstr(mnemonic: Mnemonic) -> bool {
 fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
     let semantics: Semantics<'a> = match instruction.mnemonic() {
         // Memory / Data Movement
-        Mnemonic::Mov if [instruction.op0_register(), instruction.op1_register()]
-            .iter().any(|reg| reg.is_cr() || reg.is_dr()) => return None,
+        Mnemonic::Mov if is_system_register_move(instruction) => return None,
         Mnemonic::Mov => |this, i| this.handle_mov(i),
         Mnemonic::Movzx => |this, i| this.handle_movzx(i),
         Mnemonic::Movsx => |this, i| this.handle_movsx(i),
@@ -885,6 +884,12 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         _ => return None,
     };
     Some(semantics)
+}
+
+pub(super) fn is_system_register_move(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && [instruction.op0_register(), instruction.op1_register()]
+            .iter().any(|reg| reg.is_cr() || reg.is_dr())
 }
 
 /// True when any operand names an MMX register (`MM0..MM7`).
