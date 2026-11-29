@@ -292,6 +292,7 @@ impl<'a> Lifter<'a> {
                 let daz = self.mxcsr_daz();
                 let a = super::sse::fp_input(&mut self.builder, daz, a);
                 let b = super::sse::fp_input(&mut self.builder, daz, b);
+                self.compare_exceptions(a, b, true);
                 let cc = if matches!(op, PackedFpOp::Min) {
                     FloatCC::LessThan
                 } else {

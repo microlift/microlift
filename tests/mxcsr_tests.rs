@@ -1060,3 +1060,19 @@ fn cmp_masks_report_only_ordered_denormal_operands() {
         }
     }
 }
+
+#[test]
+fn minmax_flags_nan_and_denormal_operands_per_lane() {
+    for v in [false, true] {
+        for op in [0x5d, 0x5f] {
+            let out = numeric_result(
+                &[0x66, 0x0f, op, 0xc1],
+                [0x7ff8000000000000, 0],
+                [1, 1],
+                0x1f80,
+                v,
+            );
+            assert_eq!(out.mxcsr & 63, 3);
+        }
+    }
+}

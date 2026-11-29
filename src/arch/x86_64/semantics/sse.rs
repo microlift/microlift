@@ -2515,6 +2515,8 @@ impl<'a> Lifter<'a> {
             let b = &mut s.builder;
             let x = fp_input(b, daz, x);
             let y = fp_input(b, daz, y);
+            s.compare_exceptions(x, y, true);
+            let b = &mut s.builder;
             let cc = if min {
                 FloatCC::LessThan
             } else {
