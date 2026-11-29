@@ -868,3 +868,19 @@ fn rmif_rotates_across_bit_zero_and_preserves_unmasked_flags() {
     let out = run(&[0xba1f_042a, 0xd65f_03c0], ctx);
     assert_eq!((out.n, out.z, out.c, out.vf), (0, 1, 1, 1));
 }
+
+#[test]
+fn setf_uses_the_bit_above_the_narrow_result_for_overflow() {
+    for (word, value, n, z, v) in [
+        (0x3a00_082d, 0x100, 0, 1, 1),
+        (0x3a00_082d, 0x180, 1, 0, 0),
+        (0x3a00_482d, 0x8000, 1, 0, 1),
+        (0x3a00_482d, 0x20_0000, 0, 1, 0),
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = value;
+        ctx.c = 1;
+        let out = run(&[word, 0xd65f_03c0], ctx);
+        assert_eq!((out.n, out.z, out.c, out.vf), (n, z, 1, v));
+    }
+}

@@ -197,6 +197,19 @@ impl<'a> Lifter64<'a> {
                 }
                 Ok(())
             }
+            Opcode::SETF8 | Opcode::SETF16 => {
+                let bits = if instr.inst.opcode == Opcode::SETF8 { 8 } else { 16 };
+                let value = self.read_source(op0, types::I32)?;
+                let low = self.builder.ins().ishl_imm_u(value, 32 - bits);
+                self.set_nz(low, types::I32);
+                let above = self.builder.ins().ushr_imm_u(value, bits);
+                let above = self.builder.ins().band_imm_u(above, 1);
+                let sign = self.get_flag(Nzcv::N);
+                let above = self.builder.ins().ireduce(types::I8, above);
+                let overflow = self.builder.ins().bxor(sign, above);
+                self.set_flag(Nzcv::V, overflow);
+                Ok(())
+            }
             Opcode::SVC => self.handle_svc(op0),
             // Prefetch is an advisory hint and has no register or memory result.
             Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
