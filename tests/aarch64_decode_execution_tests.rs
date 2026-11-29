@@ -336,3 +336,14 @@ fn vector_fp16_widening_ops_deliver_the_correct_opcode_and_registers() {
         }
     }
 }
+
+#[test]
+fn register_offsets_require_word_or_doubleword_extensions() {
+    for (bad, good) in [
+        (0xfc66_ab8b, 0xfc66_eb8b), // ldr d11, [x28, x6, sxtx]
+        (0x3cb0_2935, 0x3cb0_6935), // str q21, [x9, x16]
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

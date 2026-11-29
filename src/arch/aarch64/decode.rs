@@ -18,6 +18,10 @@ pub struct A64Instr {
 // yaxpeax 0.4 accepts reserved shift encodings for these scalar instruction classes.
 fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     use Operand::{ImmShift, RegShift, Register, RegisterOrSP};
+    // Register-offset transfers permit UXTW, LSL, SXTW and SXTX (option<1> = 1).
+    if word & 0x3b20_4c00 == 0x3820_0800 {
+        return false;
+    }
     // Scalar fixed-point conversions allow 1..=register_bits fractional bits.
     if word & 0x7f20_0000 == 0x1e00_0000 {
         let rmode = (word >> 19) & 3;
