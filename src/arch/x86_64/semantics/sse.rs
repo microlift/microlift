@@ -1366,10 +1366,15 @@ impl<'a> Lifter<'a> {
             FpOp::Mul => self.builder.ins().fmul(a, b),
             FpOp::Div => self.builder.ins().fdiv(a, b),
         };
-        if self.generated_nan() == GeneratedNan::HostDefault { return r; }
         let nan = self.builder.ins().fcmp(FloatCC::Unordered, r, r);
         let ordered = self.builder.ins().fcmp(FloatCC::Ordered, a, b);
         let invalid = self.builder.ins().band(nan, ordered);
+        let (snan_a, _) = self.fp_classes(a);
+        let (snan_b, _) = self.fp_classes(b);
+        let signaling = self.builder.ins().bor(snan_a, snan_b);
+        let exception = self.builder.ins().bor(signaling, invalid);
+        self.mxcsr_raise(exception, 1);
+        if self.generated_nan() == GeneratedNan::HostDefault { return r; }
         let indefinite = if ty.lane_type() == types::F32 {
             self.builder.ins().f32const(F32_INDEFINITE)
         } else {

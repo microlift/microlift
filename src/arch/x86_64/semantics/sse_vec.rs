@@ -424,8 +424,20 @@ impl<'a> Lifter<'a> {
         let a = self.vec_bitcast(dst, fty);
         let b = self.vec_bitcast(src, fty);
 
-        let sub = self.fp_arithmetic(FpOp::Sub, a, b);
-        let add = self.fp_arithmetic(FpOp::Add, a, b);
+        // Neutralize the lanes each operation discards, so their exceptions
+        // do not leak into the architectural result of ADDSUB.
+        let mask = if single { 0x0000_0000_ffff_ffff } else { u64::MAX };
+        let lo = self.builder.ins().iconst(types::I64, mask as i64);
+        let hi = if single { lo } else { self.builder.ins().iconst(types::I64, 0) };
+        let select = self.builder.ins().scalar_to_vector(types::I64X2, lo);
+        let select = self.builder.ins().insertlane(select, hi, 1);
+        let select = self.vec_bitcast(select, fty);
+        let sub_a = self.builder.ins().band(a, select);
+        let sub_b = self.builder.ins().band(b, select);
+        let add_a = self.builder.ins().band_not(a, select);
+        let add_b = self.builder.ins().band_not(b, select);
+        let sub = self.fp_arithmetic(FpOp::Sub, sub_a, sub_b);
+        let add = self.fp_arithmetic(FpOp::Add, add_a, add_b);
         let sub = self.vec_bitcast(sub, types::I64X2);
         let add = self.vec_bitcast(add, types::I64X2);
 

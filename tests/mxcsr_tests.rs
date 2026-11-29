@@ -1092,3 +1092,26 @@ fn arithmetic_flushes_daz_inputs_in_horizontal_and_elementwise_operations() {
         assert_eq!(out.xmm.0[0], [0; 2]);
     }
 }
+
+#[test]
+fn arithmetic_invalid_accounts_for_live_lanes_and_signaling_nans() {
+    for v in [false, true] {
+        let inf = f64::INFINITY.to_bits();
+        let out = numeric_result(
+            &[0x66, 0x0f, 0xd0, 0xc1],
+            [inf, inf],
+            [(-f64::INFINITY).to_bits(), inf],
+            0x1f80,
+            v,
+        );
+        assert_eq!(out.mxcsr & 1, 0);
+        for (a, b, expect) in [
+            (0, inf, 1),
+            (0, 0x7ff0000000000001, 1),
+            (0, 0x7ff8000000000001, 0),
+        ] {
+            let out = numeric_result(&[0xf2, 0x0f, 0x59, 0xc1], [a, 0], [b, 0], 0x1f80, v);
+            assert_eq!(out.mxcsr & 1, expect);
+        }
+    }
+}
