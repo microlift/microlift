@@ -1076,3 +1076,19 @@ fn minmax_flags_nan_and_denormal_operands_per_lane() {
         }
     }
 }
+
+#[test]
+fn arithmetic_flushes_daz_inputs_in_horizontal_and_elementwise_operations() {
+    for v in [false, true] {
+        let out = numeric_result(
+            &[0x66, 0x0f, 0x59, 0xc1],
+            [1, 1],
+            [2.0f64.to_bits(); 2],
+            0x1fc0,
+            v,
+        );
+        assert_eq!(out.xmm.0[0], [0; 2]);
+        let out = numeric_result(&[0x66, 0x0f, 0x7c, 0xc1], [1, 1], [1, 1], 0x1fc0, v);
+        assert_eq!(out.xmm.0[0], [0; 2]);
+    }
+}

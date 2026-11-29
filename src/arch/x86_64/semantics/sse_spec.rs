@@ -1,3 +1,4 @@
+use super::sse::FpOp;
 use super::sse::{PackedWidth, RoundMode};
 use super::sse_int::HorizOp;
 use crate::core::specialize::{Spec, SpecTarget};
@@ -47,7 +48,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// `HADDPS` / `HSUBPS` / `HADDPD` / `HSUBPD` - horizontal float add/subtract: two constant shuffles and the packed op.
-    /// The op goes through [`vec_fp_arith_x86`](Lifter::vec_fp_arith_x86) for x86's NaN indefinite.
+    /// The op goes through [`fp_arithmetic`](Lifter::fp_arithmetic) for x86's NaN indefinite.
     ///
     /// [`Spec::PackedFpHorizontal`]
     pub(super) fn try_horizontal_fp_spec(
@@ -71,9 +72,9 @@ impl<'a> Lifter<'a> {
         let b = self.vec_bitcast(odd, fty);
 
         let r = if subtract {
-            self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fsub(a, b))
+            self.fp_arithmetic(FpOp::Sub, a, b)
         } else {
-            self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fadd(a, b))
+            self.fp_arithmetic(FpOp::Add, a, b)
         };
 
         let r = self.vec_bitcast(r, types::I64X2);

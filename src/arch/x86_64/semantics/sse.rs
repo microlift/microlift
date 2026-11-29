@@ -37,58 +37,9 @@ pub(super) fn fp_sqrt_x86(nan: GeneratedNan, b: &mut FunctionBuilder, x: Value) 
     b.ins().select(negative, indefinite, r)
 }
 
-/// One `F32`/`F64` arithmetic lane with x86's *generated*-NaN bits (binary companion of [`fp_sqrt_x86`]).
-/// A NaN result neither operand supplied is the invalid case (`inf - inf`, `0 * inf`, `0 / 0`, ...) and must be the sign-set indefinite;
-/// NaN operands propagate correctly on the host. [`GeneratedNan::HostDefault`] opts out.
-pub(super) fn fp_arith_x86(
-    nan: GeneratedNan,
-    b: &mut FunctionBuilder,
-    x: Value,
-    y: Value,
-    op: impl FnOnce(&mut FunctionBuilder, Value, Value) -> Value,
-) -> Value {
-    let r = op(b, x, y);
-    if nan == GeneratedNan::HostDefault {
-        return r;
-    }
-    let indefinite = if b.func.dfg.value_type(r) == types::F32 {
-        b.ins().f32const(F32_INDEFINITE)
-    } else {
-        b.ins().f64const(F64_INDEFINITE)
-    };
-    let generated = b.ins().fcmp(FloatCC::Unordered, r, r);
-    let operands_ok = b.ins().fcmp(FloatCC::Ordered, x, y);
-    let invalid = b.ins().band(generated, operands_ok);
-    b.ins().select(invalid, indefinite, r)
-}
-
-/// [`fp_arith_x86`] over `FADD` as the lane closure the plumbing expects, with `nan` bound in (curried: `op` gets only the builder).
-pub(super) fn fadd_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
-    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fadd(x, y))
-}
-
-/// [`fadd_x86`] over `FSUB`.
-pub(super) fn fsub_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
-    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fsub(x, y))
-}
-
-/// [`fadd_x86`] over `FMUL`.
-pub(super) fn fmul_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
-    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fmul(x, y))
-}
-
-/// [`fadd_x86`] over `FDIV`.
-pub(super) fn fdiv_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
-    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fdiv(x, y))
-}
+/// One guest operation, including the intermediate operations in reductions.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum FpOp { Add, Sub, Mul, Div }
 
 /// Replace each subnormal with a zero carrying its sign bit.
 pub(super) fn flush_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
@@ -1403,6 +1354,36 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// Arithmetic on one lane or a whole vector, including SSE3 reductions.
+    pub(super) fn fp_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
+        let daz = self.mxcsr_daz();
+        let a = fp_input(&mut self.builder, daz, a);
+        let b = fp_input(&mut self.builder, daz, b);
+        let ty = self.builder.func.dfg.value_type(a);
+        let r = match op {
+            FpOp::Add => self.builder.ins().fadd(a, b),
+            FpOp::Sub => self.builder.ins().fsub(a, b),
+            FpOp::Mul => self.builder.ins().fmul(a, b),
+            FpOp::Div => self.builder.ins().fdiv(a, b),
+        };
+        if self.generated_nan() == GeneratedNan::HostDefault { return r; }
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, r, r);
+        let ordered = self.builder.ins().fcmp(FloatCC::Ordered, a, b);
+        let invalid = self.builder.ins().band(nan, ordered);
+        let indefinite = if ty.lane_type() == types::F32 {
+            self.builder.ins().f32const(F32_INDEFINITE)
+        } else {
+            self.builder.ins().f64const(F64_INDEFINITE)
+        };
+        if ty.is_vector() {
+            let indefinite = self.builder.ins().splat(ty, indefinite);
+            let mask = self.vec_bitcast(invalid, ty);
+            self.builder.ins().bitselect(mask, indefinite, r)
+        } else {
+            self.builder.ins().select(invalid, indefinite, r)
+        }
+    }
+
     /// Apply `op` to two `f64` raw `I64` bit patterns, returning the result's bits.
     fn f64_bits_arith(
         &mut self,
@@ -1556,7 +1537,7 @@ impl<'a> Lifter<'a> {
     /// DPPS - single-precision dot product broadcast into the destination lanes `imm8[3:0]` selects.
     /// `imm8[7:4]` masks the multiplies (a cleared lane contributes `+0.0`, so NaN/inf in it cannot reach the sum);
     /// `imm8[3:0]` masks the broadcast (a cleared lane is `+0.0`).
-    /// The sum order is architectural, `(t0 + t1) + (t2 + t3)` each rounded to single, via [`fadd_x86`]/[`fmul_x86`].
+    /// The sum order is architectural, `(t0 + t1) + (t2 + t3)` each rounded to single, using guest arithmetic.
     pub(super) fn handle_dpps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "dpps")?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1571,18 +1552,17 @@ impl<'a> Lifter<'a> {
         let d = [d0, d1, d2, d3];
         let s = [s0, s1, s2, s3];
 
-        let nan = self.generated_nan();
         let pos_zero = self.builder.ins().iconst(types::I32, 0);
         let mut terms = [pos_zero; 4];
         for (lane, term) in terms.iter_mut().enumerate() {
             if imm & (1 << (4 + lane)) != 0 {
-                *term = self.f32_bits_arith(d[lane], s[lane], &fmul_x86(nan));
+                *term = self.f32_bits_arith(d[lane], s[lane], &|s, a, b| s.fp_arithmetic(FpOp::Mul, a, b));
             }
         }
 
-        let left = self.f32_bits_arith(terms[0], terms[1], &fadd_x86(nan));
-        let right = self.f32_bits_arith(terms[2], terms[3], &fadd_x86(nan));
-        let sum = self.f32_bits_arith(left, right, &fadd_x86(nan));
+        let left = self.f32_bits_arith(terms[0], terms[1], &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
+        let right = self.f32_bits_arith(terms[2], terms[3], &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
+        let sum = self.f32_bits_arith(left, right, &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
 
         let pick = |lane: u8| {
             if imm & (1 << lane) != 0 {
@@ -1607,7 +1587,6 @@ impl<'a> Lifter<'a> {
         let imm = instruction.immediate8();
 
         let pos_zero = self.builder.ins().iconst(types::I64, 0);
-        let nan = self.generated_nan();
         let mut terms = [pos_zero; 2];
         for (lane, term) in terms.iter_mut().enumerate() {
             if imm & (1 << (4 + lane)) != 0 {
@@ -1616,10 +1595,10 @@ impl<'a> Lifter<'a> {
                 } else {
                     (dst_hi, src_hi)
                 };
-                *term = self.f64_bits_arith(a, b, &fmul_x86(nan));
+                *term = self.f64_bits_arith(a, b, &|s, a, b| s.fp_arithmetic(FpOp::Mul, a, b));
             }
         }
-        let sum = self.f64_bits_arith(terms[0], terms[1], &fadd_x86(nan));
+        let sum = self.f64_bits_arith(terms[0], terms[1], &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
 
         let res_lo = if imm & 0b01 != 0 { sum } else { pos_zero };
         let res_hi = if imm & 0b10 != 0 { sum } else { pos_zero };
@@ -1633,8 +1612,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "haddpd", false, false)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_double_arith(instruction, "haddpd", fadd_x86(nan))
+        self.horizontal_double_arith(instruction, "haddpd", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// HSUBPD - horizontal subtract: `dst[0] - dst[1]`, then `src[0] - src[1]`.
@@ -1642,8 +1620,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "hsubpd", false, true)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_double_arith(instruction, "hsubpd", fsub_x86(nan))
+        self.horizontal_double_arith(instruction, "hsubpd", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// HADDPS - horizontal add of adjacent single-precision lane pairs.
@@ -1651,8 +1628,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "haddps", true, false)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_single_arith(instruction, "haddps", fadd_x86(nan))
+        self.horizontal_single_arith(instruction, "haddps", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// HSUBPS - horizontal subtract of adjacent single-precision lane pairs.
@@ -1660,8 +1636,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "hsubps", true, true)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_single_arith(instruction, "hsubps", fsub_x86(nan))
+        self.horizontal_single_arith(instruction, "hsubps", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// ADDSUBPS - subtract in the even single lanes, add in the odd: `dst[2i] -= src[2i]`, `dst[2i+1] += src[2i+1]`.
@@ -1676,12 +1651,11 @@ impl<'a> Lifter<'a> {
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
         // Both halves hold an even lane below an odd one, so one sub-then-add pair covers both.
-        let nan = self.generated_nan();
         let half = |s: &mut Self, d: Value, x: Value| {
             let (d0, d1) = s.split_dwords(d);
             let (x0, x1) = s.split_dwords(x);
-            let r0 = s.f32_bits_arith(d0, x0, &fsub_x86(nan));
-            let r1 = s.f32_bits_arith(d1, x1, &fadd_x86(nan));
+            let r0 = s.f32_bits_arith(d0, x0, &|s, a, b| s.fp_arithmetic(FpOp::Sub, a, b));
+            let r1 = s.f32_bits_arith(d1, x1, &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
             s.join_dwords(r0, r1)
         };
         let res_lo = half(self, dst_lo, src_lo);
@@ -1702,9 +1676,8 @@ impl<'a> Lifter<'a> {
         let dst_hi = self.get_xmm_hi(dst_idx);
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
-        let nan = self.generated_nan();
-        let res_lo = self.f64_bits_arith(dst_lo, src_lo, &fsub_x86(nan));
-        let res_hi = self.f64_bits_arith(dst_hi, src_hi, &fadd_x86(nan));
+        let res_lo = self.f64_bits_arith(dst_lo, src_lo, &|s, a, b| s.fp_arithmetic(FpOp::Sub, a, b));
+        let res_hi = self.f64_bits_arith(dst_hi, src_hi, &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
 
         self.set_xmm_lo(dst_idx, res_lo);
         self.set_xmm_hi(dst_idx, res_hi);
@@ -1774,22 +1747,19 @@ impl<'a> Lifter<'a> {
     /// ADDSD - scalar double-precision add of the low 64 bits; the high 64 bits
     /// of the destination are preserved.
     pub(super) fn handle_addsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "addsd", fadd_x86(nan))
+        self.scalar_double_arith(instruction, "addsd", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// MULSD - scalar double-precision multiply of the low 64 bits; the high 64
     /// bits of the destination are preserved.
     pub(super) fn handle_mulsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "mulsd", fmul_x86(nan))
+        self.scalar_double_arith(instruction, "mulsd", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
     }
 
     /// DIVSD - scalar double-precision divide of the low 64 bits (`dst / src`);
     /// the high 64 bits of the destination are preserved.
     pub(super) fn handle_divsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "divsd", fdiv_x86(nan))
+        self.scalar_double_arith(instruction, "divsd", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
     }
 
     /// ADDPD - packed double-precision add of both 64-bit lanes.
@@ -1797,8 +1767,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "addpd", false, PackedFpOp::Add)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "addpd", fadd_x86(nan))
+        self.packed_double_arith(instruction, "addpd", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// SUBPD - packed double-precision subtract of both 64-bit lanes.
@@ -1806,36 +1775,31 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "subpd", false, PackedFpOp::Sub)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "subpd", fsub_x86(nan))
+        self.packed_double_arith(instruction, "subpd", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// ADDSS - scalar single-precision add of the low 32 bits; bits[127:32] of
     /// the destination are preserved.
     pub(super) fn handle_addss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "addss", fadd_x86(nan))
+        self.scalar_single_arith(instruction, "addss", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// SUBSS - scalar single-precision subtract of the low 32 bits (`dst - src`);
     /// bits[127:32] of the destination are preserved.
     pub(super) fn handle_subss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "subss", fsub_x86(nan))
+        self.scalar_single_arith(instruction, "subss", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// MULSS - scalar single-precision multiply of the low 32 bits; bits[127:32]
     /// of the destination are preserved.
     pub(super) fn handle_mulss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "mulss", fmul_x86(nan))
+        self.scalar_single_arith(instruction, "mulss", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
     }
 
     /// DIVSS - scalar single-precision divide of the low 32 bits (`dst / src`);
     /// bits[127:32] of the destination are preserved.
     pub(super) fn handle_divss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "divss", fdiv_x86(nan))
+        self.scalar_single_arith(instruction, "divss", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
     }
 
     /// MULPS - packed single-precision multiply of all four 32-bit lanes.
@@ -1843,8 +1807,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "mulps", true, PackedFpOp::Mul)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "mulps", fmul_x86(nan))
+        self.packed_single_arith(instruction, "mulps", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
     }
 
     fn signed_to_float_bits(&mut self, src: Value, float: Type, rc: Value) -> Value {
@@ -2458,8 +2421,7 @@ impl<'a> Lifter<'a> {
     /// SUBSD - scalar double-precision subtract of the low 64 bits (`dst - src`);
     /// the high 64 bits of the destination are preserved.
     pub(super) fn handle_subsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "subsd", fsub_x86(nan))
+        self.scalar_double_arith(instruction, "subsd", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// MULPD - packed double-precision multiply of both 64-bit lanes.
@@ -2467,8 +2429,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "mulpd", false, PackedFpOp::Mul)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "mulpd", fmul_x86(nan))
+        self.packed_double_arith(instruction, "mulpd", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
     }
 
     /// DIVPD - packed double-precision divide of both 64-bit lanes.
@@ -2476,8 +2437,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "divpd", false, PackedFpOp::Div)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "divpd", fdiv_x86(nan))
+        self.packed_double_arith(instruction, "divpd", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
     }
 
     /// ADDPS - packed single-precision add of all four 32-bit lanes.
@@ -2485,8 +2445,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "addps", true, PackedFpOp::Add)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "addps", fadd_x86(nan))
+        self.packed_single_arith(instruction, "addps", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// SUBPS - packed single-precision subtract of all four 32-bit lanes.
@@ -2494,8 +2453,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "subps", true, PackedFpOp::Sub)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "subps", fsub_x86(nan))
+        self.packed_single_arith(instruction, "subps", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// DIVPS - packed single-precision divide of all four 32-bit lanes.
@@ -2503,8 +2461,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "divps", true, PackedFpOp::Div)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "divps", fdiv_x86(nan))
+        self.packed_single_arith(instruction, "divps", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
     }
 
     /// MINSS / MINSD / MINPS / MINPD, MAXSS / MAXSD / MAXPS / MAXPD.
