@@ -704,6 +704,12 @@ impl ValueSetAnalyzer {
                     write_reg(&mut out, inst.op0_register(), ValueSet::Top);
                 }
             }
+            Mnemonic::Leave if inst.code_size() == iced_x86::CodeSize::Code64 => {
+                let narrow = inst.code() == iced_x86::Code::Leavew;
+                let step = ValueSet::Constant(if narrow { 2 } else { 8 });
+                out.set(Register::RSP, state.get(Register::RBP).abstract_add(&step));
+                write_reg(&mut out, if narrow { Register::BP } else { Register::RBP }, ValueSet::Top);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();

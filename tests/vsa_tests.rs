@@ -1314,3 +1314,10 @@ fn series_resolver_decodes_actual_branch_entries_after_inline_data() {
     let code = [0xeb, 1, 0xb8, 0xb8, 0x34, 0x12, 0, 0];
     assert_eq!(dispatch_after(&code), Some(vec![0x1234]));
 }
+
+#[test]
+fn series_dispatch_from_stack_after_leaving_a_known_frame() {
+    // mov ebp, 0x1230; leave; mov rax, rsp
+    assert_eq!(dispatch_after(&[0xbd, 0x30, 0x12, 0, 0, 0xc9, 0x48, 0x89, 0xe0]),
+               Some(vec![0x1238]));
+}
