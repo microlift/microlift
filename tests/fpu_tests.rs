@@ -1769,3 +1769,21 @@ fn free_and_pop_releases_the_named_register_and_the_old_top() {
         assert_eq!(out.fpr, ctx.fpr);
     }
 }
+
+#[test]
+fn logarithm_constants_round_from_their_extended_precision_values() {
+    for (op, lo, se, near) in [
+        (0xe9, 0xd49a784bcd1b8afeu64, 0x4000, false),
+        (0xea, 0xb8aa3b295c17f0bb, 0x3fff, true),
+        (0xec, 0x9a209a84fbcff798, 0x3ffd, true),
+        (0xed, 0xb17217f7d1cf79ab, 0x3ffe, true),
+    ] {
+        for rc in 0..4 {
+            let mut c = RegisterContext::default();
+            c.fpu_cw = (c.fpu_cw & !0xc00) | rc << 10;
+            let out = run_test(&[0xd9, op, 0xc3], c);
+            assert_eq!(out.fpr[7], [lo + u64::from(rc == 2 || rc == 0 && near), se]);
+            assert_eq!(out.fpu_sw & 0x220, 0);
+        }
+    }
+}

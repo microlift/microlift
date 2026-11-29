@@ -764,16 +764,23 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    pub(super) fn handle_fldpi(&mut self) -> crate::Result<()> {
-        let ctx = self.fpu_ctx_ptr();
-        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
-        // For positive pi, RC=down and RC=truncate select the lower significand.
-        let down = self.builder.ins().band_imm_u(cw, 1 << 10);
-        let down = self.builder.ins().icmp_imm_s(IntCC::NotEqual, down, 0);
-        let upper = self.builder.ins().iconst(types::I64, 0xc90f_daa2_2168_c235u64 as i64);
-        let decrement = self.builder.ins().uextend(types::I64, down);
-        let mant = self.builder.ins().isub(upper, decrement);
-        let se = self.builder.ins().iconst(types::I32, 0x4000);
+    pub(super) fn handle_fld_irrational(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        use iced_x86::Mnemonic::*;
+        // The x87 rounds each built-in positive constant directly to 64 significant bits.
+        let (lower, exp, nearest_up) = match instruction.mnemonic() {
+            Fldpi => (0xc90f_daa2_2168_c234u64, 0x4000, true),
+            Fldl2t => (0xd49a_784b_cd1b_8afe, 0x4000, false),
+            Fldl2e => (0xb8aa_3b29_5c17_f0bb, 0x3fff, true),
+            Fldlg2 => (0x9a20_9a84_fbcf_f798, 0x3ffd, true),
+            Fldln2 => (0xb172_17f7_d1cf_79ab, 0x3ffe, true),
+            _ => unreachable!(),
+        };
+        let positive = self.builder.ins().iconst(types::I8, 0);
+        let (nearest, up) = self.fpu_rounding(positive);
+        let increment = if nearest_up { self.builder.ins().bor(nearest, up) } else { up };
+        let inc = self.builder.ins().uextend(types::I64, increment);
+        let mant = self.builder.ins().iadd_imm_s(inc, lower as i64);
+        let se = self.builder.ins().iconst(types::I32, exp);
         self.fpu_push_raw(mant, se);
         Ok(())
     }
