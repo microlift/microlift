@@ -449,8 +449,9 @@ impl<'a> Lifter<'a> {
         let call = self.builder.ins().call(target, &call_args);
 
         let results: Vec<Value> = self.builder.inst_results(call).to_vec();
-        let ret_ty = arg_types[0];
-        if let (Some(&ret_val), Some(loc)) = (results.first(), abi.return_location(ret_ty)) {
+        if let (Some(&ret_val), Some(&ret_ty)) = (results.first(), arg_types.first())
+            && let Some(loc) = abi.return_location(ret_ty)
+        {
             self.store_fast_call_result(ret_ty, loc, ret_val)?;
         }
 

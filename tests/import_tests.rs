@@ -521,3 +521,19 @@ fn fixed_address_eip_relative_imports_intercept_the_registered_slot() {
         reference.matches("load.i64").count()
     );
 }
+
+#[test]
+fn a_void_import_with_an_empty_signature_lifts() {
+    let mut config = LifterConfig::default();
+    let symbol = DynamicSymbol {
+        name: "void_no_args",
+        value: std::ptr::null_mut(),
+        arg_types: vec![],
+        is_ellipsis_function: false,
+        has_execution_side_effects: false,
+    };
+    config.register_fast_import(IMPORT_VA, symbol, CallAbi::sysv_amd64());
+    let bytes = call_bytes(IMPORT_VA, LIFT_BASE + 5);
+    microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(&bytes, LIFT_BASE, config)
+        .unwrap();
+}
