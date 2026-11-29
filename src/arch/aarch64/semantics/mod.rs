@@ -77,8 +77,8 @@ impl<'a> Lifter64<'a> {
                 self.write_reg_val(rd, false, types::I64, high);
                 Ok(())
             }
-            Opcode::MADD => self.handle_madd(op0, op1, op2, op3, false),
-            Opcode::MSUB => self.handle_madd(op0, op1, op2, op3, true),
+            Opcode::MADD | Opcode::MSUB | Opcode::SMADDL | Opcode::SMSUBL |
+            Opcode::UMADDL | Opcode::UMSUBL => self.handle_madd(op0, op1, op2, op3, instr.inst.opcode),
             Opcode::UDIV => self.handle_div(op0, op1, op2, false),
             Opcode::SDIV => self.handle_div(op0, op1, op2, true),
             Opcode::EXTR => self.handle_extr(op0, op1, op2, op3),
@@ -518,15 +518,26 @@ impl<'a> Lifter64<'a> {
         op1: Operand,
         op2: Operand,
         op3: Operand,
-        is_sub: bool,
+        opcode: Opcode,
     ) -> crate::Result<()> {
         let (d, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("madd", op0))?;
         let ty = size_ty(sz);
-        let n = self.read_source(op1, ty)?;
-        let m = self.read_source(op2, ty)?;
+        let mut multiplicand = |op| match opcode {
+            Opcode::SMADDL | Opcode::SMSUBL => {
+                let value = self.read_source(op, types::I32)?;
+                Ok(self.builder.ins().sextend(types::I64, value))
+            }
+            Opcode::UMADDL | Opcode::UMSUBL => {
+                let value = self.read_source(op, types::I32)?;
+                Ok(self.builder.ins().uextend(types::I64, value))
+            }
+            _ => self.read_source(op, ty),
+        };
+        let n = multiplicand(op1)?;
+        let m = multiplicand(op2)?;
         let a = self.read_source(op3, ty)?;
         let prod = self.builder.ins().imul(n, m);
-        let result = if is_sub {
+        let result = if matches!(opcode, Opcode::MSUB | Opcode::SMSUBL | Opcode::UMSUBL) {
             self.builder.ins().isub(a, prod)
         } else {
             self.builder.ins().iadd(a, prod)

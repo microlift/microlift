@@ -799,3 +799,15 @@ fn high_multiplication_distinguishes_signed_from_unsigned_products() {
     let out = run(&[0x9b42_7c20, 0x9bc2_7c23, 0xd65f_03c0], ctx);
     assert_eq!((out.x[0], out.x[3]), (u64::MAX, 2));
 }
+
+#[test]
+fn long_multiply_uses_w_sources_and_x_accumulator_for_every_sign() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0x1234_5678_ffff_fffe;
+    ctx.x[2] = 3;
+    ctx.x[3] = 10;
+    let out = run(&[0x9b22_0c20, 0x9ba2_0c24, 0x9b22_8c25, 0x9ba2_8c26, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[5]), (4, 16));
+    let product = u64::from(u32::MAX - 1) * 3;
+    assert_eq!((out.x[4], out.x[6]), (10 + product, 10u64.wrapping_sub(product)));
+}
