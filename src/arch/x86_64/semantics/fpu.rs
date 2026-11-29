@@ -1145,6 +1145,11 @@ impl<'a> Lifter<'a> {
         let empty = self.fpu_empty(0);
         let invalid = self.builder.ins().band_not(invalid, empty);
         let blocked = self.fpu_exception(invalid, 1);
+        let denormal = self.fpu_denormal((m, se));
+        let unavailable = self.builder.ins().bor(empty, invalid);
+        let denormal = self.builder.ins().band_not(denormal, unavailable);
+        let blocked_de = self.fpu_exception(denormal, 2);
+        let blocked = self.builder.ins().bor(blocked, blocked_de);
         let done = self.fpu_begin_result(blocked);
         self.fpu_write_unary((rm, rse));
         self.fpu_end_result(done);

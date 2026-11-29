@@ -1839,3 +1839,24 @@ fn comparisons_signal_denormal_and_defer_pops_when_unmasked() {
         }
     }
 }
+
+#[test]
+fn sqrt_separates_denormal_inputs_from_negative_invalids() {
+    for masked in [true, false] {
+        for sign in [0, 0x8000] {
+            let mut c = stack_context(1, true);
+            c.fpu_cw = (c.fpu_cw & !2) | (u16::from(masked) << 1);
+            c.fpr[0] = [17, sign];
+            let out = run_test(&[0xd9, 0xfa, 0xc3], c);
+            if sign != 0 {
+                assert_eq!(out.fpu_sw & 3, 1);
+                assert_eq!(out.fpr[0], INDEFINITE);
+            } else {
+                assert_eq!(out.fpu_sw & 0x8082, if masked { 2 } else { 0x8082 });
+                if !masked {
+                    assert_eq!(out.fpr, c.fpr);
+                }
+            }
+        }
+    }
+}
