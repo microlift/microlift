@@ -1787,3 +1787,27 @@ fn logarithm_constants_round_from_their_extended_precision_values() {
         }
     }
 }
+
+#[test]
+fn arithmetic_honors_denormal_inputs_before_writing_or_popping() {
+    let memory = 1u32;
+    for masked in [false, true] {
+        for mem in [false, true] {
+            let mut c = stack_context(3, true);
+            c.fpu_cw = (c.fpu_cw & !2) | (u16::from(masked) << 1);
+            c.rax = (&memory as *const u32) as u64;
+            let op = if mem {
+                [0xd8, 0x00, 0xc3]
+            } else {
+                c.fpr[0] = [17, 0];
+                [0xde, 0xc1, 0xc3]
+            };
+            let out = run_test(&op, c);
+            assert_eq!(out.fpu_sw & 0x8082, if masked { 2 } else { 0x8082 });
+            assert_eq!(out.fpu_top, u16::from(masked && !mem));
+            if !masked {
+                assert_eq!(out.fpr, c.fpr);
+            }
+        }
+    }
+}

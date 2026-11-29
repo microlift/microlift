@@ -178,6 +178,18 @@ impl<'a> Lifter<'a> {
         empty
     }
 
+    fn fpu_denormal(&mut self, (mant, se): F80) -> Value {
+        let exp = self.builder.ins().band_imm_u(se, 0x7fff);
+        let tiny = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, mant, 0);
+        self.builder.ins().band(tiny, nonzero)
+    }
+
+    fn fpu_register_operand(&mut self, index: u32) -> (F80, Value) {
+        let value = self.fpu_read_st_raw(index);
+        (value, self.fpu_denormal(value))
+    }
+
     fn fpu_is_quiet_nan(&mut self, (mant, se): F80) -> Value {
         let exp = self.builder.ins().band_imm_u(se, 0x7fff);
         let special = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0x7fff);
@@ -913,12 +925,12 @@ impl<'a> Lifter<'a> {
     fn fpu_binop_operands_raw(
         &mut self,
         instruction: &Instruction,
-    ) -> crate::Result<(u32, F80, F80)> {
+    ) -> crate::Result<(u32, F80, (F80, Value))> {
         match instruction.op_count() {
             0 => {
                 // Implicit popping form, e.g. `faddp` == `faddp st(1), st(0)`.
                 let dst = self.fpu_read_st_raw(1);
-                let src = self.fpu_read_st_raw(0);
+                let src = self.fpu_register_operand(0);
                 Ok((1, dst, src))
             }
             1 => {
@@ -927,13 +939,13 @@ impl<'a> Lifter<'a> {
                 match self.operand_kind(instruction, 0) {
                     OpKind::Memory => {
                         let dst = self.fpu_read_st_raw(0);
-                        let src = self.fpu_load_mem_f80(instruction, 0)?.0;
+                        let src = self.fpu_load_mem_f80(instruction, 0)?;
                         Ok((0, dst, src))
                     }
                     OpKind::Register => {
                         let i = self.fpu_st_index(instruction, 0)?;
                         let dst = self.fpu_read_st_raw(0);
-                        let src = self.fpu_read_st_raw(i);
+                        let src = self.fpu_register_operand(i);
                         Ok((0, dst, src))
                     }
                     other => Err(MicroliftError::UnsupportedInstruction {
@@ -945,7 +957,7 @@ impl<'a> Lifter<'a> {
                 let dst_idx = self.fpu_st_index(instruction, 0)?;
                 let src_idx = self.fpu_st_index(instruction, 1)?;
                 let dst = self.fpu_read_st_raw(dst_idx);
-                let src = self.fpu_read_st_raw(src_idx);
+                let src = self.fpu_register_operand(src_idx);
                 Ok((dst_idx, dst, src))
             }
         }
@@ -1000,7 +1012,7 @@ impl<'a> Lifter<'a> {
         op: FpuOp,
         pop: bool,
     ) -> crate::Result<()> {
-        let (dst_idx, (dm, dse), (sm, sse)) = self.fpu_binop_operands_raw(instruction)?;
+        let (dst_idx, (dm, dse), ((sm, sse), src_denormal)) = self.fpu_binop_operands_raw(instruction)?;
         let empty = self.fpu_operands_empty(instruction);
         // Reverse forms swap operands and share one helper.
         let (kernel, args) = match op {
@@ -1036,9 +1048,12 @@ impl<'a> Lifter<'a> {
         let nan = self.fpu_is_quiet_nan((rm, rse));
         let generated = self.builder.ins().band_not(nan, propagated);
         let invalid = self.builder.ins().bor(generated, operand_invalid);
-        // Stack underflow, invalid arithmetic, then divide by zero. Record just
-        // the highest-priority exception and decide writeback once per site.
-        let mut flags = self.builder.ins().iconst(types::I16, 0);
+        // Invalid operations and division by zero take priority over a denormal input.
+        let dst_denormal = self.fpu_denormal(lhs);
+        let denormal = self.builder.ins().bor(dst_denormal, src_denormal);
+        let denormal = self.builder.ins().band_not(denormal, propagated);
+        let denormal = self.builder.ins().uextend(types::I16, denormal);
+        let mut flags = self.builder.ins().ishl_imm_u(denormal, 1);
         if let Some(divzero) = divzero {
             let ze = self.builder.ins().iconst(types::I16, 4);
             flags = self.builder.ins().select(divzero, ze, flags);
