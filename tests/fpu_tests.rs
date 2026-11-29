@@ -1305,3 +1305,30 @@ fn fld_register_reports_source_underflow_before_destination_overflow() {
         }
     }
 }
+
+#[test]
+fn fstp_of_an_empty_slot_uses_the_destination_format_and_honors_the_invalid_mask() {
+    for masked in [false, true] {
+        let mut data = 0xcafeu64;
+        let mut ctx = stack_context(0, masked);
+        ctx.rax = (&mut data as *mut u64) as u64;
+        let out = run_test(&[0xdd, 0x18, 0xc3], ctx);
+        assert_eq!(
+            data,
+            if masked {
+                0xfff8_0000_0000_0000
+            } else {
+                0xcafe
+            }
+        );
+        assert_eq!(out.fpu_top, if masked { 1 } else { 0 });
+        assert_eq!(out.fpu_sw & 0x41, 0x41);
+        let out = run_test(&[0xdd, 0xd9, 0xc3], ctx); // fstp st(1)
+        if masked {
+            assert_eq!(out.fpr[1], INDEFINITE);
+            assert_eq!(out.fpu_tag, 2);
+        } else {
+            assert_eq!(out.fpr, ctx.fpr);
+        }
+    }
+}

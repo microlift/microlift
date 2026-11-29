@@ -661,6 +661,11 @@ impl<'a> Lifter<'a> {
     /// FST / FSTP - store `ST(0)`: `FST(P) m32/m64`, `FSTP m80` (`fstpt`), `FST(P) ST(i)`; `pop` selects the popping form.
     pub(super) fn handle_fst(&mut self, instruction: &Instruction, pop: bool) -> crate::Result<()> {
         let (mant, se) = self.fpu_read_st_raw(0);
+        let empty = self.fpu_empty(0);
+        self.fpu_clear_c1();
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
+        let (mant, se) = self.fpu_indefinite_if(empty, (mant, se));
         match self.operand_kind(instruction, 0) {
             OpKind::Memory => {
                 let ptr = self.get_mem_ptr(instruction, 0)?;
@@ -697,6 +702,7 @@ impl<'a> Lifter<'a> {
         if pop {
             self.fpu_pop();
         }
+        self.fpu_end_result(done);
         Ok(())
     }
 
