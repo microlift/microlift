@@ -292,3 +292,15 @@ fn four_register_crypto_ops_reject_an_unallocated_opcode_bit() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn doubling_multiply_high_requires_halfword_or_word_elements() {
+    for (bad, good) in [
+        (0x2e3a_b7ed, 0x2e7a_b7ed), // SQRDMULH, byte
+        (0x6efa_b7ed, 0x6eba_b7ed), // SQRDMULH, doubleword
+        (0x5fd8_c053, 0x5f98_c053), // indexed scalar SQDMULH
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
