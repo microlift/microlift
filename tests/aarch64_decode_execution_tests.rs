@@ -858,3 +858,13 @@ fn bitfield_moves_extract_sign_extend_and_preserve_unselected_destination_bits()
     assert_eq!(out.x[4], 0xffff_ffff_8000_00da);
     assert_eq!(out.x[5], (-96i64) as u64); // sign-extended low nibble shifted left 4
 }
+
+#[test]
+fn rmif_rotates_across_bit_zero_and_preserves_unmasked_flags() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 1u64 << 63;
+    (ctx.n, ctx.z, ctx.c, ctx.vf) = (1, 1, 0, 1);
+    // Rotate right 62: input bit 63 supplies C; mask 0b1010 also clears N.
+    let out = run(&[0xba1f_042a, 0xd65f_03c0], ctx);
+    assert_eq!((out.n, out.z, out.c, out.vf), (0, 1, 1, 1));
+}

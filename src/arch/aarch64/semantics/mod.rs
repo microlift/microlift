@@ -183,6 +183,20 @@ impl<'a> Lifter64<'a> {
                 self.mark_written(crate::arch::aarch64::sync::TPIDR_SLOT);
                 Ok(())
             }
+            Opcode::RMIF => {
+                let value = self.read_source(op0, types::I64)?;
+                let Operand::Imm16(shift) = op1 else { return Err(Self::bad_operand("rmif", op1)); };
+                let Operand::Imm16(mask) = op2 else { return Err(Self::bad_operand("rmif", op2)); };
+                let rotated = self.builder.ins().rotr_imm_u(value, i64::from(shift));
+                for (bit, flag) in (0..4).rev().zip(FLAG_ORDER) {
+                    if mask & (1 << bit) != 0 {
+                        let shifted = self.builder.ins().ushr_imm_u(rotated, bit);
+                        let value = self.builder.ins().band_imm_u(shifted, 1);
+                        self.set_flag(flag, value);
+                    }
+                }
+                Ok(())
+            }
             Opcode::SVC => self.handle_svc(op0),
             // Prefetch is an advisory hint and has no register or memory result.
             Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
