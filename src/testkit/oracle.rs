@@ -675,7 +675,25 @@ pub mod unicorn {
                 bail!(e);
             }
 
-            let count = max_insns as usize;
+            // Each emu_start resets Unicorn's count. Across services keep one budget
+            // for guest instructions, excluding the synthetic import stubs.
+            let count = if !import_vas.is_empty() && max_insns != 0 {
+                let mut remaining = max_insns;
+                if let Err(e) = uc.add_code_hook(1, 0, move |uc, pc, _| {
+                    if !import_vas.contains(&pc) {
+                        if remaining == 0 {
+                            let _ = uc.emu_stop();
+                        } else {
+                            remaining -= 1;
+                        }
+                    }
+                }) {
+                    bail!(e);
+                }
+                0
+            } else {
+                usize::try_from(max_insns).unwrap_or(usize::MAX)
+            };
             let mut pc = code_va;
             let result = loop {
                 pending.set(None);

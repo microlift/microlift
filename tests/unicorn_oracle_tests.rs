@@ -1857,3 +1857,15 @@ fn additional_cross_check_preserves_a_custom_return_sentinel() {
     assert_eq!(outcome.exit, microlift::context::ExitReason::Return);
     assert_eq!(stack[15], 0x7000);
 }
+
+#[test]
+fn additional_imports_do_not_restart_the_instruction_budget() {
+    use microlift::testkit::trampoline::{ImportOracle, ImportTable};
+    let code = [0x90, 0xe8,0xfa,0,0,0, 0x90, 0x90, 0x90, 0xc3];
+    let mut handler = |_, _: &mut CpuState| {};
+    let mut imports = ImportTable::new([0x1100], &mut handler);
+    let out = UnicornOracle::new().run_with_imports(&code, CODE_VA, &CpuState::zeroed(), &[], 4, &mut imports);
+    assert_eq!(imports.calls(), 1);
+    assert_eq!(out.state().rip, CODE_VA + 8);
+    assert!(!out.is_halted());
+}
