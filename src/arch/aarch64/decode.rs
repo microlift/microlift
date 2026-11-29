@@ -126,6 +126,10 @@ pub fn control_flow(i: &A64Instr) -> ControlFlow {
         Opcode::RETAASPPC | Opcode::RETABSPPC | Opcode::RETAASPPCR | Opcode::RETABSPPCR => {
             ControlFlow::ret()
         }
+        // Returning from an exception or debug state branches to the saved PC.
+        Opcode::ERET | Opcode::ERETAA | Opcode::ERETAB | Opcode::DRPS => {
+            ControlFlow::indirect_branch()
+        }
         Opcode::Invalid => ControlFlow::invalid(),
         _ => ControlFlow::fallthrough(),
     }

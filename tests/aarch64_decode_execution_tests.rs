@@ -33,3 +33,14 @@ fn reserved_register_processing_selector_does_not_alias_scalar_ops() {
         assert!(!valid(good | 1 << 21));
     }
 }
+
+#[test]
+fn exception_and_debug_returns_have_no_fallthrough() {
+    use microlift::arch::ControlFlowKind;
+    use microlift::arch::aarch64::decode::control_flow;
+    for word in [0xd69f_03e0u32, 0xd69f_0bff, 0xd69f_0fff, 0xd6bf_03e0] {
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(inst.valid);
+        assert_eq!(control_flow(&inst).kind, ControlFlowKind::IndirectBranch);
+    }
+}
