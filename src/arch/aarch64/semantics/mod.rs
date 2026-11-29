@@ -57,10 +57,9 @@ impl<'a> Lifter64<'a> {
             Opcode::ORR => self.handle_logical(op0, op1, op2, LogicOp::Or),
             Opcode::EOR => self.handle_logical(op0, op1, op2, LogicOp::Xor),
             // TST is ANDS to the zero register.
-            Opcode::ANDS => self.handle_ands(op0, op1, op2),
+            Opcode::ANDS | Opcode::BICS => self.handle_ands(op0, op1, op2, instr.inst.opcode == Opcode::BICS),
             Opcode::ORN => self.handle_logical_neg(op0, op1, op2, LogicOp::Or),
             Opcode::EON => self.handle_logical_neg(op0, op1, op2, LogicOp::Xor),
-            // BICS also sets NZ.
             Opcode::BIC => self.handle_logical_neg(op0, op1, op2, LogicOp::And),
             Opcode::CSEL => self.handle_csel(op0, op1, op2, op3),
             Opcode::CSINC => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inc),
@@ -354,13 +353,14 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    /// `ANDS` (and `TST`): AND that sets NZ and clears C and V.
-    fn handle_ands(&mut self, op0: Operand, op1: Operand, op2: Operand) -> crate::Result<()> {
+    /// Flag-setting logical AND and bit-clear (including TST).
+    fn handle_ands(&mut self, op0: Operand, op1: Operand, op2: Operand, invert: bool) -> crate::Result<()> {
         let (d, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ands", op0))?;
         let ty = size_ty(sz);
         let (n, _, n_sp) = decode_reg(op1).ok_or_else(|| Self::bad_operand("ands", op1))?;
         let a = self.read_reg_val(n, n_sp, ty);
         let b = self.read_source(op2, ty)?;
+        let b = if invert { self.builder.ins().bnot(b) } else { b };
         let result = self.builder.ins().band(a, b);
         self.set_nz(result, ty);
         let zero = self.builder.ins().iconst(types::I8, 0);

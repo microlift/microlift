@@ -550,3 +550,15 @@ fn synchronous_debug_traps_terminate_static_control_flow() {
         assert_eq!(control_flow(&inst).kind, ControlFlowKind::Invalid);
     }
 }
+
+#[test]
+fn bics_updates_destination_and_all_four_flags() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x8000_0007;
+    ctx.x[1] = 3;
+    ctx.c = 1;
+    ctx.vf = 1;
+    let out = run(&[0x6a21_0402, 0xd65f_03c0], ctx); // bics w2,w0,w1,lsl #1
+    assert_eq!(out.x[2], 0x8000_0001);
+    assert_eq!((out.n, out.z, out.c, out.vf), (1, 0, 0, 0));
+}
