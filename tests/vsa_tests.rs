@@ -1277,3 +1277,8 @@ fn series_dispatch_after_rotating_pointer_bytes() {
 fn series_dispatch_after_converting_big_endian_address() {
     assert_eq!(dispatch_after(&[0xb8, 0, 0, 0x10, 0, 0x0f, 0xc8]), Some(vec![0x1000]));
 }
+
+#[test]
+fn series_dispatch_after_multiplying_a_table_index() {
+    assert_eq!(dispatch_after(&[0xbb, 0x10, 0, 0, 0, 0x6b, 0xc3, 7]), Some(vec![0x70]));
+}

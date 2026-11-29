@@ -670,6 +670,17 @@ impl ValueSetAnalyzer {
                 });
                 write_reg(&mut out, dst, value);
             }
+            Mnemonic::Imul if inst.op_count() >= 2 => {
+                let last = inst.op_count() - 1;
+                let a = self.eval_operand(state, inst, last - 1);
+                let b = self.eval_operand(state, inst, last);
+                let value = match (a, b) {
+                    (ValueSet::Constant(factor), other) | (other, ValueSet::Constant(factor)) =>
+                        other.map_finite(|v| v.wrapping_mul(factor)),
+                    _ => ValueSet::Top,
+                };
+                write_reg(&mut out, inst.op0_register(), value);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
