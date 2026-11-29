@@ -334,6 +334,10 @@ impl<'a> Lifter<'a> {
             .ins()
             .select(is_subnormal, mant_sub, mant_normal);
         let mant = self.builder.ins().select(is_zero, zero_val, mant);
+        // FLD of binary32/64 quiets a signaling NaN; FLD m80 copies its raw bits.
+        let nan = self.builder.ins().band_not(is_special, is_frac_zero);
+        let quiet = self.builder.ins().bor_imm_u(mant, 1 << 62);
+        let mant = self.builder.ins().select(nan, quiet, mant);
 
         let sign15 = self.builder.ins().ishl_imm_u(sign, 15);
         let se = self.builder.ins().bor(sign15, exp80);

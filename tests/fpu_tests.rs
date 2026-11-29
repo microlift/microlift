@@ -1058,3 +1058,12 @@ fn unnormal_extended_operands_compare_unordered_and_produce_indefinite() {
     let mul = run_test(&[0xd8, 0xc9, 0xc3], ctx); // fmul st(1)
     assert_eq!(mul.fpr[0], [0xc000_0000_0000_0000, 0xffff]);
 }
+
+#[test]
+fn fld_binary64_quiets_signaling_nan_and_preserves_its_payload() {
+    let value = 0xfff0_0000_0000_0123u64;
+    let mut ctx = RegisterContext::default();
+    ctx.rax = &value as *const u64 as u64;
+    let out = run_test(&[0xdd, 0x00, 0xc3], ctx);
+    assert_eq!(out.fpr[7], [0xc000_0000_0000_0000 | (0x123 << 11), 0xffff]);
+}
