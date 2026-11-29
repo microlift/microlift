@@ -1815,3 +1815,11 @@ fn xadd_memory_aliasing_agrees() {
         assert_eq!(ml_mem, uc_mem, "{label}: engines wrote different memory");
     }
 }
+
+#[test]
+fn additional_budget_stop_is_not_a_completed_oracle_result() {
+    let mut uc = UnicornOracle::new();
+    let result = uc.run(&[0x90, 0x90, 0xc3], CODE_VA, &CpuState::zeroed(), &[], 1);
+    assert!(!result.is_halted());
+    assert_eq!(result.state().rip, CODE_VA + 1);
+}

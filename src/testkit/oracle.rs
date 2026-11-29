@@ -133,6 +133,8 @@ pub struct MemImage {
 pub enum OracleExit {
     /// A VM exit or emulator event outside the diffable set; nothing past it is comparable.
     NonDiffable(ExitReason),
+    /// The instruction budget expired before the exit trampoline.
+    BudgetExhausted,
     /// The emulator stopped with an error (payload: raw `uc_error`) before the exit trampoline;
     /// [`differential`] declines the comparison.
     Emulator(i32),
@@ -712,7 +714,8 @@ pub mod unicorn {
             // Keep the scratch stack mapped through the read-back.
             drop(scratch_stack);
             match result {
-                Ok(()) => OracleOutcome::Halted(state),
+                Ok(()) if state.rip == EXIT_TRAMPOLINE => OracleOutcome::Halted(state),
+                Ok(()) => OracleOutcome::Exit { state, reason: OracleExit::BudgetExhausted },
                 Err(e) => OracleOutcome::Exit {
                     state,
                     reason: OracleExit::Emulator(e as i32),
