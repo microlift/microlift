@@ -60,7 +60,7 @@ impl CallAbi {
         let mut placed = Vec::new();
         let mut int_idx = 0usize;
         let mut fp_idx = 0usize;
-        let mut stack_off = self.stack_args.map_or(0, |s| s.reserved_bytes);
+        let mut stack_off = self.stack_args.map(|s| s.reserved_bytes);
 
         for &ty in arg_types.iter().skip(1) {
             if matches!(
@@ -103,9 +103,12 @@ impl CallAbi {
                 }
                 None => {
                     let stack = self.stack_args?;
-                    let loc = ArgLocation::Stack(stack_off);
-                    stack_off += stack.slot_bytes;
-                    loc
+                    if stack.slot_bytes < super::fat_to_cl_type(ty)?.bytes() {
+                        return None;
+                    }
+                    let offset = stack_off?;
+                    stack_off = offset.checked_add(stack.slot_bytes);
+                    ArgLocation::Stack(offset)
                 }
             };
             placed.push((ty, loc));
@@ -129,6 +132,19 @@ impl CallAbi {
         self.place_args(arg_types).is_some()
     }
 
+    pub(crate) fn cache_layout(&self) -> Self {
+        let mut layout = self.clone();
+        // Keep existing preset keys while ignoring caller-chosen diagnostic labels.
+        for preset in [Self::sysv_amd64(), Self::win64()] {
+            layout.name = preset.name;
+            if layout == preset {
+                return layout;
+            }
+        }
+        layout.name = "";
+        layout
+    }
+
     pub fn with_stack_args(mut self, stack_args: StackArgs) -> Self {
         self.stack_args = Some(stack_args);
         self
@@ -138,4 +154,13 @@ impl CallAbi {
         self.host_call_conv = Some(call_conv);
         self
     }
+}
+
+#[cfg(test)]
+#[test]
+fn additional_small_stack_slots_cannot_overlap_wide_arguments() {
+    use FunctionArgumentType::{None, UnsignedDoubleword};
+    let mut abi = CallAbi::sysv_amd64().with_stack_args(StackArgs { reserved_bytes: 0, slot_bytes: 4 });
+    abi.int_arg_regs.clear();
+    assert!(!abi.can_fast_call(&[None, UnsignedDoubleword, UnsignedDoubleword]));
 }

@@ -1815,3 +1815,88 @@ fn xadd_memory_aliasing_agrees() {
         assert_eq!(ml_mem, uc_mem, "{label}: engines wrote different memory");
     }
 }
+
+#[test]
+fn additional_budget_stop_is_not_a_completed_oracle_result() {
+    let mut uc = UnicornOracle::new();
+    let result = uc.run(&[0x90, 0x90, 0xc3], CODE_VA, &CpuState::zeroed(), &[], 1);
+    assert!(!result.is_halted());
+    assert_eq!(result.state().rip, CODE_VA + 1);
+}
+
+#[test]
+fn additional_unicorn_snapshots_keep_both_tls_bases() {
+    let mut init = CpuState::zeroed();
+    init.fs_base = 0x10000;
+    init.gs_base = 0x20000;
+    let out = UnicornOracle::new().run(&[0xc3], CODE_VA, &init, &[], BUDGET);
+    assert_eq!((out.state().fs_base, out.state().gs_base), (init.fs_base, init.gs_base));
+}
+
+#[test]
+fn additional_x87_control_word_survives_an_import_service() {
+    use microlift::testkit::trampoline::{ImportOracle, ImportTable};
+    // fldcw [rdi]; call 0x1100; fnstcw [rdi+2]; movzx eax,word [rdi+2]; ret
+    let code = [0xd9,0x2f, 0xe8,0xf9,0,0,0, 0xd9,0x7f,2, 0x0f,0xb7,0x47,2, 0xc3];
+    let mut words = [0x077fu16, 0];
+    let mut init = CpuState::zeroed();
+    init.gpr[gpr::RDI] = words.as_mut_ptr() as u64;
+    let mut handler = |_, _: &mut CpuState| {};
+    let mut imports = ImportTable::new([0x1100], &mut handler);
+    let out = UnicornOracle::new().run_with_imports(&code, CODE_VA, &init, &[], BUDGET, &mut imports);
+    assert!(out.is_halted());
+    assert_eq!(out.state().gpr[gpr::RAX], 0x077f);
+}
+
+#[test]
+fn additional_cross_check_preserves_a_custom_return_sentinel() {
+    let mut stack = [0u64; 16];
+    let rsp = (&mut stack[15] as *mut u64) as u64;
+    let outcome = LiftTest::new(&[0xc3]).exit_trampoline(Some(0x7000))
+        .reg(|c| c.rsp = rsp).run();
+    assert_eq!(outcome.exit, microlift::context::ExitReason::Return);
+    assert_eq!(stack[15], 0x7000);
+}
+
+#[test]
+fn additional_imports_do_not_restart_the_instruction_budget() {
+    use microlift::testkit::trampoline::{ImportOracle, ImportTable};
+    let code = [0x90, 0xe8,0xfa,0,0,0, 0x90, 0x90, 0x90, 0xc3];
+    let mut handler = |_, _: &mut CpuState| {};
+    let mut imports = ImportTable::new([0x1100], &mut handler);
+    let out = UnicornOracle::new().run_with_imports(&code, CODE_VA, &CpuState::zeroed(), &[], 4, &mut imports);
+    assert_eq!(imports.calls(), 1);
+    assert_eq!(out.state().rip, CODE_VA + 8);
+    assert!(!out.is_halted());
+}
+
+#[test]
+fn additional_automatic_comparison_replays_the_initial_stack() {
+    // inc dword [rsp-16]; mov eax,[rsp-16]; ret
+    let out = LiftTest::new(&[0xff,0x44,0x24,0xf0, 0x8b,0x44,0x24,0xf0, 0xc3]).run();
+    assert_eq!(out.ctx.rax, 1);
+}
+
+#[test]
+fn extra_unicorn_check_starts_at_the_dispatched_resume_instruction() {
+    use microlift::core::VmResumptionPoints;
+    // mov eax,9; inc eax; ret. Resume at inc, with eax = 40.
+    let bytes = [0xb8, 9, 0, 0, 0, 0xff, 0xc0, 0xc3];
+    let out = LiftTest::new(&bytes).at(CODE_VA).resumption(VmResumptionPoints::All)
+        .reg(|ctx| { ctx.rip = CODE_VA + 5; ctx.rax = 40; }).run();
+    assert_eq!(out.ctx.rax, 41);
+}
+
+#[test]
+fn series_x87_status_seed_is_not_compared_to_a_reset_fpu() {
+    // FNSTSW AX exposes the seeded x87 condition code through a GPR.
+    let out = LiftTest::new(&[0xdf, 0xe0, 0xc3]).reg(|ctx| ctx.fpu_sw = 1 << 14).run();
+    assert_eq!(out.ctx.rax as u16, 1 << 14);
+}
+
+#[test]
+fn series_segment_selector_seed_is_preserved_in_automatic_checks() {
+    // MOV AX,FS reads the selector, independent of FS.base.
+    let out = LiftTest::new(&[0x66, 0x8c, 0xe0, 0xc3]).reg(|ctx| ctx.fs = 0x53).run();
+    assert_eq!(out.ctx.rax, 0x53);
+}

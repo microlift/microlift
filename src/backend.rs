@@ -1,19 +1,21 @@
+mod raw;
+
 use crate::Result;
+use crate::arch::x86_64::native_sse;
 use crate::core::link::{BlockLinkEntry, CELL_SYMBOL, ENTRY_SIZE};
 use crate::core::srcloc::{GuestCodeMap, SourceLocMap};
 use crate::core::symbol::{DataImport, DataTarget, HostImport};
 use crate::core::{DataObject, HelperFunction, LiftedCode};
 use cranelift::prelude::*;
-use cranelift_codegen::ir::Function;
+use cranelift_codegen::ir::{ExternalName, Function, GlobalValueData, Opcode};
 use cranelift_codegen::settings::Configurable;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use cranelift_native::builder as native_builder;
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use object::{Object, ObjectSection};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use target_lexicon::Triple;
+use target_lexicon::{Architecture, Triple};
 
 /// What an object file calls a data target; host symbols keep their own names.
 const GUEST_SLIDE_SYMBOL: &str = "__microlift_guest_slide";
@@ -30,7 +32,7 @@ fn object_data_name(import: &DataImport) -> String {
 }
 
 /// A declared-but-uncompiled helper ([`declare_externals`] / [`define_helpers`]).
-type PendingHelper = (cranelift_module::FuncId, Function);
+type PendingHelper = (cranelift_module::FuncId, HelperFunction);
 
 /// Declares the namespace-0 externals (imports `0..n`, then helpers) before the lifted function,
 /// so `FuncId(i) == i`. Helper bodies are compiled later by [`define_helpers`].
@@ -61,18 +63,62 @@ fn declare_externals<M: Module>(
             let id = module
                 .declare_function(helper.name, Linkage::Local, &helper.func.signature)
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
-            Ok((id, helper.func))
+            Ok((id, helper))
         })
         .collect()
 }
 
-/// Refuses a body naming an external nothing was declared for: a dropped import's
-/// `user(0, i)` would otherwise bind to whatever function holds `FuncId(i)`.
-pub(crate) fn check_names(code: &LiftedCode) -> Result<()> {
+/// Cranelift's x64 tail-call lowering requires frame pointers.
+pub(crate) fn flag_builder(arch: Architecture, tail_calls: bool) -> settings::Builder {
+    let mut builder = settings::builder();
+    if tail_calls && arch == Architecture::X86_64 {
+        builder.enable("preserve_frame_pointers").unwrap();
+    }
+    builder
+}
+
+fn has_tail_call(func: &Function) -> bool {
+    func.signature.call_conv.supports_tail_calls()
+        && func
+            .layout
+            .blocks()
+            .filter_map(|block| func.layout.last_inst(block))
+            .any(|inst| {
+                matches!(
+                    func.dfg.insts[inst].opcode(),
+                    Opcode::ReturnCall | Opcode::ReturnCallIndirect
+                )
+            })
+}
+
+/// Checks tail-call requirements and external names before compiling the region.
+/// A dropped import's `user(0, i)` would otherwise bind to whatever function holds `FuncId(i)`.
+pub(crate) fn check_region(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Result<()> {
+    if isa.triple().architecture == Architecture::X86_64
+        && !isa.flags().preserve_frame_pointers()
+        && has_tail_call(&code.func)
+    {
+        return Err(crate::MicroliftError::CraneliftError(
+            "x86-64 tail calls require preserve_frame_pointers=true".into(),
+        ));
+    }
     let functions = code.imports.len() + code.helpers.len();
     let data =
         !code.link_sites.is_empty() as usize + code.data_objects.len() + code.data_imports.len();
-    for name in code.func.params.user_named_funcs().values() {
+    for (reference, name) in code.func.params.user_named_funcs().iter() {
+        if native_sse::is_metadata(name) {
+            // Only unreferenced names are metadata. Reject an actual call or address in this namespace.
+            let symbol = ExternalName::user(reference);
+            if !code.func.dfg.ext_funcs.values().any(|f| f.name == symbol)
+                && !code
+                    .func
+                    .global_values
+                    .values()
+                    .any(|v| matches!(v, GlobalValueData::Symbol { name, .. } if name == &symbol))
+            {
+                continue;
+            }
+        }
         let declared = match name.namespace {
             0 => functions,
             1 => data,
@@ -96,9 +142,19 @@ fn guest_code_map(ctx: &cranelift_codegen::Context, source_map: SourceLocMap) ->
         .unwrap_or_default()
 }
 
-fn define_helpers<M: Module>(module: &mut M, pending: Vec<PendingHelper>) -> Result<()> {
-    for (id, func) in pending {
-        let mut ctx = cranelift_codegen::Context::for_function(func);
+fn define_helpers<M: Module>(
+    module: &mut M,
+    pending: Vec<PendingHelper>,
+    bodies: native_sse::Bodies,
+) -> Result<()> {
+    for (id, helper) in pending {
+        if let Some(bytes) = bodies.get(helper.name) {
+            module
+                .define_function_bytes(id, 16, bytes, &[])
+                .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
+            continue;
+        }
+        let mut ctx = cranelift_codegen::Context::for_function(helper.func);
         module
             .define_function(id, &mut ctx)
             .map_err(|e| crate::MicroliftError::CraneliftError(format!("{e:?}")))?;
@@ -273,8 +329,10 @@ pub struct CraneliftBackend {
 }
 
 impl CraneliftBackend {
+    /// Creates a native JIT. On x86-64 it keeps frame pointers for pinned block-link tail calls.
     pub fn new() -> Result<Self> {
-        Self::with_flags(settings::Flags::new(settings::builder()), &[])
+        let flags = settings::Flags::new(flag_builder(Architecture::host(), true));
+        Self::with_flags(flags, &[])
     }
 
     /// A `TargetIsa` for the host. `isa_settings` are `(name, value)` overrides applied over
@@ -349,8 +407,8 @@ impl CraneliftBackend {
 
     /// [`compile_lifted`](Self::compile_lifted) plus the host-code -> guest map.
     ///
-    /// Offsets are relative to the function pointer ([`GuestCodeMap::lookup_host_addr`]); empty
-    /// unless `emit_source_locs` is on.
+    /// The pointer is the callable entry. Map offsets are relative to the body; for
+    /// pinned regions use [`Self::compile_lifted_region`] to obtain its address.
     pub fn compile_lifted_with_map(
         &mut self,
         code: LiftedCode,
@@ -366,7 +424,9 @@ impl CraneliftBackend {
         &mut self,
         code: LiftedCode,
     ) -> Result<(CompiledRegion, GuestCodeMap)> {
-        check_names(&code)?;
+        check_region(&code, self.isa())?;
+        let mut code = code;
+        let bodies = native_sse::bind(&mut code, self.isa().triple().architecture, true);
         let source_map = code.source_map;
         let (function_names, data_names) = self.resolve_imports(&code);
         // First, so it is `DataId(0)` (`ExternalName::user(1, 0)`).
@@ -386,7 +446,7 @@ impl CraneliftBackend {
         // Read inside `define_region`, before the owning context is recycled.
         let (ids, map) = define_region(&mut self.module, code.func, code.entry_thunk, source_map)?;
 
-        define_helpers(&mut self.module, pending)?;
+        define_helpers(&mut self.module, pending, bodies)?;
         self.module
             .finalize_definitions()
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
@@ -428,8 +488,6 @@ pub fn isa_fingerprint(isa: &dyn isa::TargetIsa) -> u64 {
 }
 
 fn missing_arch_feature(triple: &Triple) -> Option<&'static str> {
-    use target_lexicon::Architecture;
-
     Some(match triple.architecture {
         Architecture::X86_64 | Architecture::X86_64h | Architecture::X86_32(_) => "arch-x86",
         Architecture::Aarch64(_) => "arch-arm64",
@@ -452,6 +510,15 @@ impl ArtifactBackend {
         triple: Option<&str>,
         flags: Option<settings::Flags>,
         isa_settings: &[(&str, &str)],
+    ) -> Result<Arc<dyn isa::TargetIsa>> {
+        Self::isa_for_region(triple, flags, isa_settings, false)
+    }
+
+    fn isa_for_region(
+        triple: Option<&str>,
+        flags: Option<settings::Flags>,
+        isa_settings: &[(&str, &str)],
+        tail_calls: bool,
     ) -> Result<Arc<dyn isa::TargetIsa>> {
         let triple_obj = if let Some(t) = triple {
             t.parse::<Triple>().map_err(|_| {
@@ -480,11 +547,9 @@ impl ArtifactBackend {
         }
 
         let isa = isa_builder
-            .finish(if let Some(f) = flags {
-                f
-            } else {
-                settings::Flags::new(settings::builder())
-            })
+            .finish(flags.unwrap_or_else(|| {
+                settings::Flags::new(flag_builder(triple_obj.architecture, tail_calls))
+            }))
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
 
         Ok(isa)
@@ -525,15 +590,17 @@ impl ArtifactBackend {
         flags: Option<settings::Flags>,
         isa_settings: &[(&str, &str)],
     ) -> Result<(Vec<u8>, GuestCodeMap)> {
+        let isa = Self::isa_for_region(triple, flags, isa_settings, has_tail_call(&code.func))?;
+        check_region(&code, isa.as_ref())?;
+        let mut code = code;
+        let bodies = native_sse::bind(&mut code, isa.triple().architecture, true);
         let source_map = code.source_map;
-        let isa = Self::get_isa(triple, flags, isa_settings)?;
         let obj_builder =
             ObjectBuilder::new(isa, "lifted", cranelift_module::default_libcall_names())
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
         let mut module = ObjectModule::new(obj_builder);
 
         // First, so it is `DataId(0)`; in an object it lands in `.bss` (the uninstalled state).
-        check_names(&code)?;
         let data_names: Vec<String> = code.data_imports.iter().map(object_data_name).collect();
         let function_names: Vec<String> = code.imports.iter().map(object_function_name).collect();
         define_module_data(
@@ -546,7 +613,7 @@ impl ArtifactBackend {
 
         let (_id, map) = define_region(&mut module, code.func, code.entry_thunk, source_map)?;
 
-        define_helpers(&mut module, pending)?;
+        define_helpers(&mut module, pending, bodies)?;
 
         let product = module.finish();
         let bytes = product
@@ -573,8 +640,9 @@ impl ArtifactBackend {
 
     /// [`compile_to_raw`](Self::compile_to_raw) for a [`LiftedCode`].
     ///
-    /// Raw extraction drops the symbol table and all non-code (data tables, their relocations);
-    /// prefer [`compile_lifted_to_object`](Self::compile_lifted_to_object) with helpers or data.
+    /// Raw extraction binds native SSE helper calls inside the text section. It drops the
+    /// symbol table and non-code data. Use [`compile_lifted_to_object`](Self::compile_lifted_to_object)
+    /// for regions that depend on other helpers or data.
     pub fn compile_lifted_to_raw(
         code: LiftedCode,
         triple: Option<&str>,
@@ -594,18 +662,7 @@ impl ArtifactBackend {
         let obj = object::File::parse(&*obj_bytes)
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
 
-        let section = obj
-            .sections()
-            .find(|s| s.kind() == object::SectionKind::Text)
-            .ok_or_else(|| {
-                crate::MicroliftError::CraneliftError("failed to find text section".into())
-            })?;
-
-        let bytes = section
-            .data()
-            .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
-
-        Ok((bytes.to_vec(), map))
+        Ok((raw::text(&obj)?, map))
     }
 
     /// A Capstone engine for `triple` (host when `None`).
@@ -630,6 +687,7 @@ impl ArtifactBackend {
             Architecture::Riscv64(_) => Capstone::new()
                 .riscv()
                 .mode(capstone::arch::riscv::ArchMode::RiscV64)
+                .extra_mode([capstone::arch::riscv::ArchExtraMode::RiscVC].into_iter())
                 .build()
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?,
             Architecture::Aarch64(_) => Capstone::new()

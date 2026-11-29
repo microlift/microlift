@@ -2,7 +2,7 @@
 //!
 //! Free `emit_*` builders over raw `(mant: i64, se: i32)` pairs (explicit integer bit at 63; `se` = sign at bit 15, biased exponent below).
 //! Free so one body serves inline emission and outlined helpers ([`F80Kernel`]), the default.
-//! Subnormal results flush to zero, NaN results are the QNaN indefinite, and [`emit_f80_trig`] is reduced but not correctly rounded.
+//! Invalid non-NaN operations return the QNaN indefinite, and [`emit_f80_trig`] is reduced but not correctly rounded.
 
 use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
@@ -25,6 +25,19 @@ fn exp_of(b: &mut FunctionBuilder, se: Value) -> Value {
     b.ins().band_imm_u(se, EXP_MAX)
 }
 
+/// Expand a finite subnormal into the normalized significand and signed exponent
+/// expected by the multiply, divide and square-root kernels. A pseudo-denormal
+/// already has its integer bit set and denotes exponent one.
+fn normalized_operand(b: &mut FunctionBuilder, mant: Value, exp: Value) -> (Value, Value) {
+    let tiny = b.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+    let zeros = b.ins().clz(mant);
+    let shifted = b.ins().ishl(mant, zeros);
+    let shift = b.ins().ireduce(types::I32, zeros);
+    let one = b.ins().iconst(types::I32, 1);
+    let adjusted = b.ins().isub(one, shift);
+    (b.ins().select(tiny, shifted, mant), b.ins().select(tiny, adjusted, exp))
+}
+
 fn frac_of(b: &mut FunctionBuilder, mant: Value) -> Value {
     b.ins().band_imm_u(mant, FRAC_MASK)
 }
@@ -38,7 +51,13 @@ fn is_nan(b: &mut FunctionBuilder, mant: Value, se: Value) -> Value {
     let em = is_exp_max(b, se);
     let f = frac_of(b, mant);
     let fnz = b.ins().icmp_imm_s(IntCC::NotEqual, f, 0);
-    b.ins().band(em, fnz)
+    let nan = b.ins().band(em, fnz);
+    // Any nonzero exponent without an explicit integer bit is unsupported.
+    let exp = exp_of(b, se);
+    let nonzero = b.ins().icmp_imm_s(IntCC::NotEqual, exp, 0);
+    let no_integer_bit = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
+    let unsupported = b.ins().band(nonzero, no_integer_bit);
+    b.ins().bor(nan, unsupported)
 }
 
 fn is_inf(b: &mut FunctionBuilder, mant: Value, se: Value) -> Value {
@@ -66,6 +85,40 @@ fn qnan(b: &mut FunctionBuilder) -> (Value, Value) {
     (m, se)
 }
 
+// Called for a NaN or unsupported operand. Only a genuine NaN carries a payload.
+fn quiet_operand(b: &mut FunctionBuilder, mant: Value, se: Value) -> (Value, Value) {
+    let valid = b.ins().icmp_imm_s(IntCC::SignedLessThan, mant, 0);
+    let quiet = b.ins().bor_imm_u(mant, 1 << 62);
+    let (qm, qse) = qnan(b);
+    (b.ins().select(valid, quiet, qm), b.ins().select(valid, se, qse))
+}
+
+// x87 prefers a quiet over a signaling NaN, then the larger significand.
+fn binary_nan(
+    b: &mut FunctionBuilder, am: Value, ase: Value, bm: Value, bse: Value,
+    a_nan: Value, b_nan: Value,
+) -> (Value, Value) {
+    let larger = b.ins().icmp(IntCC::UnsignedGreaterThan, am, bm);
+    let equal = b.ins().icmp(IntCC::Equal, am, bm);
+    let a_positive = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, ase, 0x8000);
+    let tie = b.ins().band(equal, a_positive);
+    let prefer_a = b.ins().bor(larger, tie);
+    let prefer_a = b.ins().bor_not(prefer_a, b_nan);
+    let choose_a = b.ins().band(a_nan, prefer_a);
+    let mant = b.ins().select(choose_a, am, bm);
+    let se = b.ins().select(choose_a, ase, bse);
+    let mant = b.ins().bor_imm_u(mant, 1 << 62);
+
+    // An unsupported extended encoding makes the result indefinite even with a NaN peer.
+    let a_bad = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, am, 0);
+    let b_bad = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bm, 0);
+    let a_bad = b.ins().band(a_nan, a_bad);
+    let b_bad = b.ins().band(b_nan, b_bad);
+    let bad = b.ins().bor(a_bad, b_bad);
+    let (qm, qse) = qnan(b);
+    (b.ins().select(bad, qm, mant), b.ins().select(bad, qse, se))
+}
+
 fn inf(b: &mut FunctionBuilder, sign: Value) -> (Value, Value) {
     let m = b.ins().iconst(types::I64, INT_BIT);
     let e = b.ins().iconst(types::I32, EXP_MAX);
@@ -84,11 +137,65 @@ fn signed_zero(b: &mut FunctionBuilder, sign: Value) -> (Value, Value) {
 /// Returns `(sig_rounded, exp_carry_i32)`.
 fn round_significand(b: &mut FunctionBuilder, sig: Value, inc: Value) -> (Value, Value) {
     let sig_r = b.ins().iadd(sig, inc);
-    let carry = b.ins().icmp_imm_s(IntCC::Equal, sig_r, 0);
+    let carry = b.ins().icmp(IntCC::UnsignedLessThan, sig_r, sig);
     let msb = b.ins().iconst(types::I64, INT_BIT);
     let sig_final = b.ins().select(carry, msb, sig_r);
     let exp_carry = b.ins().uextend(types::I32, carry);
     (sig_final, exp_carry)
+}
+
+fn precision_unit(b: &mut FunctionBuilder, cw: Value) -> Value {
+    let pc = b.ins().band_imm_u(cw, 0x300);
+    let single = b.ins().icmp_imm_s(IntCC::Equal, pc, 0);
+    let double = b.ins().icmp_imm_s(IntCC::Equal, pc, 0x200);
+    let single_unit = b.ins().iconst(types::I64, 1i64 << 40);
+    let double_unit = b.ins().iconst(types::I64, 1 << 11);
+    let one = b.ins().iconst(types::I64, 1);
+    let unit = b.ins().select(double, double_unit, one);
+    b.ins().select(single, single_unit, unit)
+}
+
+/// Round directly from an extended significand and its discarded tail at the guest precision.
+fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Value,
+                    nearest: Value, inexact: Value) -> (Value, Value, Value, Value) {
+    let unit = precision_unit(b, cw);
+    let mask = b.ins().iadd_imm_s(unit, -1);
+    let tail = b.ins().band(q, mask);
+    let kept = b.ins().band_not(q, mask);
+    let half = b.ins().ushr_imm_u(unit, 1);
+    let above = b.ins().icmp(IntCC::UnsignedGreaterThan, tail, half);
+    let halfway = b.ins().icmp(IntCC::Equal, tail, half);
+    let odd = b.ins().band(kept, unit);
+    let odd = b.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
+    let sticky_or_odd = b.ins().bor(inexact, odd);
+    let tie_up = b.ins().band(halfway, sticky_or_odd);
+    let reduced_nearest = b.ins().bor(above, tie_up);
+    let reduced = b.ins().icmp_imm_s(IntCC::NotEqual, unit, 1);
+    let nearest = b.ins().select(reduced, reduced_nearest, nearest);
+    let discarded = b.ins().icmp_imm_s(IntCC::NotEqual, tail, 0);
+    let inexact = b.ins().bor(inexact, discarded);
+    let rc = b.ins().band_imm_u(cw, 0xc00);
+    let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+    let down = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
+    let up = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
+    let away = b.ins().select(negative, down, up);
+    let directed = b.ins().band(away, inexact);
+    let round_up = b.ins().select(use_nearest, nearest, directed);
+    let zero = b.ins().iconst(types::I64, 0);
+    let inc = b.ins().select(round_up, unit, zero);
+    let (sig, carry) = round_significand(b, kept, inc);
+    (sig, carry, inexact, round_up)
+}
+
+/// Keep status in the spare high bits of the exponent result for the two-register helper ABI.
+fn pack_rounding_status(b: &mut FunctionBuilder, m: Value, se: Value, inexact: Value, round_up: Value) -> (Value, Value) {
+    let up = b.ins().band(inexact, round_up);
+    let precision = b.ins().uextend(types::I32, inexact);
+    let precision = b.ins().ishl_imm_u(precision, 16);
+    let up = b.ins().uextend(types::I32, up);
+    let up = b.ins().ishl_imm_u(up, 17);
+    let status = b.ins().bor(precision, up);
+    (m, b.ins().bor(se, status))
 }
 
 /// Select the special-case result for `a op b` from the normal-path `(nm, nse)` and operand classes; `mode` picks multiply vs divide combinations.
@@ -104,6 +211,7 @@ fn apply_specials_mul(
     b_inf: Value,
     a_zero: Value,
     b_zero: Value,
+    nan: (Value, Value),
 ) -> (Value, Value) {
     let (zm, zse) = signed_zero(b, sign);
     let (im, ise) = inf(b, sign);
@@ -133,8 +241,8 @@ fn apply_specials_mul(
         b.ins().select(inf_x_zero, qse, se),
     );
     (m, se) = (
-        b.ins().select(any_nan, qm, m),
-        b.ins().select(any_nan, qse, se),
+        b.ins().select(any_nan, nan.0, m),
+        b.ins().select(any_nan, nan.1, se),
     );
     (m, se)
 }
@@ -160,6 +268,43 @@ fn clamp_over_under(
     (m, se)
 }
 
+/// Pack a normalized product or quotient. For a subnormal, round once using the
+/// unrounded significand and the discarded remainder at the original precision.
+fn pack_product(
+    b: &mut FunctionBuilder, sign: Value, exp: Value, sig: Value, round_up: Value, sticky: Value,
+) -> (Value, Value) {
+    let inc = b.ins().uextend(types::I64, round_up);
+    let (rounded, carry) = round_significand(b, sig, inc);
+    let normal_exp = b.ins().iadd(exp, carry);
+    let normal_se = compose_se(b, sign, normal_exp);
+    let (nm, nse) = clamp_over_under(b, sign, normal_exp, rounded, normal_se);
+
+    // With exp <= 0, bit -exp of sig is the guard bit for the subnormal result.
+    let guard_pos = b.ins().ineg(exp);
+    let at_guard = b.ins().ushr(sig, guard_pos);
+    let keep = b.ins().ushr_imm_u(at_guard, 1);
+    let guard = b.ins().band_imm_u(at_guard, 1);
+    let one = b.ins().iconst(types::I64, 1);
+    let guard_weight = b.ins().ishl(one, guard_pos);
+    let below = b.ins().iadd_imm_s(guard_weight, -1);
+    let lost = b.ins().band(sig, below);
+    let lost = b.ins().icmp_imm_s(IntCC::NotEqual, lost, 0);
+    let sticky = b.ins().bor(lost, sticky);
+    let sticky = b.ins().uextend(types::I64, sticky);
+    let odd_or_sticky = b.ins().bor(keep, sticky);
+    let increment = b.ins().band(guard, odd_or_sticky);
+    let denorm = b.ins().iadd(keep, increment);
+    let too_small = b.ins().icmp_imm_s(IntCC::SignedLessThan, exp, -63);
+    let zero = b.ins().iconst(types::I64, 0);
+    let denorm = b.ins().select(too_small, zero, denorm);
+    // Rounding the largest subnormal up produces the minimum normal.
+    let int_bit = b.ins().ushr_imm_u(denorm, 63);
+    let de = b.ins().ireduce(types::I32, int_bit);
+    let dse = compose_se(b, sign, de);
+    let tiny = b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, exp, 0);
+    (b.ins().select(tiny, denorm, nm), b.ins().select(tiny, dse, nse))
+}
+
 pub fn emit_f80_mul(
     b: &mut FunctionBuilder,
     am: Value,
@@ -175,10 +320,14 @@ pub fn emit_f80_mul(
 
     let a_nan = is_nan(b, am, ase);
     let b_nan = is_nan(b, bm, bse);
+    let nan = binary_nan(b, am, ase, bm, bse, a_nan, b_nan);
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
     let a_zero = is_zero(b, am, ase);
     let b_zero = is_zero(b, bm, bse);
+
+    let (am, exp_a) = normalized_operand(b, am, exp_a);
+    let (bm, exp_b) = normalized_operand(b, bm, exp_b);
 
     // 128-bit product of significands in [2^63, 2^64): MSB at bit 126 or 127.
     let pa = b.ins().uextend(types::I128, am);
@@ -214,18 +363,14 @@ pub fn emit_f80_mul(
     };
     let tie = b.ins().band(eq, odd);
     let round_up = b.ins().bor(gt, tie);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, sig, inc);
+    let sticky = b.ins().icmp_imm_s(IntCC::NotEqual, rem, 0);
 
     // Biased result exponent: ea + eb - bias + top + carry.
     let esum = b.ins().iadd(exp_a, exp_b);
     let esum = b.ins().iadd_imm_s(esum, -BIAS);
-    let esum = b.ins().iadd(esum, top);
-    let exp = b.ins().iadd(esum, exp_carry);
-
-    let nse = compose_se(b, sign, exp);
-    let (nm, nse) = clamp_over_under(b, sign, exp, sig_r, nse);
-    apply_specials_mul(b, nm, nse, sign, a_nan, b_nan, a_inf, b_inf, a_zero, b_zero)
+    let exp = b.ins().iadd(esum, top);
+    let (nm, nse) = pack_product(b, sign, exp, sig, round_up, sticky);
+    apply_specials_mul(b, nm, nse, sign, a_nan, b_nan, a_inf, b_inf, a_zero, b_zero, nan)
 }
 
 /// Unsigned 128-bit division by restoring shift/subtract, returning `(quotient, remainder)`; the backend has no `udiv.i128`.
@@ -314,10 +459,14 @@ pub fn emit_f80_div(
 
     let a_nan = is_nan(b, am, ase);
     let b_nan = is_nan(b, bm, bse);
+    let nan = binary_nan(b, am, ase, bm, bse, a_nan, b_nan);
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
     let a_zero = is_zero(b, am, ase);
     let b_zero = is_zero(b, bm, bse);
+
+    let (am, exp_a) = normalized_operand(b, am, exp_a);
+    let (bm, exp_b) = normalized_operand(b, bm, exp_b);
 
     // Q = floor(am * 2^64 / bm), R = remainder.  am,bm in [2^63,2^64) ->
     // Q in (2^63, 2^65).
@@ -365,18 +514,15 @@ pub fn emit_f80_div(
         b.ins().bor(gt, tie)
     };
     let round_up = b.ins().select(is_big, round_big, round_small);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, sig, inc);
+    let extra_bit = b.ins().band(is_big, guard_big);
+    let sticky = b.ins().bor(r_nz, extra_bit);
 
     // Biased result exponent: ea - eb + (bias - 1) + is_big + carry.
     let ediff = b.ins().isub(exp_a, exp_b);
     let ediff = b.ins().iadd_imm_s(ediff, BIAS - 1);
     let big_adj = b.ins().uextend(types::I32, is_big);
-    let ediff = b.ins().iadd(ediff, big_adj);
-    let exp = b.ins().iadd(ediff, exp_carry);
-
-    let nse = compose_se(b, sign, exp);
-    let (nm, nse) = clamp_over_under(b, sign, exp, sig_r, nse);
+    let exp = b.ins().iadd(ediff, big_adj);
+    let (nm, nse) = pack_product(b, sign, exp, sig, round_up, sticky);
 
     let (zm, zse) = signed_zero(b, sign);
     let (im, ise) = inf(b, sign);
@@ -412,8 +558,8 @@ pub fn emit_f80_div(
     // NaN operand
     let any_nan = b.ins().bor(a_nan, b_nan);
     (m, se) = (
-        b.ins().select(any_nan, qm, m),
-        b.ins().select(any_nan, qse, se),
+        b.ins().select(any_nan, nan.0, m),
+        b.ins().select(any_nan, nan.1, se),
     );
     (m, se)
 }
@@ -442,6 +588,20 @@ pub fn emit_f80_add(
     bm: Value,
     bse: Value,
 ) -> (Value, Value) {
+    let cw = b.ins().iconst(types::I32, 0x37f);
+    let (mant, packed) = emit_f80_sum_cw(b, am, ase, bm, bse, cw, false);
+    (mant, b.ins().band_imm_u(packed, 0xffff))
+}
+
+pub(super) fn emit_f80_sum_cw(
+    b: &mut FunctionBuilder, am: Value, ase: Value, bm: Value, bse: Value,
+    cw: Value, subtract: bool,
+) -> (Value, Value) {
+    let bse = if subtract {
+        let neg = b.ins().bxor_imm_u(bse, 0x8000);
+        let nan = is_nan(b, bm, bse);
+        b.ins().select(nan, bse, neg)
+    } else { bse };
     let sign_a = sign_of(b, ase);
     let sign_b = sign_of(b, bse);
     let exp_a = exp_of(b, ase);
@@ -449,8 +609,13 @@ pub fn emit_f80_add(
 
     let a_nan = is_nan(b, am, ase);
     let b_nan = is_nan(b, bm, bse);
+    let nan = binary_nan(b, am, ase, bm, bse, a_nan, b_nan);
     let a_inf = is_inf(b, am, ase);
     let b_inf = is_inf(b, bm, bse);
+
+    let one_exp = b.ins().iconst(types::I32, 1);
+    let exp_a = b.ins().umax(exp_a, one_exp);
+    let exp_b = b.ins().umax(exp_b, one_exp);
 
     // Order by exponent: `hi` gets the larger-or-equal exponent.
     let a_ge = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, exp_a, exp_b);
@@ -530,12 +695,12 @@ pub fn emit_f80_add(
     let sub_sign = b.ins().select(hi_ge, hi_sign, lo_sign);
     let diff_zero = b.ins().icmp(IntCC::Equal, diff, zero128);
     let cz = clz128(b, diff);
+    let cz = b.ins().ireduce(types::I32, cz);
+    let available = b.ins().iadd_imm_s(exp_hi, -1);
+    let cz = b.ins().umin(cz, available);
     let cz128 = b.ins().uextend(types::I128, cz);
     let sub_res = b.ins().ishl(diff, cz128);
-    let sub_exp = {
-        let cz32 = b.ins().ireduce(types::I32, cz);
-        b.ins().isub(exp_hi, cz32)
-    };
+    let sub_exp = b.ins().isub(exp_hi, cz);
 
     let res128 = b.ins().select(same_sign, add_res, sub_res);
     let res_exp = b.ins().select(same_sign, add_exp, sub_exp);
@@ -557,19 +722,47 @@ pub fn emit_f80_add(
         b.ins().icmp_imm_s(IntCC::NotEqual, o, 0)
     };
     let tie = b.ins().band(eq, odd);
-    let round_up = b.ins().bor(gt, tie);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, keep, inc);
+    let nearest = b.ins().bor(gt, tie);
+    let inexact = b.ins().icmp_imm_s(IntCC::NotEqual, round_bits, 0);
+    let negative = b.ins().icmp_imm_s(IntCC::NotEqual, res_sign, 0);
+    let (sig_r, exp_carry, inexact, round_up) = round_controlled(b, cw, negative, keep, nearest, inexact);
     let final_exp = b.ins().iadd(res_exp, exp_carry);
 
-    let nse = compose_se(b, res_sign, final_exp);
-    let (nm, nse) = clamp_over_under(b, res_sign, final_exp, sig_r, nse);
+    // At the minimum exponent, an absent integer bit encodes a subnormal or zero.
+    let normal = b.ins().icmp_imm_s(IntCC::SignedLessThan, sig_r, 0);
+    let zero_exp = b.ins().iconst(types::I32, 0);
+    let encoded_exp = b.ins().select(normal, final_exp, zero_exp);
+    let nse = compose_se(b, res_sign, encoded_exp);
+    let overflow = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, final_exp, EXP_MAX);
+    let om = b.ins().band_imm_u(cw, 8);
+    let masked = b.ins().icmp_imm_s(IntCC::NotEqual, om, 0);
+    let rc = b.ins().band_imm_u(cw, 0xc00);
+    let nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+    let up = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
+    let down = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
+    let away = b.ins().select(negative, down, up);
+    let to_inf = b.ins().bor(nearest, away);
+    let (im, ise) = inf(b, res_sign);
+    let unit = precision_unit(b, cw);
+    let largest = b.ins().ineg(unit);
+    let max_exp = b.ins().iconst(types::I32, EXP_MAX - 1);
+    let max_se = compose_se(b, res_sign, max_exp);
+    let masked_m = b.ins().select(to_inf, im, largest);
+    let masked_se = b.ins().select(to_inf, ise, max_se);
+    // With overflow unmasked, x87 commits the rounded result with an exponent bias of -24576.
+    let wrapped = b.ins().iadd_imm_s(final_exp, -0x6000);
+    let wrapped_se = compose_se(b, res_sign, wrapped);
+    let overflow_m = b.ins().select(masked, masked_m, sig_r);
+    let overflow_se = b.ins().select(masked, masked_se, wrapped_se);
+    let nm = b.ins().select(overflow, overflow_m, sig_r);
+    let nse = b.ins().select(overflow, overflow_se, nse);
 
-    // Exact cancellation (effective subtraction to zero) -> +0.
+    // Only exact cancellation takes its sign from the rounding direction.
     let not_same = b.ins().bxor_imm_u(same_sign, 1);
     let cancel = b.ins().band(not_same, diff_zero);
     let zero_m = b.ins().iconst(types::I64, 0);
-    let zero_se = b.ins().iconst(types::I32, 0);
+    let cancel_sign = b.ins().uextend(types::I32, down);
+    let zero_se = b.ins().ishl_imm_u(cancel_sign, 15);
     let nm = b.ins().select(cancel, zero_m, nm);
     let nse = b.ins().select(cancel, zero_se, nse);
 
@@ -587,9 +780,61 @@ pub fn emit_f80_add(
     let se = b.ins().select(any_inf, ise, nse);
     let m = b.ins().select(inf_nan, qm, m);
     let se = b.ins().select(inf_nan, qse, se);
-    let m = b.ins().select(any_nan, qm, m);
-    let se = b.ins().select(any_nan, qse, se);
-    (m, se)
+    let m = b.ins().select(any_nan, nan.0, m);
+    let se = b.ins().select(any_nan, nan.1, se);
+    let special = b.ins().bor(any_inf, any_nan);
+    let overflow = b.ins().band_not(overflow, special);
+    let saturate = b.ins().band(overflow, masked);
+    let round_up = b.ins().select(saturate, to_inf, round_up);
+    let inexact = b.ins().bor(inexact, saturate);
+    let inexact = b.ins().band_not(inexact, special);
+    let (m, packed) = pack_rounding_status(b, m, se, inexact, round_up);
+    let overflow = b.ins().uextend(types::I32, overflow);
+    let overflow = b.ins().ishl_imm_u(overflow, 18);
+    let packed = b.ins().bor(packed, overflow);
+
+    // Below the minimum normal, extended sums are exact multiples of the smallest
+    // subnormal. At exponent 1, keep is therefore the entire nonzero magnitude.
+    let min_exp = b.ins().icmp_imm_s(IntCC::Equal, res_exp, 1);
+    let subnormal = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, keep, 0);
+    let subnormal = b.ins().band(min_exp, subnormal);
+    let subnormal = b.ins().band_not(subnormal, special);
+    let tiny = b.create_block();
+    let done = b.create_block();
+    b.append_block_param(done, types::I64);
+    b.append_block_param(done, types::I32);
+    b.ins().brif(subnormal, tiny, &[], done, &[m.into(), packed.into()]);
+    b.switch_to_block(tiny);
+    b.seal_block(tiny);
+
+    // Detect tininess after rounding with an unrestricted exponent. A value may
+    // still round up to minimum normal later, on the coarser subnormal grid.
+    let zeros = b.ins().clz(keep);
+    let normalized = b.ins().ishl(keep, zeros);
+    let zeros = b.ins().ireduce(types::I32, zeros);
+    let no_tail = b.ins().iconst(types::I8, 0);
+    let (sig, carry, wrapped_inexact, rounded_up) =
+        round_controlled(b, cw, negative, normalized, no_tail, no_tail);
+    let exp = b.ins().isub(one_exp, zeros);
+    let exp = b.ins().iadd(exp, carry);
+    let underflow = b.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 1);
+    let um = b.ins().band_imm_u(cw, 0x10);
+    let unmasked = b.ins().icmp_imm_s(IntCC::Equal, um, 0);
+    let wrap = b.ins().band(underflow, unmasked);
+    let adjusted = b.ins().iadd_imm_s(exp, 0x6000);
+    let adjusted = compose_se(b, res_sign, adjusted);
+    let (_, adjusted) = pack_rounding_status(b, sig, adjusted, wrapped_inexact, rounded_up);
+    let m = b.ins().select(wrap, sig, m);
+    let packed = b.ins().select(wrap, adjusted, packed);
+    let signal = b.ins().bor(unmasked, inexact);
+    let signal = b.ins().band(signal, underflow);
+    let signal = b.ins().uextend(types::I32, signal);
+    let signal = b.ins().ishl_imm_u(signal, 19);
+    let packed = b.ins().bor(packed, signal);
+    b.ins().jump(done, &[m.into(), packed.into()]);
+    b.switch_to_block(done);
+    b.seal_block(done);
+    (b.block_params(done)[0], b.block_params(done)[1])
 }
 
 /// Emit `a - b` (implemented as `a + (-b)`).
@@ -601,7 +846,9 @@ pub fn emit_f80_sub(
     bse: Value,
 ) -> (Value, Value) {
     let neg_bse = b.ins().bxor_imm_u(bse, 0x8000);
-    emit_f80_add(b, am, ase, bm, neg_bse)
+    let b_nan = is_nan(b, bm, bse);
+    let signed_bse = b.ins().select(b_nan, bse, neg_bse);
+    emit_f80_add(b, am, ase, bm, signed_bse)
 }
 
 /// Integer square root of a 128-bit value as `(floor_sqrt, remainder)` (`remainder = n - floor_sqrt^2`); bit-by-bit restoring.
@@ -671,12 +918,22 @@ fn isqrt128(b: &mut FunctionBuilder, n0: Value) -> (Value, Value) {
 }
 
 pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, Value) {
+    let cw = b.ins().iconst(types::I32, 0x37f);
+    let (mant, packed) = emit_f80_sqrt_cw(b, am, ase, cw);
+    (mant, b.ins().band_imm_u(packed, 0xffff))
+}
+
+/// The second result packs the sign/exponent below the inexact and rounded-up bits (16 and 17).
+pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, cw: Value) -> (Value, Value) {
     let sign = sign_of(b, ase);
     let ebiased = exp_of(b, ase);
     let a_nan = is_nan(b, am, ase);
     let a_inf = is_inf(b, am, ase);
     let a_zero = is_zero(b, am, ase);
     let is_neg = b.ins().icmp_imm_s(IntCC::Equal, sign, 1);
+
+    let (nan_m, nan_se) = quiet_operand(b, am, ase);
+    let (am, ebiased) = normalized_operand(b, am, ebiased);
 
     // Radicand scaled so the effective exponent is even: shift 64 for even biased exponent, 63 for odd.
     let even = {
@@ -697,9 +954,11 @@ pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, 
     let q = b.ins().ireduce(types::I64, q128);
 
     // sqrt is never exactly halfway: round up iff the remainder exceeds the truncated root.
-    let round_up = b.ins().icmp(IntCC::UnsignedGreaterThan, rem, q128);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, q, inc);
+    let nearest = b.ins().icmp(IntCC::UnsignedGreaterThan, rem, q128);
+    let zero = zero128(b);
+    let inexact = b.ins().icmp(IntCC::NotEqual, rem, zero);
+    let positive = b.ins().iconst(types::I8, 0);
+    let (sig_r, exp_carry, inexact, round_up) = round_controlled(b, cw, positive, q, nearest, inexact);
 
     // Biased exponent: (ebiased - 16384)/2 + 16383 (even) or (ebiased - 16383)/2 + 16383 (odd).
     let base = {
@@ -731,9 +990,12 @@ pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, 
     let se = b.ins().select(a_inf, ise, se);
     let m = b.ins().select(neg_nonzero, qm, m);
     let se = b.ins().select(neg_nonzero, qse, se);
-    let m = b.ins().select(a_nan, qm, m);
-    let se = b.ins().select(a_nan, qse, se);
-    (m, se)
+    let m = b.ins().select(a_nan, nan_m, m);
+    let se = b.ins().select(a_nan, nan_se, se);
+    let special = b.ins().bor(a_nan, a_inf);
+    let excluded = b.ins().bor(special, neg_nonzero);
+    let inexact = b.ins().band_not(inexact, excluded);
+    pack_rounding_status(b, m, se, inexact, round_up)
 }
 
 /// Ordered compare of two raw 80-bit values, returning `(unordered, equal, less_than)` as I8;
@@ -762,6 +1024,10 @@ pub fn emit_f80_cmp(
     let exp_a = exp_of(b, ase);
     let exp_b = exp_of(b, bse);
     let mag = |b: &mut FunctionBuilder, exp: Value, mant: Value| -> Value {
+        // Pseudo-denormals (e=0, j=1) compare equal to the same significand at e=1.
+        let integer = b.ins().ushr_imm_u(mant, 63);
+        let integer = b.ins().ireduce(types::I32, integer);
+        let exp = b.ins().umax(exp, integer);
         let e128 = b.ins().uextend(types::I128, exp);
         let e_hi = b.ins().ishl_imm_u(e128, 64);
         let m128 = b.ins().uextend(types::I128, mant);
@@ -1204,11 +1470,12 @@ pub fn emit_f80_trig(
         compose_se(b, sign, mag)
     };
 
-    // Infinity is invalid and NaN propagates; both give the QNaN indefinite.
     let (qm, qse) = qnan(b);
-    let bad = b.ins().bor(a_nan, a_inf);
-    let m = b.ins().select(bad, qm, vm);
-    let se = b.ins().select(bad, qse, se);
+    let m = b.ins().select(a_inf, qm, vm);
+    let se = b.ins().select(a_inf, qse, se);
+    let (nan_m, nan_se) = quiet_operand(b, am, ase);
+    let m = b.ins().select(a_nan, nan_m, m);
+    let se = b.ins().select(a_nan, nan_se, se);
     (m, se)
 }
 
@@ -1223,18 +1490,25 @@ pub enum F80Kernel {
     Mul,
     Div,
     Sqrt,
+    /// Square root using the guest control word. The original two-argument helper keeps its ABI.
+    SqrtControlled,
+    AddControlled,
+    SubControlled,
     /// Sine or cosine selected by a third `phase` argument, on `|x| < 2^63` (see [`emit_f80_trig`]).
     Trig,
-    /// Ordered compare, returning the `(unordered, equal, less_than)` triple.
+    /// Compare, returning one byte: 0 greater, 1 less, 2 equal, 3 unordered.
     Cmp,
 }
 
-pub const F80_KERNELS: [F80Kernel; 7] = [
+pub const F80_KERNELS: [F80Kernel; 10] = [
     F80Kernel::Add,
     F80Kernel::Sub,
     F80Kernel::Mul,
     F80Kernel::Div,
     F80Kernel::Sqrt,
+    F80Kernel::SqrtControlled,
+    F80Kernel::AddControlled,
+    F80Kernel::SubControlled,
     F80Kernel::Trig,
     F80Kernel::Cmp,
 ];
@@ -1248,36 +1522,34 @@ impl F80Kernel {
             F80Kernel::Mul => "__microlift_f80_mul",
             F80Kernel::Div => "__microlift_f80_div",
             F80Kernel::Sqrt => "__microlift_f80_sqrt",
+            F80Kernel::SqrtControlled => "__microlift_f80_sqrt_cw",
+            F80Kernel::AddControlled => "__microlift_f80_add_cw",
+            F80Kernel::SubControlled => "__microlift_f80_sub_cw",
             F80Kernel::Trig => "__microlift_f80_trig",
-            F80Kernel::Cmp => "__microlift_f80_cmp",
+            F80Kernel::Cmp => "__microlift_f80_cmp_ordering",
         }
     }
 
     /// Number of 80-bit operands (one `(mant, se)` pair each).
     fn operand_count(self) -> usize {
         match self {
-            F80Kernel::Sqrt | F80Kernel::Trig => 1,
+            F80Kernel::Sqrt | F80Kernel::SqrtControlled | F80Kernel::Trig => 1,
             _ => 2,
         }
     }
 
-    /// `(I64 mant, I32 se)` per operand; the result is an 80-bit pair or, for [`F80Kernel::Cmp`], three `I8` predicates.
+    /// `(I64 mant, I32 se)` per operand; the result is an 80-bit pair or, for [`F80Kernel::Cmp`], one `I8`.
     pub fn signature(self, call_conv: CallConv) -> Signature {
         let mut sig = Signature::new(call_conv);
         for _ in 0..self.operand_count() {
             sig.params.push(AbiParam::new(types::I64));
             sig.params.push(AbiParam::new(types::I32));
         }
-        if self == F80Kernel::Trig {
-            // The quadrant phase selecting sin vs cos.
+        if matches!(self, F80Kernel::Trig | F80Kernel::SqrtControlled | F80Kernel::AddControlled | F80Kernel::SubControlled) {
             sig.params.push(AbiParam::new(types::I32));
         }
         match self {
-            F80Kernel::Cmp => {
-                for _ in 0..3 {
-                    sig.returns.push(AbiParam::new(types::I8));
-                }
-            }
+            F80Kernel::Cmp => sig.returns.push(AbiParam::new(types::I8)),
             _ => {
                 sig.returns.push(AbiParam::new(types::I64));
                 sig.returns.push(AbiParam::new(types::I32));
@@ -1298,7 +1570,15 @@ impl F80Kernel {
         match self {
             F80Kernel::Cmp => {
                 let (unord, eq, lt) = emit_f80_cmp(b, p[0], p[1], p[2], p[3]);
-                b.ins().return_(&[unord, eq, lt]);
+                let equal = b.ins().iconst(types::I8, 2);
+                let unordered = b.ins().iconst(types::I8, 3);
+                let ordered = b.ins().select(eq, equal, lt);
+                let result = b.ins().select(unord, unordered, ordered);
+                b.ins().return_(&[result]);
+            }
+            F80Kernel::SqrtControlled => {
+                let (m, se) = emit_f80_sqrt_cw(b, p[0], p[1], p[2]);
+                b.ins().return_(&[m, se]);
             }
             F80Kernel::Sqrt => {
                 let (m, se) = emit_f80_sqrt(b, p[0], p[1]);
@@ -1310,11 +1590,13 @@ impl F80Kernel {
             }
             _ => {
                 let (m, se) = match self {
+                    F80Kernel::AddControlled | F80Kernel::SubControlled =>
+                        emit_f80_sum_cw(b, p[0], p[1], p[2], p[3], p[4], self == F80Kernel::SubControlled),
                     F80Kernel::Add => emit_f80_add(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Sub => emit_f80_sub(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Mul => emit_f80_mul(b, p[0], p[1], p[2], p[3]),
                     F80Kernel::Div => emit_f80_div(b, p[0], p[1], p[2], p[3]),
-                    F80Kernel::Sqrt | F80Kernel::Trig | F80Kernel::Cmp => {
+                    F80Kernel::Sqrt | F80Kernel::SqrtControlled | F80Kernel::Trig | F80Kernel::Cmp => {
                         unreachable!("handled above")
                     }
                 };

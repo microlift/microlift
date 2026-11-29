@@ -30,6 +30,28 @@ fn pinned_config() -> BlockLinkConfig {
     BlockLinkConfig::new(ROWS).pinned(abi())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x64_needs_frame_pointers_only_for_tail_calls() {
+    use microlift::backend::CraneliftBackend;
+    use microlift::cranelift_codegen::settings::{self, Configurable};
+
+    let mut flags = settings::builder();
+    flags.set("preserve_frame_pointers", "false").unwrap();
+    let mut backend = CraneliftBackend::with_flags(settings::Flags::new(flags), &[]).unwrap();
+    let config = LifterConfig {
+        block_link: Some(pinned_config()),
+        ..LifterConfig::default()
+    };
+    let ud2 = lift_to_code::<X86_64>(&[0x0F, 0x0B], DEFAULT_LIFT_BASE, config.clone()).unwrap();
+    assert!(ud2.entry_thunk.is_some());
+    backend.compile_lifted(ud2).unwrap();
+
+    let code = lift_to_code::<X86_64>(SET_RAX, DEFAULT_LIFT_BASE, config).unwrap();
+    let err = backend.compile_lifted(code).unwrap_err();
+    assert!(err.to_string().contains("preserve_frame_pointers=true"));
+}
+
 fn table() -> Vec<BlockLinkEntry> {
     vec![BlockLinkEntry::default(); ROWS as usize]
 }

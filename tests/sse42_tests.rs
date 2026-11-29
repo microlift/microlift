@@ -427,6 +427,22 @@ fn pcmpistri_is_strstr() {
     assert_eq!(out.ctx.rcx, 16);
 }
 
+#[test]
+fn equal_ordered_reports_partial_matches_at_the_register_boundary() {
+    // Unicorn 2.1.4 rejects register-edge partial matches. Expected values checked on x86-64.
+    let haystack = b"xxxxxxxxxxxxxxab";
+    let out = strcmp_run_no_unicorn(&istri(0x0c), b"abc", haystack, |_| {});
+    assert_eq!(out.ctx.rcx, 14);
+
+    for (length, expected) in [(16, 1 << 14), (15, 0)] {
+        let out = strcmp_run_no_unicorn(&estrm(0x0c), b"abc", haystack, |c| {
+            c.rax = 3;
+            c.rdx = length;
+        });
+        assert_eq!(out.ctx.xmm[0], [expected, 0]);
+    }
+}
+
 /// Character class: ranges as inclusive bound pairs.
 #[test]
 fn pcmpistri_scans_ranges() {
@@ -669,4 +685,12 @@ fn pcmpistri_flags_survive_dead_flag_elimination() {
         (plain.ctx.cf, plain.ctx.zf, plain.ctx.sf, plain.ctx.of),
         (elided.ctx.cf, elided.ctx.zf, elided.ctx.sf, elided.ctx.of)
     );
+}
+
+#[test]
+fn additional_bare_functions_do_not_drop_the_crc_constant_table() {
+    use microlift::{arch::x86_64::X86_64, core::{LifterConfig, lift_to_function}};
+    let cfg = LifterConfig { outline_helpers: false, ..Default::default() };
+    let bytes = [0xf2, 0x0f, 0x38, 0xf0, 0xc1, 0xc3];
+    assert!(lift_to_function::<X86_64>(&bytes, 0x1000, cfg).is_err());
 }

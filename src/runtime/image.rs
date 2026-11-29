@@ -6,7 +6,6 @@
 //! running the same file and never copied. Elsewhere it is mapped too, unless the
 //! file system forbids it, in which case it is copied once into anonymous memory.
 
-use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -352,9 +351,6 @@ impl MappedImage {
 
         let slide = self.slide;
         let slid = |va: u64| va.wrapping_add(slide);
-        let slid_ranges = |ranges: &[Range<u64>]| -> Vec<Range<u64>> {
-            ranges.iter().map(|r| slid(r.start)..slid(r.end)).collect()
-        };
         // SAFETY: `View::record` checked both offsets are inside the region's code.
         let region = unsafe {
             CompiledRegion {
@@ -368,8 +364,8 @@ impl MappedImage {
             region,
             slid(meta.lift_base),
             meta.resume_points.iter().map(|&pc| slid(pc)).collect(),
-            slid_ranges(&meta.covered),
-            slid_ranges(&meta.data_dependencies),
+            meta.covered,
+            meta.data_dependencies,
             meta.link_sites
                 .iter()
                 .map(|site| LinkSite {

@@ -3,7 +3,7 @@
 //! Cranelift does not remove unread block parameters; the SSA builder makes many.
 
 use cranelift_codegen::entity::{EntitySet, SecondaryMap};
-use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, Value};
+use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstructionData, Value};
 
 /// Removes unread block parameters and their branch arguments; returns whether anything changed.
 ///
@@ -53,6 +53,32 @@ fn live_values(func: &Function) -> EntitySet<Value> {
     // Each parameter's incoming arguments, both resolved.
     let mut feeds: SecondaryMap<Value, Vec<Value>> = SecondaryMap::new();
     let mut work: Vec<Value> = Vec::new();
+
+    // A target-specific SSE helper consumes these parameters when it is bound
+    // after lifting. Keep their incoming SSA values live through this pass too.
+    for name in func.params.user_named_funcs().values() {
+        if !crate::arch::x86_64::native_sse::is_site(name) {
+            continue;
+        }
+        let entry = Block::from_u32(name.index);
+        if !func.dfg.block_is_valid(entry) || !func.layout.is_block_inserted(entry) {
+            continue;
+        }
+        let Some(term) = func.layout.last_inst(entry) else {
+            continue;
+        };
+        let InstructionData::Brif { blocks, .. } = &func.dfg.insts[term] else {
+            continue;
+        };
+        let result = blocks[0].block(&func.dfg.value_lists);
+        let params = func.dfg.block_params(entry).iter().chain(func.dfg.block_params(result));
+        for &param in params {
+            let param = func.dfg.resolve_aliases(param);
+            if live.insert(param) {
+                work.push(param);
+            }
+        }
+    }
 
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {

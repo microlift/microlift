@@ -158,7 +158,9 @@ fn ordinary_arithmetic_is_unchanged() {
     }
 }
 
-fn code_len(bytes: &[u8], mode: GeneratedNan, triple: &str) -> usize {
+/// Compare the leaf itself; register allocation in the surrounding region can vary.
+fn arithmetic_leaf(bytes: &[u8], mode: GeneratedNan, triple: &str) -> Vec<u8> {
+    use object::{Object, ObjectSection, ObjectSymbol};
     let config = LifterConfig {
         use_vector_xmm: true,
         generated_nan: mode,
@@ -166,23 +168,37 @@ fn code_len(bytes: &[u8], mode: GeneratedNan, triple: &str) -> usize {
     };
     let mut func = lift_to_function::<X86_64>(bytes, 0x1000, config).expect("lift");
     func.signature.call_conv = CallConv::SystemV;
-    ArtifactBackend::compile_to_raw(func, Some(triple), None)
-        .expect("compile")
-        .len()
+    let bytes = ArtifactBackend::compile_to_object(func, Some(triple), None).expect("compile");
+    let obj = object::File::parse(&*bytes).unwrap();
+    let helper = obj
+        .symbols()
+        .find(|sym| {
+            sym.name()
+                .is_ok_and(|name| name.starts_with("__microlift_hw_sse_"))
+        })
+        .expect("native SSE helper");
+    let section = obj
+        .section_by_index(helper.section_index().unwrap())
+        .unwrap();
+    section
+        .data_range(helper.address(), helper.size())
+        .unwrap()
+        .unwrap()
+        .to_vec()
 }
 
-/// Behavioural tests can't tell whether the mode is ignored; code size can (the fix-up costs on every backend).
 #[test]
-fn host_default_sheds_the_fixup() {
-    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        for (name, bytes) in [("mulss", MULSS), ("mulps", MULPS), ("sqrtss", SQRTSS)] {
-            let exact = code_len(bytes, GeneratedNan::X86Exact, triple);
-            let host = code_len(bytes, GeneratedNan::HostDefault, triple);
-            assert!(
-                host < exact,
-                "{name} on {triple}: HostDefault ({host} bytes) should be smaller \
-                 than X86Exact ({exact} bytes)"
-            );
+fn host_default_sheds_the_fixup_where_hardware_needs_one() {
+    for (name, bytes) in [("mulss", MULSS), ("mulps", MULPS), ("sqrtss", SQRTSS)] {
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let exact = arithmetic_leaf(bytes, GeneratedNan::X86Exact, triple);
+            let host = arithmetic_leaf(bytes, GeneratedNan::HostDefault, triple);
+            assert!(!exact.is_empty());
+            if triple.starts_with("x86_64") {
+                assert_eq!(host, exact, "{name} already generates the x86 indefinite");
+            } else {
+                assert!(host.len() < exact.len(), "{name} must omit the ARM fixup");
+            }
         }
     }
 }
@@ -194,4 +210,30 @@ fn the_default_is_x86_exact() {
         LifterConfig::default().generated_nan,
         GeneratedNan::X86Exact
     );
+}
+
+#[test]
+fn jit_respects_arithmetic_edited_after_lifting() {
+    use cranelift::codegen::ir::{InstBuilder, Opcode};
+    use microlift::backend::CraneliftBackend;
+
+    let mut func = lift_to_function::<X86_64>(SQRTSS, 0x1000, LifterConfig::default()).unwrap();
+    let sqrt = func
+        .layout
+        .blocks()
+        .flat_map(|block| func.layout.block_insts(block))
+        .find(|&inst| func.dfg.insts[inst].opcode() == Opcode::Sqrt)
+        .expect("lifted scalar square root");
+    let input = func.dfg.inst_args(sqrt)[0];
+    func.replace(sqrt).fabs(input);
+
+    let mut jit = CraneliftBackend::new().unwrap();
+    let entry = jit.compile(func).unwrap();
+    let mut stack = [u64::MAX];
+    let mut ctx = RegisterContext::default();
+    ctx.rsp = stack.as_mut_ptr() as u64;
+    ctx.xmm[1][0] = u64::from(9.0_f32.to_bits());
+    let enter: unsafe extern "C" fn(*mut RegisterContext) = unsafe { std::mem::transmute(entry) };
+    unsafe { enter(&mut ctx) };
+    assert_eq!(ctx.xmm[0][0], u64::from(9.0_f32.to_bits()));
 }

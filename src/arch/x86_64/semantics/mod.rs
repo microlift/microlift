@@ -132,6 +132,7 @@ fn is_pcmpstr(mnemonic: Mnemonic) -> bool {
 fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
     let semantics: Semantics<'a> = match instruction.mnemonic() {
         // Memory / Data Movement
+        Mnemonic::Mov if is_system_register_move(instruction) => return None,
         Mnemonic::Mov => |this, i| this.handle_mov(i),
         Mnemonic::Movzx => |this, i| this.handle_movzx(i),
         Mnemonic::Movsx => |this, i| this.handle_movsx(i),
@@ -139,8 +140,8 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Lea => |this, i| this.handle_lea(i),
         Mnemonic::Push => |this, i| this.handle_push(i),
         Mnemonic::Pop => |this, i| this.handle_pop(i),
-        Mnemonic::Pushfq => |this, i| this.handle_pushfq(i),
-        Mnemonic::Popfq => |this, i| this.handle_popfq(i),
+        Mnemonic::Pushf | Mnemonic::Pushfq => |this, i| this.handle_pushf(i),
+        Mnemonic::Popf | Mnemonic::Popfq => |this, i| this.handle_popf(i),
         Mnemonic::Lahf => |this, i| this.handle_lahf(i),
         Mnemonic::Sahf => |this, i| this.handle_sahf(i),
         Mnemonic::Leave => |this, i| this.handle_leave(i),
@@ -636,7 +637,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Movsd => |this, i| {
             if matches!(
                 i.op0_kind(),
-                OpKind::MemoryESDI | OpKind::MemoryESRDI
+                OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
             ) {
                 this.handle_movsd_mem(i)
             } else {
@@ -714,6 +715,9 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Bswap => |this, i| this.handle_bswap(i),
 
         // Unconditional Control Flow
+        // Far memory transfers also load CS and cannot use the near control-flow handlers.
+        Mnemonic::Jmp if instruction.is_jmp_far_indirect() => return None,
+        Mnemonic::Call if instruction.is_call_far_indirect() => return None,
         Mnemonic::Jmp => |this, i| this.handle_jmp(i),
         Mnemonic::Call => |this, i| this.handle_call(i),
         Mnemonic::Ret => |this, i| this.handle_ret(i),
@@ -739,7 +743,8 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Jno => |this, i| this.handle_jcc(i, Cond::No),
         Mnemonic::Jp => |this, i| this.handle_jcc(i, Cond::P),
         Mnemonic::Jnp => |this, i| this.handle_jcc(i, Cond::Np),
-        Mnemonic::Jrcxz => |this, i| this.handle_jrcxz(i),
+        Mnemonic::Jecxz => |this, i| this.branch_if_counter_zero(i, Register::ECX),
+        Mnemonic::Jrcxz => |this, i| this.branch_if_counter_zero(i, Register::RCX),
 
         // SETcc - set byte on condition
         Mnemonic::Sete => |this, i| this.handle_setcc(i, Cond::E),
@@ -778,7 +783,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Cmovnp => |this, i| this.handle_cmovcc(i, Cond::Np),
 
         // Traps / faults
-        Mnemonic::Ud2 => |this, i| this.handle_ud2(i),
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => |this, i| this.handle_undefined(i),
         Mnemonic::Int3 => |this, i| this.handle_int3(i),
         Mnemonic::Int => |this, i| this.handle_int(i),
         Mnemonic::Int1 => |this, i| this.handle_int1(i),
@@ -797,10 +802,13 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
 
         // x87 FPU - loads / stores
         Mnemonic::Fld => |this, i| this.handle_fld(i),
+        Mnemonic::Fbstp => |this, i| this.handle_fbstp(i),
+        Mnemonic::Fbld => |this, i| this.handle_fbld(i),
         Mnemonic::Fild => |this, i| this.handle_fild(i),
         Mnemonic::Fldz => |this, _| this.handle_fld_const(0.0),
         Mnemonic::Fld1 => |this, _| this.handle_fld_const(1.0),
-        Mnemonic::Fldpi => |this, _| this.handle_fld_const(std::f64::consts::PI),
+        Mnemonic::Fldpi | Mnemonic::Fldl2t | Mnemonic::Fldl2e | Mnemonic::Fldlg2 | Mnemonic::Fldln2
+            => |this, i| this.handle_fld_irrational(i),
         Mnemonic::Fst => |this, i| this.handle_fst(i, false),
         Mnemonic::Fstp => |this, i| this.handle_fst(i, true),
         Mnemonic::Fist => |this, i| this.handle_fist(i, false, false),
@@ -809,17 +817,17 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fxch => |this, i| this.handle_fxch(i),
 
         // x87 FPU - arithmetic
-        Mnemonic::Fadd => |this, i| this.handle_farith(i, FpuOp::Add, false),
+        Mnemonic::Fadd | Mnemonic::Fiadd => |this, i| this.handle_farith(i, FpuOp::Add, false),
         Mnemonic::Faddp => |this, i| this.handle_farith(i, FpuOp::Add, true),
-        Mnemonic::Fsub => |this, i| this.handle_farith(i, FpuOp::Sub, false),
+        Mnemonic::Fsub | Mnemonic::Fisub => |this, i| this.handle_farith(i, FpuOp::Sub, false),
         Mnemonic::Fsubp => |this, i| this.handle_farith(i, FpuOp::Sub, true),
-        Mnemonic::Fsubr => |this, i| this.handle_farith(i, FpuOp::Subr, false),
+        Mnemonic::Fsubr | Mnemonic::Fisubr => |this, i| this.handle_farith(i, FpuOp::Subr, false),
         Mnemonic::Fsubrp => |this, i| this.handle_farith(i, FpuOp::Subr, true),
-        Mnemonic::Fmul => |this, i| this.handle_farith(i, FpuOp::Mul, false),
+        Mnemonic::Fmul | Mnemonic::Fimul => |this, i| this.handle_farith(i, FpuOp::Mul, false),
         Mnemonic::Fmulp => |this, i| this.handle_farith(i, FpuOp::Mul, true),
-        Mnemonic::Fdiv => |this, i| this.handle_farith(i, FpuOp::Div, false),
+        Mnemonic::Fdiv | Mnemonic::Fidiv => |this, i| this.handle_farith(i, FpuOp::Div, false),
         Mnemonic::Fdivp => |this, i| this.handle_farith(i, FpuOp::Div, true),
-        Mnemonic::Fdivr => |this, i| this.handle_farith(i, FpuOp::Divr, false),
+        Mnemonic::Fdivr | Mnemonic::Fidivr => |this, i| this.handle_farith(i, FpuOp::Divr, false),
         Mnemonic::Fdivrp => |this, i| this.handle_farith(i, FpuOp::Divr, true),
         Mnemonic::Fabs => |this, i| this.handle_fabs(i),
         Mnemonic::Fchs => |this, i| this.handle_fchs(i),
@@ -830,10 +838,13 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fptan => |this, i| this.handle_fptan(i),
 
         // x87 FPU - comparisons
-        Mnemonic::Fcom => |this, i| this.handle_fcom(i, false),
-        Mnemonic::Fcomp => |this, i| this.handle_fcom(i, true),
-        Mnemonic::Fucom => |this, i| this.handle_fcom(i, false),
-        Mnemonic::Fucomp => |this, i| this.handle_fcom(i, true),
+        Mnemonic::Fcom | Mnemonic::Ficom => |this, i| this.handle_fcom(i, 0),
+        Mnemonic::Fcomp | Mnemonic::Ficomp => |this, i| this.handle_fcom(i, 1),
+        Mnemonic::Fucom => |this, i| this.handle_fcom(i, 0),
+        Mnemonic::Fucomp => |this, i| this.handle_fcom(i, 1),
+        Mnemonic::Fcompp | Mnemonic::Fucompp => |this, i| this.handle_fcom(i, 2),
+        Mnemonic::Fxam => |this, i| this.handle_fxam(i),
+        Mnemonic::Frndint => |this, i| this.handle_frndint(i),
         Mnemonic::Ftst => |this, i| this.handle_ftst(i),
         Mnemonic::Fcomi => |this, i| this.handle_fcomi(i, false),
         Mnemonic::Fcomip => |this, i| this.handle_fcomi(i, true),
@@ -856,11 +867,13 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fldcw => |this, i| this.handle_fldcw(i),
         Mnemonic::Fincstp => |this, i| this.handle_fincstp(i),
         Mnemonic::Fdecstp => |this, i| this.handle_fdecstp(i),
-        Mnemonic::Ffree => |this, i| this.handle_ffree(i),
+        Mnemonic::Ffree | Mnemonic::Ffreep => |this, i| this.handle_ffree(i),
         Mnemonic::Emms => |this, i| this.handle_emms(i),
         // `FNOP`/`WAIT` do nothing (`9B` is the prefix iced splits off `FSTENV`/`FCLEX`/`FINIT`).
         Mnemonic::Fnop | Mnemonic::Wait => |this, i| this.handle_fpu_nop(i),
+        Mnemonic::Fnsave => |this, i| this.handle_fnsave(i),
         Mnemonic::Fnstenv => |this, i| this.handle_fnstenv(i),
+        Mnemonic::Frstor => |this, i| this.handle_frstor(i),
         Mnemonic::Fldenv => |this, i| this.handle_fldenv(i),
         Mnemonic::Fxsave | Mnemonic::Fxsave64 => |this, i| this.handle_fxsave(i),
         Mnemonic::Fnclex => |this, i| this.handle_fnclex(i),
@@ -879,6 +892,12 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         _ => return None,
     };
     Some(semantics)
+}
+
+pub(super) fn is_system_register_move(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && [instruction.op0_register(), instruction.op1_register()]
+            .iter().any(|reg| reg.is_cr() || reg.is_dr())
 }
 
 /// True when any operand names an MMX register (`MM0..MM7`).

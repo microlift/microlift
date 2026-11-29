@@ -15,10 +15,8 @@
 //! | valid   | invalid | false | false | false | false |
 //! | valid   | valid   | compare | compare | compare | compare |
 //!
-//! The `true`s are not don't-cares: they make a substring search match a needle running off the end, and exhausted strings compare equal.
-//! In equal-ordered, needle element `i` pairs with haystack `j + i`, which past the register takes the same forced value
-//! (`PCMPESTRM` with a two-element first operand and a full second reports `0x7FFF`; checked against hardware).
-//!
+//! Equal-ordered reports a partial match when the remaining haystack lanes match the needle prefix.
+//! A terminator inside the register still ends the haystack.
 //! The exhaustive aggregations are **outlined**, one helper per `imm8[3:0]`; polarity and output select stay at the call site (16 helpers).
 
 use crate::arch::x86_64::regs::X86Flag;
@@ -249,9 +247,7 @@ pub fn emit_pcmpstr_agg(
             })
             .collect(),
 
-        // Equal ordered: bit j asks whether the first operand occurs in the second at j. Running off the needle forces true, off the haystack false.
-        // The pairing runs over all `n` needle positions, not just those inside the register: a needle element whose
-        // haystack position is `n` or beyond forces false unless the needle ran out first.
+        // Compare only the overlapping register lanes, including their implicit or explicit end markers.
         _ => (0..n)
             .map(|j| {
                 let mut all = b.ins().iconst(types::I8, 1);
@@ -261,11 +257,6 @@ pub fn emit_pcmpstr_agg(
                     let exhausted = not(b, v1[i]);
                     let term = b.ins().bor(live, exhausted);
                     all = b.ins().band(all, term);
-                }
-                if j > 0 {
-                    // The tail `i >= n - j` is all "needle has run out"; validity is a prefix, so all hold when the first does.
-                    let fits = not(b, v1[n - j]);
-                    all = b.ins().band(all, fits);
                 }
                 all
             })

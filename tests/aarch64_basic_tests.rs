@@ -9,11 +9,20 @@ use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::aarch64::decode::{control_flow, decode_region};
 use microlift::backend::CraneliftBackend;
 use microlift::context::ExitReason;
+use microlift::core::LifterConfig;
 use microlift::os::get_host_calling_conv;
 
 const BASE: u64 = 0x1000;
 
-fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+fn run(bytes: &[u8], ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+    run_with_config(bytes, ctx, LifterConfig::default())
+}
+
+fn run_with_config(
+    bytes: &[u8],
+    mut ctx: Aarch64RegisterContext,
+    config: LifterConfig,
+) -> Aarch64RegisterContext {
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").unwrap();
     flag_builder.set("is_pic", "false").unwrap();
@@ -26,10 +35,12 @@ fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext 
 
     let mut func_ctx = cranelift_frontend::FunctionBuilderContext::new();
     let builder = cranelift_frontend::FunctionBuilder::new(&mut func, &mut func_ctx);
-    let mut lifter = Lifter64::new(builder);
+    let mut lifter = Lifter64::with_config(builder, config);
 
-    ctx.image_base = BASE;
-    ctx.pc = BASE;
+    if ctx.image_base == 0 {
+        ctx.image_base = BASE;
+    }
+    ctx.pc = ctx.image_base;
 
     lifter.lift(bytes, BASE).expect("lifting failed");
 
@@ -144,6 +155,23 @@ fn add_three_regs() {
 }
 
 #[test]
+fn addsub_extends_register_before_shifting() {
+    for (op, x22, result, carry) in [
+        ([0x20, 0x48, 0x36, 0xAB], 0x1_0000_0003, 22, 0), // adds x0, x1, w22, uxtw #2
+        ([0x20, 0xC4, 0x36, 0xAB], 0xFFFF_FFFD, 4, 1),   // adds x0, x1, w22, sxtw #1
+        ([0x20, 0x84, 0x36, 0x2B], 0x1FD, 4, 1),         // adds w0, w1, w22, sxtb #1
+        ([0x20, 0xE4, 0x36, 0x2B], 0x1_FFFF_FFFD, 4, 1), // adds w0, w1, w22, sxtx #1
+        ([0x20, 0x24, 0x36, 0xEB], 0xFFFF_0003, 4, 1),   // subs x0, x1, w22, uxth #1
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = 10;
+        ctx.x[22] = x22;
+        let ctx = run(&program(&[op, RET]), ctx);
+        assert_eq!((ctx.x[0], ctx.c), (result, carry));
+    }
+}
+
+#[test]
 fn subs_sets_flags() {
     // No borrow: C=1.
     let bytes = program(&[MOVZ_X0_5, MOVZ_X1_3, SUBS_X2_X0_X1, RET]);
@@ -172,6 +200,22 @@ fn conditional_branch_taken() {
 }
 
 #[test]
+fn ldr_literal_uses_relocated_instruction_pc() {
+    let image = [0, 0x1020_3040_1020_3040u64, 0, 0, 0x1234_5678_9ABC_DEF0];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.image_base = image[2..].as_ptr() as u64;
+    ctx.x[1] = u64::MAX;
+    let bytes = program(&[
+        [0x80, 0x00, 0x00, 0x58], // ldr x0, .+16
+        [0xA1, 0xFF, 0xFF, 0x18], // ldr w1, .-12
+        RET,
+    ]);
+    let ctx = run(&bytes, ctx);
+    assert_eq!(ctx.x[0], image[4]);
+    assert_eq!(ctx.x[1], 0x1020_3040);
+}
+
+#[test]
 fn store_then_load_roundtrip() {
     let mut stack = [0u64; 64];
     let sp = stack.as_mut_ptr() as u64 + 256;
@@ -182,6 +226,21 @@ fn store_then_load_roundtrip() {
     assert_eq!(ctx.x[0], 42);
     assert_eq!(ctx.x[1], 42);
     assert_eq!(stack[32], 42); // sp pointed at stack[32]
+}
+
+#[test]
+fn ldr_scales_extended_register_offsets() {
+    let words: [u64; 17] = std::array::from_fn(|i| i as u64);
+    for (ldr, index, expected) in [
+        ([0x20, 0x58, 0x62, 0xF8], 8, 16), // ldr x0, [x1, w2, uxtw #3]
+        ([0x20, 0xD8, 0x62, 0xF8], -8, 0), // ldr x0, [x1, w2, sxtw #3]
+        ([0x20, 0xF8, 0x62, 0xF8], -8, 0), // ldr x0, [x1, x2, sxtx #3]
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = words.as_ptr().wrapping_add(8) as u64;
+        ctx.x[2] = index as u64;
+        assert_eq!(run(&program(&[ldr, RET]), ctx).x[0], expected);
+    }
 }
 
 #[test]
@@ -566,4 +625,168 @@ fn bic_and_with_inverted() {
     ctx.x[1] = 0x0F;
     let ctx = run(&program(&[BIC_X2_X0_X1, RET]), ctx);
     assert_eq!(ctx.x[2], 0xF0);
+}
+
+#[test]
+fn interpreter_fallback_handles_unsupported_ldr_operand_form() {
+    unsafe extern "C" fn interpret(ctx: *mut Aarch64RegisterContext, count: u64) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = ctx.pc;
+        ctx.x[1] = count;
+        ctx.pc += 4;
+    }
+
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.callbacks.interpreter_fallback = interpret;
+    let ldr_q0 = 0x3dc0_0000u32.to_le_bytes(); // ldr q0, [x0]
+    let config = LifterConfig { interpreter_fallback: true, ..LifterConfig::default() };
+    let ctx = run_with_config(&program(&[ldr_q0, RET]), ctx, config);
+    assert_eq!((ctx.x[0], ctx.x[1]), (BASE, 1));
+    assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+}
+
+#[test]
+fn udf_exits_at_the_faulting_instruction() {
+    for word in [0u32, 0x1234, 0x3280_0001] { // UDF #0, UDF #0x1234, reserved move-wide opcode
+        let bytes = program(&[MOVZ_X0_42, word.to_le_bytes(), MOVZ_X0_0, RET]);
+        let ctx = run(&bytes, Aarch64RegisterContext::default());
+        assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+        assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    }
+}
+
+#[test]
+fn reserved_scalar_shifts_fault_and_their_boundary_encodings_decode() {
+    for (reserved, valid) in [
+        (0x52c0_0020u32, 0x52a0_0020u32), // movz w0: lane 32 vs. 16
+        (0x12e0_0000, 0x12a0_0000), // movn w0: lane 48 vs. 16
+        (0x72c0_0000, 0xf2c0_0000), // movk: same lane in W vs. X
+        (0x0a02_8020, 0x0a02_7c20), // and w0, w1, w2: lsl 32 vs. 31
+        (0x8b22_5420, 0x8b22_5020), // add x0, x1, w2: uxtw 5 vs. 4
+    ] {
+        assert!(decode_region(&valid.to_le_bytes(), BASE)[0].valid);
+        let bytes = program(&[MOVZ_X0_42, reserved.to_le_bytes(), RET]);
+        let ctx = run(&bytes, Aarch64RegisterContext::default());
+        assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+        assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    }
+}
+
+#[test]
+fn truncated_a64_word_obeys_region_tail_policy() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::core::{exit::TransferKind, lift_to_code};
+
+    let mut bytes = MOVZ_X0_42.to_vec();
+    bytes.extend_from_slice(&RET[..2]);
+    let config = LifterConfig {
+        region_tail_exit: true,
+        resume_points: vec![BASE + 4],
+        ..LifterConfig::default()
+    };
+    let code = lift_to_code::<Aarch64>(&bytes, BASE, config.clone()).unwrap();
+    assert_eq!(code.resume_points, vec![BASE]);
+    let ctx = run_with_config(&bytes, Aarch64RegisterContext::default(), config.clone());
+    assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    assert_eq!(ctx.exit_reason, ExitReason::UnknownJump as u32);
+    assert_eq!(ctx.exit_code, TransferKind::RegionTail as u32);
+
+    let ctx = run(&bytes, Aarch64RegisterContext::default());
+    assert_eq!((ctx.pc, ctx.exit_reason), (BASE + 4, ExitReason::InvalidInstruction as u32));
+    let ctx = run_with_config(&RET[..2], Aarch64RegisterContext::default(), config);
+    assert_eq!((ctx.pc, ctx.exit_reason), (BASE, ExitReason::InvalidInstruction as u32));
+}
+
+#[test]
+fn ret_to_a_local_block_continues_in_the_region() {
+    use microlift::core::exit::TransferKind;
+
+    let ret_x1 = 0xd65f_0020u32.to_le_bytes();
+    let bytes = program(&[ret_x1, MOVZ_X0_0, MOVZ_X0_42, RET]);
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.image_base = 0x8000;
+    ctx.x[1] = ctx.image_base + 8;
+    ctx.x[30] = 0x9000;
+    let config = LifterConfig {
+        resume_points: vec![BASE + 8],
+        ..LifterConfig::default()
+    };
+    let ctx = run_with_config(&bytes, ctx, config);
+    assert_eq!((ctx.x[0], ctx.pc), (42, 0x9000));
+    assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+    assert_eq!(ctx.exit_code, TransferKind::Return as u32);
+}
+
+#[test]
+fn authenticated_transfers_have_their_architectural_successors() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::cfg::decode_reachable;
+
+    for (word, kind, reached) in [
+        (0xd71f_0822u32, ControlFlowKind::IndirectBranch, 1), // braa x1, x2
+        (0xd61f_0c3f, ControlFlowKind::IndirectBranch, 1),    // brabz x1
+        (0xd73f_0c22, ControlFlowKind::Call { static_target: None }, 2), // blrab x1, x2
+        (0xd63f_083f, ControlFlowKind::Call { static_target: None }, 2), // blraaz x1
+        (0xd65f_0bff, ControlFlowKind::Ret, 1),               // retaa
+        (0xd65f_0fff, ControlFlowKind::Ret, 1),               // retab
+    ] {
+        let bytes = program(&[word.to_le_bytes(), RET]);
+        let insts = decode_reachable::<Aarch64>(&bytes, BASE, &[BASE]);
+        assert_eq!(control_flow(&insts[0]).kind, kind, "word {word:#x}");
+        assert_eq!(insts.len(), reached, "word {word:#x}");
+    }
+}
+
+#[test]
+fn consistent_conditional_branch_follows_both_paths() {
+    let bc_eq = 0x5400_0050u32.to_le_bytes(); // bc.eq .+8
+    let bytes = program(&[bc_eq, MOVZ_X0_42, RET]);
+    let branch = control_flow(&decode_region(&bytes, BASE)[0]);
+    assert_eq!(branch.kind, ControlFlowKind::CondBranch);
+    assert_eq!(branch.static_targets, vec![BASE + 8]);
+    for (z, expected) in [(0, 42), (1, 0)] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.z = z;
+        assert_eq!(run(&bytes, ctx).x[0], expected);
+    }
+}
+
+#[test]
+fn a_short_code_range_cannot_borrow_an_instruction_from_the_gap() {
+    let bytes = program(&[MOVZ_X0_42, RET]);
+    for len in 1..=4 {
+        for region_tail_exit in [false, true] {
+            let config = LifterConfig {
+                block_ranges: vec![BASE..BASE + len, BASE + 4..BASE + 8],
+                region_tail_exit,
+                ..LifterConfig::default()
+            };
+            let ctx = run_with_config(&bytes, Aarch64RegisterContext::default(), config);
+            if len == 4 {
+                assert_eq!((ctx.exit_reason, ctx.x[0]), (ExitReason::Return as u32, 42));
+            } else {
+                assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+                assert_eq!((ctx.pc, ctx.x[0]), (BASE, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn always_condition_branches_do_not_reach_fallthrough_data() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::cfg::decode_reachable;
+
+    for word in [0x5400_004eu32, 0x5400_004f, 0x5400_005e, 0x5400_005f] {
+        // B and BC with AL or NV always skip the embedded word.
+        let bytes = program(&[word.to_le_bytes(), [0; 4], RET]);
+        let insts = decode_reachable::<Aarch64>(&bytes, BASE, &[BASE]);
+        assert_eq!(control_flow(&insts[0]).kind, ControlFlowKind::DirectBranch);
+        let ips: Vec<_> = insts.iter().map(|i| i.ip).collect();
+        assert_eq!(ips, [BASE, BASE + 8]);
+
+        let ctx = run(&word.to_le_bytes(), Aarch64RegisterContext::default());
+        assert_eq!(ctx.pc, BASE + 8);
+        assert_eq!(ctx.exit_code, microlift::core::exit::TransferKind::ConditionalJump as u32);
+    }
 }

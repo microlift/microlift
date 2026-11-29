@@ -3,7 +3,8 @@ use crate::arch::x86_64::semantics::helpers::size_to_type;
 use crate::context::ExitReason;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::prelude::*;
-use iced_x86::{Code, Instruction, OpKind, Register};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use std::collections::HashMap;
 
 /// Bytes a bulk string step moves at once.
 const BULK_BYTES: usize = 16;
@@ -46,6 +47,25 @@ fn segment_stack_slot_size(instruction: &Instruction) -> Option<usize> {
         Code::Pushw_FS | Code::Pushw_GS | Code::Popw_FS | Code::Popw_GS => Some(2),
         _ => Some(8),
     }
+}
+
+// These forms have no explicit use of RSP and no memory operand besides the stack slot.
+fn stack_step(inst: &Instruction) -> Option<i32> {
+    let eligible = match (inst.mnemonic(), inst.op0_kind()) {
+        (Mnemonic::Push | Mnemonic::Pop, OpKind::Register) => {
+            let reg = inst.op0_register();
+            reg.is_gpr() && reg.full_register() != Register::RSP
+        }
+        (
+            Mnemonic::Push,
+            OpKind::Immediate8to16
+            | OpKind::Immediate16
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64,
+        ) => true,
+        _ => false,
+    };
+    eligible.then(|| inst.stack_pointer_increment())
 }
 
 impl<'a> Lifter<'a> {
@@ -140,8 +160,8 @@ impl<'a> Lifter<'a> {
 
     pub(super) fn handle_lea(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let reg = instruction.op0_register();
-        let ptr = self.get_mem_ptr(instruction, 1)?;
-        // `get_mem_ptr` is `I64`; `set_reg_val` wants the register's natural width.
+        let ptr = self.effective_address(instruction)?;
+        // The effective address is `I64`; `set_reg_val` wants the register's natural width.
         let val = if reg.size() == 8 {
             ptr
         } else {
@@ -150,6 +170,62 @@ impl<'a> Lifter<'a> {
         };
         self.set_reg_val(reg, val)?;
         Ok(())
+    }
+
+    /// Address adjacent PUSH/POP slots from one base and commit their net RSP change once.
+    pub(crate) fn try_stack_run(
+        &mut self,
+        first: &Instruction,
+        decoded: &HashMap<u64, Instruction>,
+    ) -> crate::Result<Option<u64>> {
+        let Some(mut step) = stack_step(first) else {
+            return Ok(None);
+        };
+        let next_step = |lifter: &Self, ip| {
+            if lifter.blocks.contains_key(&ip) {
+                return None;
+            }
+            let inst = decoded.get(&ip)?;
+            Some((inst, stack_step(inst)?))
+        };
+        let mut following = next_step(self, first.next_ip());
+        if following.is_none() {
+            return Ok(None);
+        }
+
+        self.set_source_loc(first.ip());
+        let base = self.get_reg_val(Register::RSP)?;
+        let mut offset = 0i32;
+        let mut inst = first;
+        loop {
+            let Some(after) = offset.checked_add(step) else {
+                break;
+            };
+            self.current_ip = inst.next_ip();
+            self.set_source_loc(inst.ip());
+            let size = step.unsigned_abs() as usize;
+            if step < 0 {
+                let value = self.read_operand(inst, 0, size)?;
+                self.builder
+                    .ins()
+                    .store(self.guest_flags, value, base, after);
+            } else {
+                let value =
+                    self.builder
+                        .ins()
+                        .load(size_to_type(size), self.guest_flags, base, offset);
+                self.set_reg_val(inst.op0_register(), value)?;
+            }
+            offset = after;
+            let Some(next) = following else { break };
+            (inst, step) = next;
+            following = next_step(self, inst.next_ip());
+        }
+        if offset != 0 {
+            let rsp = self.builder.ins().iadd_imm_s(base, i64::from(offset));
+            self.set_reg_val(Register::RSP, rsp)?;
+        }
+        Ok(Some(self.current_ip))
     }
 
     pub(super) fn handle_push(&mut self, instruction: &Instruction) -> crate::Result<()> {
@@ -251,18 +327,20 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// LEAVE - high-level function epilogue: `RSP = RBP; POP RBP`.
-    pub(super) fn handle_leave(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    /// LEAVE sets RSP from RBP, then pops BP or RBP according to the operand size.
+    pub(super) fn handle_leave(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let dest = if instruction.code() == Code::Leavew {
+            Register::BP
+        } else {
+            Register::RBP
+        };
         let rbp = self.get_reg_val(Register::RBP)?;
         self.set_reg_val(Register::RSP, rbp)?;
-        let old_rbp = self
-            .builder
-            .ins()
-            .load(types::I64, self.guest_flags, rbp, 0);
-        self.set_reg_val(Register::RBP, old_rbp)?;
-        let new_rsp = self.builder.ins().iadd_imm_s(rbp, 8);
-        self.set_reg_val(Register::RSP, new_rsp)?;
-        Ok(())
+        let ty = size_to_type(dest.size());
+        let old_bp = self.builder.ins().load(ty, self.guest_flags, rbp, 0);
+        self.set_reg_val(dest, old_bp)?;
+        let new_rsp = self.builder.ins().iadd_imm_s(rbp, dest.size() as i64);
+        self.set_reg_val(Register::RSP, new_rsp)
     }
 
     pub(super) fn handle_xchg(&mut self, instruction: &Instruction) -> crate::Result<()> {
@@ -340,35 +418,48 @@ impl<'a> Lifter<'a> {
     ///            if count != 0 { goto body } else { goto done }
     ///   done:    ...
     /// ```
-    /// The count is tested before each iteration; the body receives `(element_size, addr_size)`.
+    /// The count is tested before each iteration.
     fn emit_string_op(
         &mut self,
         instruction: &Instruction,
         size: usize,
-        body: fn(&mut Self, usize, usize) -> crate::Result<()>,
+        body: fn(&mut Self, usize, usize, Register) -> crate::Result<()>,
         bulk: Option<BulkChunk>,
     ) -> crate::Result<()> {
         let addr_size = Self::string_addr_size(instruction);
         if !Self::has_rep_prefix(instruction) {
-            return body(self, size, addr_size);
+            return body(self, size, addr_size, instruction.segment_prefix());
         }
-        let (count_reg, _, _) = Self::string_addr_regs(addr_size);
+        let (count_reg, src_reg, dst_reg) = Self::string_addr_regs(addr_size);
 
         let body_block = self.builder.create_block();
         let done_block = self.builder.create_block();
 
         if let (Some(bulk), 8) = (bulk, addr_size) {
-            self.emit_string_bulk(size, bulk)?;
+            self.emit_string_bulk(size, bulk, instruction.segment_prefix())?;
         }
 
         let count = self.get_reg_val(count_reg)?;
+        // The addr32 fast-string forms also publish their 32-bit indices for
+        // an empty run. LODS leaves the source index alone on that path.
+        if count_reg == Register::ECX {
+            self.set_reg_val(count_reg, count)?;
+            if let Some(kind) = bulk {
+                let dst = self.get_reg_val(dst_reg)?;
+                self.set_reg_val(dst_reg, dst)?;
+                if matches!(kind, BulkChunk::Move) {
+                    let src = self.get_reg_val(src_reg)?;
+                    self.set_reg_val(src_reg, src)?;
+                }
+            }
+        }
         let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
         self.builder
             .ins()
             .brif(is_zero, done_block, &[], body_block, &[]);
 
         self.builder.switch_to_block(body_block);
-        body(self, size, addr_size)?;
+        body(self, size, addr_size, instruction.segment_prefix())?;
         let cur = self.get_reg_val(count_reg)?;
         let dec = self.builder.ins().iadd_imm_s(cur, -1);
         self.set_reg_val(count_reg, dec)?;
@@ -390,7 +481,7 @@ impl<'a> Lifter<'a> {
     /// A move takes this path only when the destination does not start within 16 bytes
     /// after the source, the one overlap where a chunk would read bytes the element-wise
     /// copy writes first. Fast-string stores are unordered among themselves on x86 too.
-    fn emit_string_bulk(&mut self, size: usize, bulk: BulkChunk) -> crate::Result<()> {
+    fn emit_string_bulk(&mut self, size: usize, bulk: BulkChunk, segment: Register) -> crate::Result<()> {
         let per_chunk = (BULK_BYTES / size) as i64;
 
         let check_block = self.builder.create_block();
@@ -404,7 +495,8 @@ impl<'a> Lifter<'a> {
             BulkChunk::Move => {
                 let src = self.get_reg_val(Register::RSI)?;
                 let dst = self.get_reg_val(Register::RDI)?;
-                let gap = self.builder.ins().isub(dst, src);
+                let source = self.add_segment_base(src, segment);
+                let gap = self.builder.ins().isub(dst, source);
                 let apart = self.builder.ins().icmp_imm_u(
                     IntCC::UnsignedGreaterThanOrEqual,
                     gap,
@@ -432,10 +524,11 @@ impl<'a> Lifter<'a> {
         let chunk = match bulk {
             BulkChunk::Move => {
                 let src = self.get_reg_val(Register::RSI)?;
+                let source = self.add_segment_base(src, segment);
                 let chunk = self
                     .builder
                     .ins()
-                    .load(types::I8X16, self.guest_flags, src, 0);
+                    .load(types::I8X16, self.guest_flags, source, 0);
                 let src = self.builder.ins().iadd_imm_s(src, BULK_BYTES as i64);
                 self.set_reg_val(Register::RSI, src)?;
                 chunk
@@ -489,10 +582,11 @@ impl<'a> Lifter<'a> {
         self.emit_string_op(instruction, 8, Self::emit_movs, Some(BulkChunk::Move))
     }
 
-    fn emit_movs(&mut self, size: usize, addr_size: usize) -> crate::Result<()> {
+    fn emit_movs(&mut self, size: usize, addr_size: usize, segment: Register) -> crate::Result<()> {
         let ty = size_to_type(size);
         let (_, si, di) = Self::string_addr_regs(addr_size);
-        let sptr = self.string_ptr(si)?;
+        let offset = self.string_ptr(si)?;
+        let sptr = self.add_segment_base(offset, segment);
         let val = self.builder.ins().load(ty, self.guest_flags, sptr, 0);
         let dptr = self.string_ptr(di)?;
         self.builder.ins().store(self.guest_flags, val, dptr, 0);
@@ -531,7 +625,7 @@ impl<'a> Lifter<'a> {
         self.emit_string_op(instruction, 8, Self::emit_stos, Some(BulkChunk::Store))
     }
 
-    fn emit_stos(&mut self, size: usize, addr_size: usize) -> crate::Result<()> {
+    fn emit_stos(&mut self, size: usize, addr_size: usize, _segment: Register) -> crate::Result<()> {
         let (_, _, di) = Self::string_addr_regs(addr_size);
         let dptr = self.string_ptr(di)?;
         let val = self.get_reg_val(Self::string_acc_reg(size))?;
@@ -554,10 +648,11 @@ impl<'a> Lifter<'a> {
         self.emit_string_op(instruction, 8, Self::emit_lods, None)
     }
 
-    fn emit_lods(&mut self, size: usize, addr_size: usize) -> crate::Result<()> {
+    fn emit_lods(&mut self, size: usize, addr_size: usize, segment: Register) -> crate::Result<()> {
         let ty = size_to_type(size);
         let (_, si, _) = Self::string_addr_regs(addr_size);
-        let sptr = self.string_ptr(si)?;
+        let offset = self.string_ptr(si)?;
+        let sptr = self.add_segment_base(offset, segment);
         let val = self.builder.ins().load(ty, self.guest_flags, sptr, 0);
         self.set_reg_val(Self::string_acc_reg(size), val)?;
         self.string_advance(si, size)?;
@@ -603,6 +698,16 @@ impl<'a> Lifter<'a> {
         size: usize,
         reason: ExitReason,
     ) -> crate::Result<()> {
+        if Self::has_rep_prefix(instruction) {
+            let (counter, _, _) = Self::string_addr_regs(Self::string_addr_size(instruction));
+            let count = self.get_reg_val(counter)?;
+            let empty = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
+            let next = self.get_block(instruction.next_ip());
+            let service = self.builder.create_block();
+            self.builder.ins().brif(empty, next, &[], service, &[]);
+            self.builder.switch_to_block(service);
+            self.builder.seal_block(service);
+        }
         // RIP at the instruction itself (I/O string ops re-execute).
         let rip_at = self.runtime_addr(instruction.ip());
 
@@ -615,20 +720,27 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// PUSHFQ - push RFLAGS built from the tracked flags; untracked bits read 0 except bit 1 (always set).
-    pub(super) fn handle_pushfq(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    pub(super) fn packed_rflags(&mut self, ty: Type) -> Value {
         // Bit 1 of RFLAGS is reserved and always reads as 1.
-        let mut rflags = self.builder.ins().iconst(types::I64, 0x2);
+        let mut rflags = self.builder.ins().iconst(ty, 0x2);
         for (flag, bit) in RFLAGS_FLAG_BITS {
             let raw = self.get_flag(flag);
-            let wide = self.builder.ins().uextend(types::I64, raw);
+            let wide = self.builder.ins().uextend(ty, raw);
             let one_bit = self.builder.ins().band_imm_u(wide, 1);
             let positioned = self.builder.ins().ishl_imm_u(one_bit, bit as i64);
             rflags = self.builder.ins().bor(rflags, positioned);
         }
+        rflags
+    }
+
+    /// PUSHF/PUSHFQ - push RFLAGS built from the tracked flags; untracked bits read 0 except bit 1 (always set).
+    pub(super) fn handle_pushf(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let step = instruction.stack_pointer_increment();
+        let ty = size_to_type((-step) as usize);
+        let rflags = self.packed_rflags(ty);
 
         let rsp = self.get_reg_val(Register::RSP)?;
-        let new_rsp = self.builder.ins().iadd_imm_s(rsp, -8);
+        let new_rsp = self.builder.ins().iadd_imm_s(rsp, i64::from(step));
         self.set_reg_val(Register::RSP, new_rsp)?;
         self.builder
             .ins()
@@ -636,14 +748,13 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// POPFQ - pop into the tracked flags (six status flags plus DF); other bits are discarded.
-    pub(super) fn handle_popfq(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    /// POPF/POPFQ - pop into the tracked flags (six status flags plus DF); other bits are discarded.
+    pub(super) fn handle_popf(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let rsp = self.get_reg_val(Register::RSP)?;
-        let rflags = self
-            .builder
-            .ins()
-            .load(types::I64, self.guest_flags, rsp, 0);
-        let new_rsp = self.builder.ins().iadd_imm_s(rsp, 8);
+        let step = instruction.stack_pointer_increment();
+        let ty = size_to_type(step as usize);
+        let rflags = self.builder.ins().load(ty, self.guest_flags, rsp, 0);
+        let new_rsp = self.builder.ins().iadd_imm_s(rsp, i64::from(step));
         self.set_reg_val(Register::RSP, new_rsp)?;
 
         for (flag, bit) in RFLAGS_FLAG_BITS {
@@ -678,32 +789,44 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// RDFSBASE r64 - read FS segment base into a GPR.
+    /// RDFSBASE r32/r64 - read FS segment base into a GPR.
     pub(super) fn handle_rdfsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst = instruction.op0_register();
         let val = self.get_fs_base();
+        let val = self.narrow_to(size_to_type(dst.size()), val);
         self.set_reg_val(dst, val)
     }
 
-    /// WRFSBASE r64 - write a GPR into the FS segment base.
+    /// WRFSBASE r32/r64 - write a GPR into the FS segment base.
     pub(super) fn handle_wrfsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let src = instruction.op0_register();
         let val = self.get_reg_val(src)?;
+        let val = if src.size() == 4 {
+            self.builder.ins().uextend(types::I64, val)
+        } else {
+            val
+        };
         self.set_fs_base(val);
         Ok(())
     }
 
-    /// RDGSBASE r64 - read GS segment base into a GPR.
+    /// RDGSBASE r32/r64 - read GS segment base into a GPR.
     pub(super) fn handle_rdgsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst = instruction.op0_register();
         let val = self.get_gs_base();
+        let val = self.narrow_to(size_to_type(dst.size()), val);
         self.set_reg_val(dst, val)
     }
 
-    /// WRGSBASE r64 - write a GPR into the GS segment base.
+    /// WRGSBASE r32/r64 - write a GPR into the GS segment base.
     pub(super) fn handle_wrgsbase(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let src = instruction.op0_register();
         let val = self.get_reg_val(src)?;
+        let val = if src.size() == 4 {
+            self.builder.ins().uextend(types::I64, val)
+        } else {
+            val
+        };
         self.set_gs_base(val);
         Ok(())
     }

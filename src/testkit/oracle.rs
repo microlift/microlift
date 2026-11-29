@@ -28,6 +28,8 @@ pub struct CpuState {
     /// Packed RFLAGS: CF, PF, AF, ZF, SF, OF, DF.
     pub rflags: u64,
     pub xmm: [[u64; 2]; 16],
+    /// SSE control and status, preserved across oracle boundaries.
+    pub mxcsr: u32,
     /// FS base; an input to a run, not diffed ([`diff_states`]).
     pub fs_base: u64,
     /// GS base; an input, not diffed.
@@ -41,6 +43,7 @@ const ZF: u64 = 1 << 6;
 const SF: u64 = 1 << 7;
 const DF: u64 = 1 << 10;
 const OF: u64 = 1 << 11;
+const MODELED_RFLAGS: u64 = CF | PF | AF | ZF | SF | DF | OF;
 
 impl CpuState {
     pub fn zeroed() -> Self {
@@ -49,6 +52,7 @@ impl CpuState {
             rip: 0,
             rflags: 0,
             xmm: [[0; 2]; 16],
+            mxcsr: crate::context::MXCSR_RESET,
             fs_base: 0,
             gs_base: 0,
         }
@@ -85,6 +89,7 @@ impl CpuState {
             rip: c.rip,
             rflags,
             xmm: *c.xmm,
+            mxcsr: c.mxcsr,
             fs_base: c.fs_base,
             gs_base: c.gs_base,
         }
@@ -117,6 +122,7 @@ impl CpuState {
         c.of = (self.rflags & OF != 0) as u8;
         c.df = (self.rflags & DF != 0) as u8;
         c.xmm = self.xmm.into();
+        c.mxcsr = self.mxcsr;
         c.fs_base = self.fs_base;
         c.gs_base = self.gs_base;
     }
@@ -133,6 +139,8 @@ pub struct MemImage {
 pub enum OracleExit {
     /// A VM exit or emulator event outside the diffable set; nothing past it is comparable.
     NonDiffable(ExitReason),
+    /// The instruction budget expired before the exit trampoline.
+    BudgetExhausted,
     /// The emulator stopped with an error (payload: raw `uc_error`) before the exit trampoline;
     /// [`differential`] declines the comparison.
     Emulator(i32),
@@ -282,8 +290,9 @@ pub fn diff_states(a: &CpuState, b: &CpuState, opts: DiffOptions) -> StateDiff {
             d.gpr.push((i, a.gpr[i], b.gpr[i]));
         }
     }
-    if a.rflags != b.rflags {
-        d.rflags = Some((a.rflags, b.rflags));
+    let flags = (a.rflags & MODELED_RFLAGS, b.rflags & MODELED_RFLAGS);
+    if flags.0 != flags.1 {
+        d.rflags = Some(flags);
     }
     if opts.compare_rip && a.rip != b.rip {
         d.rip = Some((a.rip, b.rip));
@@ -470,16 +479,6 @@ pub mod unicorn {
         RegisterX86::XMM15,
     ];
 
-    const RFLAGS_MASK: u64 = {
-        const CF: u64 = 1 << 0;
-        const PF: u64 = 1 << 2;
-        const AF: u64 = 1 << 4;
-        const ZF: u64 = 1 << 6;
-        const SF: u64 = 1 << 7;
-        const DF: u64 = 1 << 10;
-        const OF: u64 = 1 << 11;
-        CF | PF | AF | ZF | SF | DF | OF
-    };
     // Bit 1 of EFLAGS is reserved and reads 1.
     const RFLAGS_RESERVED: u64 = 1 << 1;
 
@@ -514,16 +513,12 @@ pub mod unicorn {
             uc.reg_write(RegisterX86::RIP, st.rip)?;
             uc.reg_write(
                 RegisterX86::EFLAGS,
-                (st.rflags & RFLAGS_MASK) | RFLAGS_RESERVED,
+                (st.rflags & super::MODELED_RFLAGS) | RFLAGS_RESERVED,
             )?;
             // Segment bases, so `fs:`/`gs:` accesses hit the same TLS buffer as Microlift.
             uc.reg_write(RegisterX86::FS_BASE, st.fs_base)?;
             uc.reg_write(RegisterX86::GS_BASE, st.gs_base)?;
-            // MXCSR is not in `CpuState`: seed the reset value (Unicorn starts at zero, all exceptions unmasked).
-            uc.reg_write(RegisterX86::MXCSR, crate::context::MXCSR_RESET as u64)?;
-            // Same for the x87 environment: Microlift starts at the `FNINIT` word with all registers empty.
-            uc.reg_write(RegisterX86::FPCW, crate::context::X87_CW_RESET as u64)?;
-            uc.reg_write(RegisterX86::FPTAG, 0xFFFF)?;
+            uc.reg_write(RegisterX86::MXCSR, u64::from(st.mxcsr))?;
             for (i, &reg) in XMM_REG.iter().enumerate() {
                 let mut bytes = [0u8; 16];
                 bytes[0..8].copy_from_slice(&st.xmm[i][0].to_le_bytes());
@@ -538,8 +533,11 @@ pub mod unicorn {
             for (i, &reg) in GPR_REG.iter().enumerate() {
                 st.gpr[i] = uc.reg_read(reg).unwrap_or(0);
             }
+            st.mxcsr = uc.reg_read(RegisterX86::MXCSR).unwrap_or_default() as u32;
+            st.fs_base = uc.reg_read(RegisterX86::FS_BASE).unwrap_or(0);
+            st.gs_base = uc.reg_read(RegisterX86::GS_BASE).unwrap_or(0);
             st.rip = uc.reg_read(RegisterX86::RIP).unwrap_or(0);
-            st.rflags = uc.reg_read(RegisterX86::EFLAGS).unwrap_or(0) & RFLAGS_MASK;
+            st.rflags = uc.reg_read(RegisterX86::EFLAGS).unwrap_or(0) & super::MODELED_RFLAGS;
             for (i, &reg) in XMM_REG.iter().enumerate() {
                 if let Ok(bytes) = uc.reg_read_long(reg) {
                     if bytes.len() >= 16 {
@@ -608,6 +606,13 @@ pub mod unicorn {
                 };
             }
 
+            // Initialize x87 once; import services preserve the live stack and control word.
+            if let Err(e) = uc.reg_write(RegisterX86::FPCW, crate::context::X87_CW_RESET as u64)
+                .and_then(|()| uc.reg_write(RegisterX86::FPTAG, 0xffff))
+            {
+                bail!(e);
+            }
+
             let code_page = page_base(code_va);
             let end = code_va + code.len() as u64;
             let code_len = (page_base(end - 1) + PAGE) - code_page;
@@ -643,8 +648,8 @@ pub mod unicorn {
             let mut rsp = init.gpr[gpr::RSP];
             let mut scratch_stack: Option<Vec<u64>> = None;
             if rsp == 0 {
-                let stack = vec![0u64; self.stack_words];
-                let top = stack.as_ptr() as u64 + (self.stack_words as u64) * 8;
+                let stack = vec![0u64; self.stack_words.max(1)];
+                let top = stack.as_ptr() as u64 + (stack.len() as u64) * 8;
                 rsp = top - 8;
                 scratch_stack = Some(stack);
             }
@@ -656,14 +661,36 @@ pub mod unicorn {
 
             let mut seed = *init;
             seed.gpr[gpr::RSP] = rsp;
-            seed.rip = code_va;
+            seed.rip = if init.rip.wrapping_sub(code_va) < code.len() as u64 {
+                init.rip
+            } else {
+                code_va
+            };
             if let Err(e) = Self::write_state(&mut uc, &seed) {
                 let _ = scratch_stack;
                 bail!(e);
             }
 
-            let count = max_insns as usize;
-            let mut pc = code_va;
+            // Each emu_start resets Unicorn's count. Across services keep one budget
+            // for guest instructions, excluding the synthetic import stubs.
+            let count = if !import_vas.is_empty() && max_insns != 0 {
+                let mut remaining = max_insns;
+                if let Err(e) = uc.add_code_hook(1, 0, move |uc, pc, _| {
+                    if !import_vas.contains(&pc) {
+                        if remaining == 0 {
+                            let _ = uc.emu_stop();
+                        } else {
+                            remaining -= 1;
+                        }
+                    }
+                }) {
+                    bail!(e);
+                }
+                0
+            } else {
+                usize::try_from(max_insns).unwrap_or(usize::MAX)
+            };
+            let mut pc = seed.rip;
             let result = loop {
                 pending.set(None);
                 let result = uc.emu_start(pc, EXIT_TRAMPOLINE, 0, count);
@@ -712,7 +739,8 @@ pub mod unicorn {
             // Keep the scratch stack mapped through the read-back.
             drop(scratch_stack);
             match result {
-                Ok(()) => OracleOutcome::Halted(state),
+                Ok(()) if state.rip == EXIT_TRAMPOLINE => OracleOutcome::Halted(state),
+                Ok(()) => OracleOutcome::Exit { state, reason: OracleExit::BudgetExhausted },
                 Err(e) => OracleOutcome::Exit {
                     state,
                     reason: OracleExit::Emulator(e as i32),

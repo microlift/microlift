@@ -490,3 +490,15 @@ fn the_cell_array_is_thirty_two_bytes_per_distinct_target() {
         512
     );
 }
+
+#[test]
+fn additional_uncached_regions_do_not_leak_pending_cell_owners() {
+    let mut translation = caller(true);
+    assert!(!translation.link_sites.is_empty());
+    translation.resume_points.clear();
+    let mut cache = CodeCache::new();
+    let region = cache.insert(translation);
+    let weak = Arc::downgrade(&region);
+    drop(region);
+    assert!(weak.upgrade().is_none());
+}

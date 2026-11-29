@@ -20,7 +20,7 @@ impl<'a> Lifter<'a> {
                 // Tail `JMP` to a known import: jump straight into it; its `RET` returns to our caller.
                 if !self.config.analysis_mode
                     && self.is_import(target)
-                    && self.emit_import_tail_jump(target)?
+                    && self.emit_import_tail_jump(target, false)?
                 {
                     return Ok(());
                 }
@@ -33,6 +33,12 @@ impl<'a> Lifter<'a> {
                 self.emit_runtime_indirect_jump(target_val)?;
             }
             OpKind::Memory => {
+                if !self.config.analysis_mode
+                    && let Some(slot) = self.import_pointer_slot(instruction)
+                    && self.emit_import_tail_jump(slot, true)?
+                {
+                    return Ok(());
+                }
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 let target_val = self
                     .builder
@@ -54,7 +60,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// `RETF`/`RETFQ` - far return: pops offset then CS, each an operand-size slot (2 for `RETFW`, 4 for `RETFD`, 8 for `RETFQ`).
-    /// The selector is discarded (flat address space); the rest is identical to a near `RET`.
+    /// The selector is published to the guest context in the flat address-space model.
     pub(super) fn handle_retf(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let operand_size = match instruction.code() {
             Code::Retfw | Code::Retfw_imm16 => 2,
@@ -65,7 +71,7 @@ impl<'a> Lifter<'a> {
         self.emit_return(instruction, operand_size, true)
     }
 
-    /// Shared `RET`/`RETF` emitter: `slot_size` is the popped slot width, `pop_cs` adds a discarded selector slot; `imm16` forms release argument bytes.
+    /// Shared `RET`/`RETF` emitter: `slot_size` is the popped slot width, `pop_cs` consumes a selector slot; `imm16` forms release argument bytes.
     fn emit_return(
         &mut self,
         instruction: &Instruction,
@@ -91,6 +97,12 @@ impl<'a> Lifter<'a> {
             self.builder.ins().uextend(types::I64, popped)
         };
 
+        if pop_cs {
+            let cs = self.builder.ins().load(types::I16, self.guest_flags, rsp, slot_size as i32);
+            let ctx = self.builder.use_var(self.state.context_ptr);
+            let offset = crate::arch::x86_64::regs::RegisterState::get_segment_offset(Register::CS)?;
+            self.ctx_store(cs, ctx, offset);
+        }
         let popped_bytes = if pop_cs { slot_size * 2 } else { slot_size };
         let mut new_rsp = self.builder.ins().iadd_imm_s(rsp, popped_bytes);
         if imm > 0 {
@@ -239,13 +251,8 @@ impl<'a> Lifter<'a> {
                 self.emit_indirect_call_exit(target_val)
             }
             OpKind::Memory => {
-                if instruction.memory_base() == Register::RIP
-                    && instruction.memory_index() == Register::None
-                {
-                    let slot_va = instruction.memory_displacement64();
-                    if self.is_import(slot_va) {
-                        return self.emit_import_call(slot_va);
-                    }
+                if let Some(slot) = self.import_pointer_slot(instruction) {
+                    return self.emit_import_call(slot);
                 }
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 let target_val = self
@@ -293,6 +300,20 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    fn import_pointer_slot(&mut self, instruction: &Instruction) -> Option<u64> {
+        if (instruction.memory_base() == Register::RIP
+            || (instruction.memory_base() == Register::EIP
+                && self.config.address_mode == crate::core::AddressMode::Direct))
+            && instruction.memory_index() == Register::None
+            && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
+        {
+            let slot = instruction.ip_rel_memory_address();
+            self.is_import(slot).then_some(slot)
+        } else {
+            None
+        }
+    }
+
     /// Dispatch a call to a registered import: bridge, fast inline call or slow `ImportedFunctionCall` exit, in that order.
     fn emit_import_call(&mut self, import_va: u64) -> crate::Result<()> {
         if let Some(ImportKind::Bridge(bridge)) = self.lookup_import(import_va) {
@@ -303,14 +324,18 @@ impl<'a> Lifter<'a> {
         }
         match self.fast_call_for(import_va) {
             Some(fast_call) => self.emit_fast_import_call(fast_call),
-            None => self.emit_import_slow_exit(import_va),
+            None => {
+                self.get_block(self.current_ip);
+                self.emit_import_slow_exit(import_va, None)
+            }
         }
     }
 
     /// Emit an import reached by tail `JMP`: the call inline, then the return its `RET` would perform.
-    /// Returns `false` for a slow import or a fast one whose ABI cannot place its arguments; the caller emits the ordinary exit.
+    /// Slow direct targets keep the ordinary jump exit. A registered pointer slot instead
+    /// names the import itself. Service that import with the caller's return address as its resume PC.
     /// The return address is popped before the call so stack arguments sit at `RSP+0`.
-    fn emit_import_tail_jump(&mut self, import_va: u64) -> crate::Result<bool> {
+    fn emit_import_tail_jump(&mut self, import_va: u64, pointer_slot: bool) -> crate::Result<bool> {
         let bridge = match self.lookup_import(import_va) {
             Some(ImportKind::Bridge(b)) => Some(b),
             _ => None,
@@ -319,7 +344,7 @@ impl<'a> Lifter<'a> {
             Some(_) => None,
             None => self.fast_call_for(import_va),
         };
-        if bridge.is_none() && fast.is_none() {
+        if !pointer_slot && bridge.is_none() && fast.is_none() {
             return Ok(false);
         }
 
@@ -343,24 +368,24 @@ impl<'a> Lifter<'a> {
                 )?;
             }
             (None, Some(fast_call)) => self.emit_fast_import_call(fast_call)?,
-            (None, None) => unreachable!("checked above"),
+            (None, None) => {
+                self.emit_import_slow_exit(import_va, Some(ret_ip))?;
+                return Ok(true);
+            }
         }
 
         self.emit_return_dispatch(ret_ip)?;
         Ok(true)
     }
 
-    /// `ImportedFunctionCall` VM exit for a direct import call; `current_ip` (the next instruction) is stored as RIP.
-    fn emit_import_slow_exit(&mut self, import_va: u64) -> crate::Result<()> {
-        // Ensure the resume block exists even without VmResumptionPoints::All.
-        self.get_block(self.current_ip);
-
+    /// Park a slow import at its resume PC (the instruction after CALL by default).
+    fn emit_import_slow_exit(&mut self, import_va: u64, resume: Option<Value>) -> crate::Result<()> {
         let ctx_ptr = self.builder.use_var(self.state.context_ptr);
         let va_val = self.runtime_addr(import_va);
         let va_offset = <X86_64 as GuestArch>::imported_function_va_offset();
         self.ctx_store(va_val, ctx_ptr, va_offset);
 
-        self.sync_to_context(None, ExitReason::ImportedFunctionCall)?;
+        self.sync_to_context(resume, ExitReason::ImportedFunctionCall)?;
         self.emit_host_return();
         self.block_terminated = true;
         Ok(())
@@ -446,8 +471,9 @@ impl<'a> Lifter<'a> {
         let call = self.builder.ins().call(target, &call_args);
 
         let results: Vec<Value> = self.builder.inst_results(call).to_vec();
-        let ret_ty = arg_types[0];
-        if let (Some(&ret_val), Some(loc)) = (results.first(), abi.return_location(ret_ty)) {
+        if let (Some(&ret_val), Some(&ret_ty)) = (results.first(), arg_types.first())
+            && let Some(loc) = abi.return_location(ret_ty)
+        {
             self.store_fast_call_result(ret_ty, loc, ret_val)?;
         }
 
@@ -466,14 +492,17 @@ impl<'a> Lifter<'a> {
 
         let val = match loc {
             ArgLocation::IntReg(reg) => {
-                let val = self.get_reg_val(x86_reg(reg)?)?;
-                if cl_ty == types::I64 {
-                    val
-                } else {
-                    self.builder.ins().ireduce(cl_ty, val)
+                let reg = x86_reg(reg)?;
+                if !reg.is_gpr() || reg.size() < cl_ty.bytes() as usize {
+                    return Err(MicroliftError::UnsupportedRegister(format!("{reg:?} for {ty:?}")));
                 }
+                let val = self.get_reg_val(reg)?;
+                self.narrow_to(cl_ty, val)
             }
             ArgLocation::FpReg(idx) => {
+                if idx >= 16 {
+                    return Err(MicroliftError::UnsupportedRegister(format!("XMM{idx} for {ty:?}")));
+                }
                 // XMM lo (I64) -> narrow for F32 -> bitcast to the float type.
                 let lo = self.get_xmm_lo(idx);
                 let bits = if cl_ty == types::F32 {
@@ -488,7 +517,12 @@ impl<'a> Lifter<'a> {
                 // A stack argument is guest memory, not context.
                 let rsp = self.get_reg_val(Register::RSP)?;
                 let flags = self.guest_flags;
-                self.builder.ins().load(cl_ty, flags, rsp, offset as i32)
+                if let Ok(disp) = i32::try_from(offset) {
+                    self.builder.ins().load(cl_ty, flags, rsp, disp)
+                } else {
+                    let addr = self.builder.ins().iadd_imm_s(rsp, i64::from(offset));
+                    self.builder.ins().load(cl_ty, flags, addr, 0)
+                }
             }
         };
         Ok(val)
@@ -503,6 +537,9 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<()> {
         match loc {
             ArgLocation::FpReg(idx) => {
+                if idx >= 16 {
+                    return Err(MicroliftError::UnsupportedRegister(format!("XMM{idx} for {ty:?}")));
+                }
                 // Float -> raw bits in the vector register's low half; the high half is cleared.
                 let bits = if ty == FunctionArgumentType::SinglePrecisionFp {
                     let i32_val =
@@ -533,7 +570,12 @@ impl<'a> Lifter<'a> {
                     }
                     _ => ret_val, // Already I64 / Pointer
                 };
-                self.set_reg_val(x86_reg(reg)?, i64_val)?;
+                let reg = x86_reg(reg)?;
+                if !reg.is_gpr() || reg.size() < self.builder.func.dfg.value_type(ret_val).bytes() as usize {
+                    return Err(MicroliftError::UnsupportedRegister(format!("{reg:?} for {ty:?}")));
+                }
+                let val = self.narrow_to(size_to_type(reg.size()), i64_val);
+                self.set_reg_val(reg, val)?;
             }
             // `CallAbi::return_location` never yields a stack location.
             ArgLocation::Stack(_) => {
@@ -545,13 +587,12 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// JRCXZ / JECXZ / JCXZ - branch if CX/ECX/RCX == 0
-    pub(super) fn handle_jrcxz(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let counter = match instruction.code() {
-            Code::Jcxz_rel8_16 => self.get_reg_val(Register::CX)?,
-            Code::Jecxz_rel8_32 => self.get_reg_val(Register::ECX)?,
-            _ => self.get_reg_val(Register::RCX)?,
-        };
+    pub(super) fn branch_if_counter_zero(
+        &mut self,
+        instruction: &Instruction,
+        reg: Register,
+    ) -> crate::Result<()> {
+        let counter = self.get_reg_val(reg)?;
         let cond = self.builder.ins().icmp_imm_s(IntCC::Equal, counter, 0);
         self.handle_conditional_branch(instruction, cond)
     }

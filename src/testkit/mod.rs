@@ -52,7 +52,11 @@ impl Opt {
 
     /// Backend flags: `use_colocated_libcalls=false`, `is_pic=false`, plus `opt_level`.
     pub fn flags(self) -> settings::Flags {
-        let mut b = settings::builder();
+        self.flags_for(false)
+    }
+
+    fn flags_for(self, pinned: bool) -> settings::Flags {
+        let mut b = crate::backend::flag_builder(target_lexicon::Architecture::host(), pinned);
         b.set("use_colocated_libcalls", "false").unwrap();
         b.set("is_pic", "false").unwrap();
         b.set("opt_level", self.as_str()).unwrap();
@@ -62,7 +66,7 @@ impl Opt {
 
 #[derive(Clone, Copy, Debug)]
 pub enum RetAddr {
-    /// Push [`EXIT_TRAMPOLINE`] (default) so the first `RET` exits cleanly.
+    /// Push the configured exit trampoline (default [`EXIT_TRAMPOLINE`]).
     Trampoline,
     Sentinel(u64),
     /// Push nothing; the caller arranged the stack.
@@ -73,12 +77,14 @@ pub enum RetAddr {
 pub enum TestError {
     Lift(crate::MicroliftError),
     Compile(crate::MicroliftError),
+    EmptyStack,
 }
 
 impl std::fmt::Display for TestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TestError::Lift(e) => write!(f, "lift failed: {e}"),
+            TestError::EmptyStack => f.write_str("an owned guest stack needs a return-address slot"),
             TestError::Compile(e) => write!(f, "compile failed: {e}"),
         }
     }
@@ -275,28 +281,57 @@ impl<'a> LiftTest<'a> {
         } else {
             self.init.image_base
         };
-        self.config.address_mode == AddressMode::ImageBaseRelative && effective != self.ip
+        match self.config.address_mode {
+            AddressMode::Direct => false,
+            AddressMode::ImageBaseRelative => effective != self.ip,
+            AddressMode::Relocated => self.config.guest_slide != 0,
+        }
     }
 
     /// Lifts and compiles into a [`Translation`] for the [`runtime`](crate::runtime) module;
     /// unlike [`compile`](Self::compile), no guest stack is owned.
     #[cfg(feature = "runtime")]
     pub fn translation(self) -> Result<crate::runtime::Translation, TestError> {
-        let image_base = self.image_base;
-        let flags = self.opt.flags();
-        let code =
+        let image_base = if self.init.image_base == 0 {
+            self.image_base
+        } else {
+            self.init.image_base
+        };
+        let slide = match self.config.address_mode {
+            AddressMode::Direct => 0,
+            AddressMode::Relocated => self.config.guest_slide,
+            AddressMode::ImageBaseRelative => image_base.wrapping_sub(self.ip),
+        };
+        let mut code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
+        for pc in &mut code.resume_points {
+            *pc = pc.wrapping_add(slide);
+        }
+        for site in &mut code.link_sites {
+            site.target = site.target.wrapping_add(slide);
+        }
+        let flags = self.opt.flags_for(code.entry_thunk.is_some());
         let backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
         crate::runtime::Translation::compile_with(code, image_base, backend)
             .map_err(TestError::Compile)
     }
 
     pub fn compile(self) -> Result<Harness, TestError> {
+        if self.stack_words == 0 && self.init.rsp == 0 {
+            return Err(TestError::EmptyStack);
+        }
+        let trampoline = self.config.exit_trampoline_address.unwrap_or(EXIT_TRAMPOLINE);
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
 
-        let mut backend =
-            CraneliftBackend::with_flags(self.opt.flags(), &[]).map_err(TestError::Compile)?;
+        #[cfg(feature = "unicorn-oracle")]
+        let initial_pc = if code.resume_points.contains(&self.init.rip) {
+            self.init.rip
+        } else {
+            self.ip
+        };
+        let flags = self.opt.flags_for(code.entry_thunk.is_some());
+        let mut backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
         let (region, code_map) = backend
             .compile_lifted_region(code)
             .map_err(TestError::Compile)?;
@@ -314,7 +349,7 @@ impl<'a> LiftTest<'a> {
             ctx.image_base = self.image_base;
         }
         match self.ret_addr {
-            RetAddr::Trampoline => unsafe { *(ctx.rsp as *mut u64) = EXIT_TRAMPOLINE },
+            RetAddr::Trampoline => unsafe { *(ctx.rsp as *mut u64) = trampoline },
             RetAddr::Sentinel(v) => unsafe { *(ctx.rsp as *mut u64) = v },
             RetAddr::None => {}
         }
@@ -328,6 +363,8 @@ impl<'a> LiftTest<'a> {
         Ok(Harness {
             ctx,
             initial_rsp,
+            #[cfg(feature = "unicorn-oracle")]
+            initial_pc,
             code_ptr,
             link_target: region.link_target,
             code_map,
@@ -347,20 +384,29 @@ impl<'a> LiftTest<'a> {
         // Captured before `compile` consumes `self`; only for plain executable JIT configs.
         #[cfg(feature = "unicorn-oracle")]
         let xcheck = (self.unicorn_check
+            && self.config.exit_trampoline_address == Some(EXIT_TRAMPOLINE)
             && !self.config.analysis_mode
             && self.config.execution_mode == ExecutionMode::Jit
-            && !self.image_is_relocated())
+            && !self.image_is_relocated()
+            // CpuState carries no x87 seed; Unicorn starts with a reset FPU.
+            && self.init.fpu_top == 0 && self.init.fpu_sw == 0 && self.init.fpu_tag == 0
+            && self.init.fpu_cw == crate::context::X87_CW_RESET
+            && self.init.fpr == [[0; 2]; 8])
         .then(|| {
             (
                 self.bytes.to_vec(),
                 self.ip,
                 oracle::CpuState::from_ctx(&self.init),
+                self.init.rsp == 0,
             )
         });
 
         let mut harness = self.compile()?;
+        #[cfg(feature = "unicorn-oracle")]
+        let initial_stack = xcheck.as_ref().and_then(|(_, _, _, owned)| owned.then(|| harness._stack.clone()));
         let exit = harness.enter();
-        let outcome = RunOutcome {
+        #[allow(unused_mut)]
+        let mut outcome = RunOutcome {
             ctx: harness.ctx,
             initial_rsp: harness.initial_rsp,
             exit,
@@ -369,8 +415,16 @@ impl<'a> LiftTest<'a> {
 
         // The harness is alive inside `outcome`, so Unicorn shares the same stack pages.
         #[cfg(feature = "unicorn-oracle")]
-        if let Some((bytes, ip, init)) = xcheck {
-            cross_check_unicorn(&bytes, ip, &init, &outcome);
+        if let Some((bytes, ip, init, _)) = xcheck {
+            // Keep guest pointers stable while presenting the same initial bytes to both engines.
+            let mut saved = initial_stack;
+            if let Some(initial) = &mut saved {
+                outcome.harness._stack.swap_with_slice(initial);
+            }
+            cross_check_unicorn(&bytes, ip, &init, &outcome, saved.is_some());
+            if let Some(after_jit) = &mut saved {
+                outcome.harness._stack.swap_with_slice(after_jit);
+            }
         }
 
         Ok(outcome)
@@ -389,7 +443,7 @@ impl<'a> LiftTest<'a> {
 /// - **Undefined flags masked**: `MUL`/`IMUL` (SF/ZF) and variable shifts/rotates/`BT*` (OF).
 /// - **No undefined flag reads**: a flag copied out (`LAHF`, `SETcc`, `PUSHF`) escapes the mask.
 #[cfg(feature = "unicorn-oracle")]
-fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: &RunOutcome) {
+fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: &RunOutcome, owned_stack: bool) {
     use oracle::{CpuOracle, CpuState, DiffOptions, OracleOutcome, diff_states};
 
     // Only a clean `RET` to the exit trampoline is diffable: at a region boundary Unicorn would
@@ -401,23 +455,27 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
     let ProgramFacts {
         undefined_rflags,
         writes_data_mem,
+        writes_stack,
         has_syscall,
+        unknown_control,
         reads_undefined_flags,
         has_vex,
-    } = analyze_program(bytes, ip);
+        uses_selector,
+    } = analyze_from(bytes, ip, outcome.harness.initial_pc);
 
-    if has_syscall || reads_undefined_flags || has_vex {
+    if has_syscall || unknown_control || reads_undefined_flags || has_vex || uses_selector {
         return;
     }
 
     // Persisted non-stack writes cannot be diffed on shared memory.
-    if writes_data_mem {
+    if writes_data_mem || (writes_stack && !owned_stack) {
         return;
     }
 
     // Share Microlift's stack so stack contents and pointers match.
     let mut uinit = *init;
     uinit.gpr[oracle::gpr::RSP] = outcome.initial_rsp;
+    uinit.rip = outcome.harness.initial_pc;
 
     let mut uc = oracle::unicorn::UnicornOracle::new();
     let out = uc.run(bytes, ip, &uinit, &[], 1 << 20);
@@ -443,22 +501,26 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
 /// Static facts about a lifted program that keep the Unicorn cross-check sound.
 #[cfg(feature = "unicorn-oracle")]
 struct ProgramFacts {
-    /// Packed-EFLAGS mask of flags left undefined at exit (last writer wins).
+    /// Packed-EFLAGS mask of flags undefined on any reachable exit.
     undefined_rflags: u64,
     /// Whether any instruction writes memory that is not `RSP`-relative.
     writes_data_mem: bool,
+    writes_stack: bool,
     has_syscall: bool,
+    unknown_control: bool,
     /// Whether any instruction reads a flag an earlier instruction left undefined.
     reads_undefined_flags: bool,
+    /// Explicit segment-selector operands use state outside CpuState (e.g. the Darwin CS selector).
+    uses_selector: bool,
     /// Unicorn's QEMU core predates AVX: it runs a VEX encoding as its legacy form, ignoring `VEX.vvvv`.
     has_vex: bool,
 }
 
-/// Linear-sweep decode from `ip` to derive [`ProgramFacts`]; stops at the first invalid byte.
+/// Decode reachable instructions from `ip` to derive [`ProgramFacts`].
 #[cfg(feature = "unicorn-oracle")]
-fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
+fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
     use iced_x86::{
-        Decoder, DecoderOptions, EncodingKind, InstructionInfoFactory, Mnemonic, OpAccess, Register,
+        EncodingKind, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register,
     };
 
     // Translate iced's `RflagsBits` to packed EFLAGS positions.
@@ -489,26 +551,60 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
         out
     }
 
-    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
     let mut factory = InstructionInfoFactory::new();
+    let instructions = crate::cfg::decode_reachable::<X86_64>(bytes, ip, &[entry]);
     let mut undefined = 0u32;
     let mut writes_data_mem = false;
+    let mut writes_stack = false;
     let mut has_syscall = false;
+    let mut unknown_control = false;
     let mut reads_undefined_flags = false;
     let mut has_vex = false;
+    let mut uses_selector = false;
 
-    while decoder.can_decode() {
-        let insn = decoder.decode();
-        if insn.is_invalid() {
-            break;
+    // A call can return to any reachable continuation. Track a union there so no
+    // callee's undefined output gets lost just because it was laid out later.
+    let by_ip: std::collections::HashMap<_, _> = instructions.iter().map(|i| (i.ip(), i)).collect();
+    let returns: Vec<_> = instructions.iter().filter(|i| i.flow_control() == FlowControl::Call)
+        .map(|i| i.next_ip()).collect();
+    let mut inputs = std::collections::HashMap::from([(entry, 0u32)]);
+    let mut work = vec![entry];
+    while let Some(at) = work.pop() {
+        let Some(&insn) = by_ip.get(&at) else { continue; };
+        let before = inputs[&at];
+        reads_undefined_flags |= before & insn.rflags_read() != 0;
+        let after = (before & !insn.rflags_modified()) | insn.rflags_undefined();
+        let mut flow = |to| {
+            if !by_ip.contains_key(&to) {
+                undefined |= after;
+            } else if inputs.get(&to).is_none_or(|&old| old | after != old) {
+                *inputs.entry(to).or_default() |= after;
+                work.push(to);
+            }
+        };
+        match insn.flow_control() {
+            FlowControl::ConditionalBranch => { flow(insn.near_branch_target()); flow(insn.next_ip()); }
+            FlowControl::UnconditionalBranch | FlowControl::Call => flow(insn.near_branch_target()),
+            FlowControl::Return => {
+                for &pc in &returns { flow(pc); }
+                undefined |= after;
+            }
+            FlowControl::Next => flow(insn.next_ip()),
+            _ => undefined |= after,
         }
+    }
+
+    for insn in instructions {
+        if insn.is_invalid() {
+            continue;
+        }
+        // Unknown destinations could reach code whose effects we cannot check.
+        unknown_control |= matches!(insn.flow_control(), FlowControl::IndirectBranch | FlowControl::IndirectCall);
         has_syscall |= insn.mnemonic() == Mnemonic::Syscall;
+        uses_selector |= (0..insn.op_count()).any(|op|
+            insn.op_kind(op) == iced_x86::OpKind::Register && insn.op_register(op).is_segment_register()
+        );
         has_vex |= insn.encoding() != EncodingKind::Legacy;
-
-        reads_undefined_flags |= undefined & insn.rflags_read() != 0;
-
-        // Last writer wins: defined values re-define a flag, undefined ones undefine it.
-        undefined = (undefined & !insn.rflags_modified()) | insn.rflags_undefined();
 
         let info = factory.info(&insn);
         for m in info.used_memory() {
@@ -519,7 +615,7 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite
             );
-            // Stack writes self-heal across runs; only non-`RSP` writes corrupt the second engine.
+            writes_stack |= writes && m.base() == Register::RSP;
             if writes && m.base() != Register::RSP {
                 writes_data_mem = true;
             }
@@ -529,9 +625,12 @@ fn analyze_program(bytes: &[u8], ip: u64) -> ProgramFacts {
     ProgramFacts {
         undefined_rflags: iced_to_eflags(undefined),
         writes_data_mem,
+        writes_stack,
         has_syscall,
+        unknown_control,
         reads_undefined_flags,
         has_vex,
+        uses_selector,
     }
 }
 
@@ -541,7 +640,9 @@ pub struct Harness {
     pub ctx: RegisterContext,
     /// `rsp` at first entry.
     pub initial_rsp: u64,
-    /// Host address of the compiled code; base for [`GuestCodeMap::lookup_host_addr`].
+    #[cfg(feature = "unicorn-oracle")]
+    initial_pc: u64,
+    /// Callable host entry. For source-map offsets use [`Self::link_target`].
     pub code_ptr: *const u8,
     /// Address a link row must name: [`code_ptr`](Self::code_ptr), except under a pinned ABI where
     /// it is the tail-convention body behind the thunk ([`CompiledRegion`](crate::backend::CompiledRegion)).
@@ -582,6 +683,7 @@ impl RunOutcome {
 
     /// Mutates the retained context (e.g. advance `rip`, fill `rax`/`rdx`) and re-enters.
     pub fn resume_with(mut self, f: impl FnOnce(&mut RegisterContext)) -> RunOutcome {
+        self.harness.ctx = self.ctx;
         f(&mut self.harness.ctx);
         let exit = self.harness.enter();
         RunOutcome {
@@ -603,7 +705,7 @@ impl RunOutcome {
 
     /// Host address of the compiled region ([`GuestCodeMap::lookup_host_addr`]).
     pub fn code_ptr(&self) -> *const u8 {
-        self.harness.code_ptr
+        self.harness.link_target
     }
 }
 
@@ -635,4 +737,52 @@ pub mod prelude {
     pub use crate::context::{ExitReason, RegisterContext};
     pub use crate::core::specialize::{Spec, SpecTarget, Specialization};
     pub use crate::core::{AddressMode, Atomic128Mode, GeneratedNan, VmResumptionPoints};
+}
+
+#[cfg(all(test, feature = "unicorn-oracle"))]
+#[test]
+fn additional_relocated_guest_slide_skips_unrelocated_oracle() {
+    let test = LiftTest::new(&[0xc3]).address_mode(AddressMode::Relocated)
+        .with_config(|cfg| cfg.guest_slide = 0x8000);
+    assert!(test.image_is_relocated());
+}
+
+#[cfg(test)]
+#[test]
+fn additional_empty_owned_stack_is_rejected_before_guest_entry() {
+    assert!(LiftTest::new(&[0xc3]).ret_addr(RetAddr::None).stack_words(0).compile().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn additional_source_map_base_points_at_the_pinned_body() {
+    use crate::arch::x86_64::pin;
+    use crate::core::{link::BlockLinkConfig, pin::PinnedAbi};
+    let out = LiftTest::new(&[0x90, 0xc3]).with_config(|cfg| {
+        cfg.emit_source_locs = true;
+        cfg.block_link = Some(BlockLinkConfig::new(16).pinned(PinnedAbi::new().with(pin::RSP)));
+    }).no_unicorn().run();
+    assert_ne!(out.harness.link_target, out.harness.code_ptr);
+    assert_eq!(out.code_ptr(), out.harness.link_target);
+}
+
+#[cfg(all(test, feature = "unicorn-oracle"))]
+#[test]
+fn extra_static_checker_skips_embedded_data_before_a_reachable_syscall() {
+    // Jump over four data bytes beginning with an invalid EVEX prefix to a real syscall.
+    let facts = analyze_from(&[0xeb, 4, 0x62, 0, 0, 0, 0x0f, 0x05, 0xc3], 0x1000, 0x1000);
+    assert!(facts.has_syscall);
+    // Conversely, unreachable data that spells SYSCALL cannot veto a real comparison.
+    let facts = analyze_from(&[0xeb, 2, 0x0f, 0x05, 0xc3], 0x1000, 0x1000);
+    assert!(!facts.has_syscall);
+}
+
+#[cfg(all(test, feature = "unicorn-oracle"))]
+#[test]
+fn series_flag_mask_covers_each_reachable_return() {
+    // je to ADD; IMUL; ret; ADD; ret. Only the IMUL exit leaves ZF undefined.
+    let bytes = [0x74, 4, 0x0f, 0xaf, 0xc1, 0xc3, 0x01, 0xc8, 0xc3];
+    let facts = analyze_from(&bytes, 0x1000, 0x1000);
+    assert_ne!(facts.undefined_rflags & (1 << 6), 0);
+    assert!(!facts.reads_undefined_flags);
 }

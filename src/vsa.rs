@@ -14,7 +14,7 @@ use crate::arch::ControlFlowKind;
 use crate::cfg::ResolvedTargets;
 use crate::context::MemorySegment;
 use iced_x86::{
-    Decoder, DecoderOptions, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess,
+    Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess,
     OpKind, Register,
 };
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -119,6 +119,17 @@ impl ValueSet {
         }
     }
 
+    // A signed interval can represent a uniformly wrapped range, but not one
+    // that straddles the signed boundary or spans the entire word.
+    fn wrapped_interval(lo: i128, hi: i128) -> ValueSet {
+        let (min, max) = (lo as i64, hi as i64);
+        if min > max || hi - lo >= 1i128 << 64 {
+            ValueSet::Top
+        } else {
+            ValueSet::Interval { min, max }
+        }
+    }
+
     pub fn abstract_add(&self, other: &ValueSet) -> ValueSet {
         match (self, other) {
             (ValueSet::Empty, _) | (_, ValueSet::Empty) => ValueSet::Empty,
@@ -135,15 +146,15 @@ impl ValueSet {
                     min: b_min,
                     max: b_max,
                 },
-            ) => ValueSet::Interval {
-                min: a_min.wrapping_add(*b_min),
-                max: a_max.wrapping_add(*b_max),
-            },
+            ) => Self::wrapped_interval(
+                i128::from(*a_min) + i128::from(*b_min),
+                i128::from(*a_max) + i128::from(*b_max),
+            ),
             (ValueSet::Constant(c), ValueSet::Interval { min, max })
-            | (ValueSet::Interval { min, max }, ValueSet::Constant(c)) => ValueSet::Interval {
-                min: min.wrapping_add(*c),
-                max: max.wrapping_add(*c),
-            },
+            | (ValueSet::Interval { min, max }, ValueSet::Constant(c)) => Self::wrapped_interval(
+                i128::from(*min) + i128::from(*c),
+                i128::from(*max) + i128::from(*c),
+            ),
             (ValueSet::Multiple(s), ValueSet::Constant(c))
             | (ValueSet::Constant(c), ValueSet::Multiple(s)) => {
                 let new_s: BTreeSet<i64> = s.iter().map(|v| v.wrapping_add(*c)).collect();
@@ -160,10 +171,10 @@ impl ValueSet {
             (ValueSet::Constant(a), ValueSet::Constant(b)) => {
                 ValueSet::Constant(a.wrapping_sub(*b))
             }
-            (ValueSet::Constant(a), ValueSet::Interval { min, max }) => ValueSet::Interval {
-                min: a.wrapping_sub(*max),
-                max: a.wrapping_sub(*min),
-            },
+            (ValueSet::Constant(a), ValueSet::Interval { min, max }) => Self::wrapped_interval(
+                i128::from(*a) - i128::from(*max),
+                i128::from(*a) - i128::from(*min),
+            ),
             _ => ValueSet::Top,
         }
     }
@@ -185,6 +196,17 @@ impl ValueSet {
             (ValueSet::Top, _) | (_, ValueSet::Top) => ValueSet::Top,
             (ValueSet::Constant(a), ValueSet::Constant(b)) => ValueSet::Constant(a ^ b),
             _ => ValueSet::Top,
+        }
+    }
+
+    fn map_finite(&self, f: impl Fn(i64) -> i64) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Constant(v) => Self::Constant(f(*v)),
+            Self::Multiple(values) => values.iter().fold(Self::Empty, |out, &v| {
+                out.join(&Self::Constant(f(v)))
+            }),
+            _ => Self::Top,
         }
     }
 
@@ -245,7 +267,7 @@ impl ValueSet {
     pub fn targets(&self) -> Vec<u64> {
         match self {
             ValueSet::Constant(c) => vec![*c as u64],
-            ValueSet::Multiple(s) => s.iter().map(|&v| v as u64).collect(),
+            ValueSet::Multiple(s) => s.range(0..).chain(s.range(..0)).map(|&v| v as u64).collect(),
             _ => vec![],
         }
     }
@@ -271,20 +293,21 @@ impl RegisterValueSet {
     }
 
     pub fn join(&self, other: &RegisterValueSet) -> RegisterValueSet {
-        let mut result = self.clone();
-        for (reg, vs) in &other.values {
-            let joined = result.get(*reg).join(vs);
-            result.set(*reg, joined);
-        }
-        result
+        self.merge_with(other, ValueSet::join)
     }
 
     /// Per-register [widening](ValueSet::widen); keeps merge iteration terminating.
     pub fn widen(&self, other: &RegisterValueSet) -> RegisterValueSet {
-        let mut result = self.clone();
-        for (reg, vs) in &other.values {
-            let widened = result.get(*reg).widen(vs);
-            result.set(*reg, widened);
+        self.merge_with(other, ValueSet::widen)
+    }
+
+    fn merge_with(&self, other: &Self, merge: fn(&ValueSet, &ValueSet) -> ValueSet) -> Self {
+        let mut result = Self::new();
+        // A missing register is Top, so a fact needs an entry on both paths.
+        for (reg, left) in &self.values {
+            if let Some(right) = other.values.get(reg) {
+                result.set(*reg, merge(left, right));
+            }
         }
         result
     }
@@ -292,14 +315,13 @@ impl RegisterValueSet {
 
 /// Reads a possibly sub-width register from its 64-bit container, masked to the operand width.
 fn read_reg(state: &RegisterValueSet, reg: Register) -> ValueSet {
-    // AH/BH/CH/DH alias bits 8..15, not the low byte; read them as `Top`.
+    let vs = state.get(reg.full_register());
     if matches!(
         reg,
         Register::AH | Register::BH | Register::CH | Register::DH
     ) {
-        return ValueSet::Top;
+        return vs.map_finite(|v| (v >> 8) & 0xff);
     }
-    let vs = state.get(reg.full_register());
     match reg.size() {
         0 | 8 => vs,
         n => vs.low_bits(n as u32 * 8),
@@ -307,12 +329,25 @@ fn read_reg(state: &RegisterValueSet, reg: Register) -> ValueSet {
 }
 
 /// Writes a possibly sub-width register into its container: 64-bit replaces, 32-bit zero-extends,
-/// 8/16-bit leaves untracked upper bits so the result is `Top`.
+/// 8/16-bit merges the written bits with the old container.
 fn write_reg(out: &mut RegisterValueSet, reg: Register, vs: ValueSet) {
     let full = reg.full_register();
     match reg.size() {
         8 => out.set(full, vs),
         4 => out.set(full, vs.low_bits(32)),
+        1 | 2 if reg.is_gpr() => {
+            let shift = if matches!(reg, Register::AH | Register::BH | Register::CH | Register::DH) { 8 } else { 0 };
+            let mask = ((1i64 << (reg.size() * 8)) - 1) << shift;
+            let old = out.get(full);
+            let result = match (&old, &vs) {
+                (ValueSet::Constant(base), value) =>
+                    value.map_finite(|v| (base & !mask) | ((v << shift) & mask)),
+                (value, ValueSet::Constant(v)) =>
+                    value.map_finite(|base| (base & !mask) | ((v << shift) & mask)),
+                _ => ValueSet::Top,
+            };
+            out.set(full, result);
+        }
         _ => out.set(full, ValueSet::Top),
     }
 }
@@ -406,10 +441,15 @@ impl ValueSetAnalyzer {
     /// Runs a worklist analysis over decoded instructions to a fixpoint; merges widen
     /// ([`RegisterValueSet::widen`]) to guarantee termination.
     pub fn analyze(&mut self, instructions: &[Instruction]) {
+        self.value_sets.clear();
         if instructions.is_empty() {
             return;
         }
 
+        let mut indices = HashMap::with_capacity(instructions.len());
+        for (idx, inst) in instructions.iter().enumerate() {
+            indices.entry(inst.ip()).or_insert(idx);
+        }
         let entry_ip = instructions[0].ip();
         self.value_sets
             .entry(entry_ip)
@@ -437,32 +477,51 @@ impl ValueSetAnalyzer {
             // Successor edges come from the lifter's classification: a missed back-edge would
             // under-approximate value sets and resolve indirect jumps to too few targets.
             let cf = crate::arch::x86_64::decode::control_flow(instruction);
+            // The callee sees the caller's registers and its pushed return address.
+            // The clobbered state applies only to the continuation after the call.
+            if let ControlFlowKind::Call { static_target } = cf.kind {
+                let targets = match static_target {
+                    Some(target) => vec![target],
+                    None => self.indirect_targets(instruction).unwrap_or_default(),
+                };
+                let mut entry = pre_state;
+                let step = ValueSet::Constant(i64::from(instruction.stack_pointer_increment()));
+                entry.set(Register::RSP, entry.get(Register::RSP).abstract_add(&step));
+                for target in targets {
+                    if indices.contains_key(&target) {
+                        self.propagate(target, &entry, &indices);
+                    }
+                }
+            }
+
             match cf.kind {
                 ControlFlowKind::DirectBranch => {
                     for &target in &cf.static_targets {
-                        self.propagate(target, &post_state, instructions);
+                        self.propagate(target, &post_state, &indices);
                     }
                 }
                 ControlFlowKind::CondBranch => {
                     for &target in &cf.static_targets {
-                        self.propagate(target, &post_state, instructions);
+                        self.propagate(target, &post_state, &indices);
                     }
-                    self.propagate(next_ip, &post_state, instructions);
+                    self.propagate(next_ip, &post_state, &indices);
                 }
                 ControlFlowKind::IndirectBranch => {
+                    for target in self.indirect_targets(instruction).unwrap_or_default() {
+                        self.propagate(target, &post_state, &indices);
+                    }
                 }
                 ControlFlowKind::Ret => {
                 }
-                // A `CALL` returns and an invalid encoding is left to the lifter; both keep the fallthrough.
-                ControlFlowKind::Fallthrough
-                | ControlFlowKind::Call { .. }
-                | ControlFlowKind::Invalid => {
-                    if idx + 1 < instructions.len() {
-                        let next_idx = idx + 1;
-                        let next_inst_ip = instructions[next_idx].ip();
-                        if self.merge(next_inst_ip, &post_state) {
-                            self.worklist.push_back(next_idx);
-                        }
+                ControlFlowKind::Invalid => {}
+                ControlFlowKind::Fallthrough | ControlFlowKind::Call { .. } => {
+                    let next = if instructions.get(idx + 1).is_some_and(|i| i.ip() == next_ip) {
+                        Some(idx + 1)
+                    } else {
+                        indices.get(&next_ip).copied()
+                    };
+                    if let Some(next) = next && self.merge(next_ip, &post_state) {
+                        self.worklist.push_back(next);
                     }
                 }
             }
@@ -474,6 +533,22 @@ impl ValueSetAnalyzer {
         let mut out = state.clone();
 
         match inst.mnemonic() {
+            Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Movzx => {
+                let src = self.eval_operand(state, inst, 1);
+                let bytes = if inst.op1_kind() == OpKind::Memory {
+                    inst.memory_size().size()
+                } else {
+                    inst.op1_register().size()
+                };
+                let bits = (8 * bytes) as u32;
+                let value = if inst.mnemonic() == Mnemonic::Movzx {
+                    src.low_bits(bits)
+                } else {
+                    let shift = 64 - bits;
+                    src.map_finite(|v| (v << shift) >> shift)
+                };
+                write_reg(&mut out, inst.op0_register(), value);
+            }
             Mnemonic::Mov => {
                 if inst.op0_kind() == OpKind::Register {
                     let dst = inst.op0_register();
@@ -481,13 +556,14 @@ impl ValueSetAnalyzer {
                     write_reg(&mut out, dst, src_vs);
                 }
             }
+            Mnemonic::Xor | Mnemonic::Sub if inst.op0_kind() == OpKind::Register
+                && inst.op1_kind() == OpKind::Register
+                && inst.op0_register() == inst.op1_register() =>
+            {
+                write_reg(&mut out, inst.op0_register(), ValueSet::Constant(0));
+            }
             Mnemonic::Xor => {
-                if inst.op0_kind() == OpKind::Register
-                    && inst.op1_kind() == OpKind::Register
-                    && inst.op0_register() == inst.op1_register()
-                {
-                    write_reg(&mut out, inst.op0_register(), ValueSet::Constant(0));
-                } else if inst.op0_kind() == OpKind::Register {
+                if inst.op0_kind() == OpKind::Register {
                     let a = self.eval_operand(state, inst, 0);
                     let b = self.eval_operand(state, inst, 1);
                     write_reg(&mut out, inst.op0_register(), a.abstract_xor(&b));
@@ -516,24 +592,151 @@ impl ValueSetAnalyzer {
             }
             Mnemonic::Or => {
                 if inst.op0_kind() == OpKind::Register {
-                    // Not tracked precisely.
+                    let lhs = self.eval_operand(state, inst, 0);
+                    let rhs = self.eval_operand(state, inst, 1);
+                    let result = match (lhs, rhs) {
+                        (ValueSet::Constant(a), ValueSet::Constant(b)) => ValueSet::Constant(a | b),
+                        (ValueSet::Constant(0), value) | (value, ValueSet::Constant(0)) => value,
+                        _ => ValueSet::Top,
+                    };
+                    write_reg(&mut out, inst.op0_register(), result);
+                }
+            }
+            Mnemonic::Xchg if inst.op0_kind() == OpKind::Register
+                && inst.op1_kind() == OpKind::Register => {
+                let (a, b) = (inst.op0_register(), inst.op1_register());
+                write_reg(&mut out, a, read_reg(state, b));
+                write_reg(&mut out, b, read_reg(state, a));
+            }
+            Mnemonic::Cmova | Mnemonic::Cmovae | Mnemonic::Cmovb | Mnemonic::Cmovbe
+            | Mnemonic::Cmove | Mnemonic::Cmovg | Mnemonic::Cmovge | Mnemonic::Cmovl
+            | Mnemonic::Cmovle | Mnemonic::Cmovne | Mnemonic::Cmovno | Mnemonic::Cmovnp
+            | Mnemonic::Cmovns | Mnemonic::Cmovo | Mnemonic::Cmovp | Mnemonic::Cmovs => {
+                let old = self.eval_operand(state, inst, 0);
+                let source = self.eval_operand(state, inst, 1);
+                write_reg(&mut out, inst.op0_register(), old.join(&source));
+            }
+            Mnemonic::Inc | Mnemonic::Dec if inst.op0_kind() == OpKind::Register => {
+                let dst = inst.op0_register();
+                let step = if inst.mnemonic() == Mnemonic::Inc { 1 } else { -1 };
+                write_reg(&mut out, dst, read_reg(state, dst).abstract_add(&ValueSet::Constant(step)));
+            }
+            Mnemonic::Not | Mnemonic::Neg if inst.op0_kind() == OpKind::Register => {
+                let dst = inst.op0_register();
+                let value = read_reg(state, dst).map_finite(|v| {
+                    if inst.mnemonic() == Mnemonic::Neg { v.wrapping_neg() } else { !v }
+                });
+                write_reg(&mut out, dst, value);
+            }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar if inst.op0_kind() == OpKind::Register => {
+                let dst = inst.op0_register();
+                let bits = (dst.size() * 8) as u32;
+                let count = self.eval_operand(state, inst, 1);
+                let value = if let ValueSet::Constant(count) = count {
+                    let n = count as u32 & if bits == 64 { 63 } else { 31 };
+                    read_reg(state, dst).map_finite(|v| match inst.mnemonic() {
+                        Mnemonic::Shl => v.wrapping_shl(n),
+                        Mnemonic::Shr => ((v as u64) >> n) as i64,
+                        _ => ((v << (64 - bits)) >> (64 - bits)) >> n,
+                    })
+                } else {
+                    ValueSet::Top
+                };
+                write_reg(&mut out, dst, value);
+            }
+            Mnemonic::Rol | Mnemonic::Ror if inst.op0_kind() == OpKind::Register => {
+                let dst = inst.op0_register();
+                let bits = (dst.size() * 8) as u32;
+                let count = self.eval_operand(state, inst, 1);
+                let value = if let ValueSet::Constant(count) = count {
+                    let mut left = count as u32 % bits;
+                    if inst.mnemonic() == Mnemonic::Ror {
+                        left = (bits - left) % bits;
+                    }
+                    read_reg(state, dst).map_finite(|v| {
+                        let v = v as u64;
+                        ((v << left) | (v >> ((bits - left) % bits))) as i64
+                    })
+                } else {
+                    ValueSet::Top
+                };
+                write_reg(&mut out, dst, value);
+            }
+            Mnemonic::Bswap if matches!(inst.op0_register().size(), 4 | 8) => {
+                let dst = inst.op0_register();
+                let value = read_reg(state, dst).map_finite(|v| match dst.size() {
+                    4 => i64::from((v as u32).swap_bytes()),
+                    _ => v.swap_bytes(),
+                });
+                write_reg(&mut out, dst, value);
+            }
+            Mnemonic::Imul if inst.op_count() >= 2 => {
+                let last = inst.op_count() - 1;
+                let a = self.eval_operand(state, inst, last - 1);
+                let b = self.eval_operand(state, inst, last);
+                let value = match (a, b) {
+                    (ValueSet::Constant(factor), other) | (other, ValueSet::Constant(factor)) =>
+                        other.map_finite(|v| v.wrapping_mul(factor)),
+                    _ => ValueSet::Top,
+                };
+                write_reg(&mut out, inst.op0_register(), value);
+            }
+            Mnemonic::Cbw | Mnemonic::Cwde | Mnemonic::Cdqe => {
+                let (src, dst) = match inst.mnemonic() {
+                    Mnemonic::Cbw => (Register::AL, Register::AX),
+                    Mnemonic::Cwde => (Register::AX, Register::EAX),
+                    _ => (Register::EAX, Register::RAX),
+                };
+                let shift = 64 - src.size() * 8;
+                write_reg(&mut out, dst, read_reg(state, src).map_finite(|v| (v << shift) >> shift));
+            }
+            Mnemonic::Seta | Mnemonic::Setae | Mnemonic::Setb | Mnemonic::Setbe
+            | Mnemonic::Sete | Mnemonic::Setg | Mnemonic::Setge | Mnemonic::Setl
+            | Mnemonic::Setle | Mnemonic::Setne | Mnemonic::Setno | Mnemonic::Setnp
+            | Mnemonic::Setns | Mnemonic::Seto | Mnemonic::Setp | Mnemonic::Sets if inst.op0_kind() == OpKind::Register => {
+                let boolean = ValueSet::Constant(0).join(&ValueSet::Constant(1));
+                write_reg(&mut out, inst.op0_register(), boolean);
+            }
+            Mnemonic::Push | Mnemonic::Pop if inst.code_size() == iced_x86::CodeSize::Code64 => {
+                let step = ValueSet::Constant(i64::from(inst.stack_pointer_increment()));
+                out.set(Register::RSP, state.get(Register::RSP).abstract_add(&step));
+                if inst.mnemonic() == Mnemonic::Pop && inst.op0_kind() == OpKind::Register {
                     write_reg(&mut out, inst.op0_register(), ValueSet::Top);
                 }
             }
+            Mnemonic::Leave if inst.code_size() == iced_x86::CodeSize::Code64 => {
+                let narrow = inst.code() == iced_x86::Code::Leavew;
+                let step = ValueSet::Constant(if narrow { 2 } else { 8 });
+                out.set(Register::RSP, state.get(Register::RBP).abstract_add(&step));
+                write_reg(&mut out, if narrow { Register::BP } else { Register::RBP }, ValueSet::Top);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
-                    // LEA with a constant displacement propagates.
-                    let base_reg = inst.memory_base();
-                    let disp = inst.memory_displacement64() as i64;
-                    let addr_vs =
-                        if inst.memory_index() == Register::None && base_reg != Register::None {
-                            let base_vs = read_reg(state, base_reg);
-                            let disp_vs = ValueSet::Constant(disp);
-                            base_vs.abstract_add(&disp_vs)
-                        } else {
-                            ValueSet::Top
-                        };
+                    let base = inst.memory_base();
+                    let addr_vs = if inst.is_ip_rel_memory_operand() {
+                        ValueSet::Constant(inst.ip_rel_memory_address() as i64)
+                    } else if inst.memory_index() == Register::None && base != Register::None {
+                        let disp = ValueSet::Constant(inst.memory_displacement64() as i64);
+                        let sum = read_reg(state, base).abstract_add(&disp);
+                        // Address size is independent of the destination register's width.
+                        match base.size() {
+                            8 => sum,
+                            n => sum.low_bits((n * 8) as u32),
+                        }
+                    } else {
+                        // LEA ignores segment bases. iced applies scale, displacement and address size.
+                        self.effective_addresses(state, inst, 1)
+                    };
                     write_reg(&mut out, inst.op0_register(), addr_vs);
+                }
+            }
+            _ if inst.flow_control() == iced_x86::FlowControl::Call
+                && !matches!(inst.mnemonic(), Mnemonic::Call | Mnemonic::Syscall) =>
+            {
+                // System entries (e.g. SYSENTER / VMCALL) use neither the function ABI
+                // nor the configured SYSCALL ABI. Their continuation has unknown GPRs.
+                for &reg in ALL_GPRS {
+                    out.set(reg, ValueSet::Top);
                 }
             }
             Mnemonic::Call => {
@@ -545,10 +748,13 @@ impl ValueSetAnalyzer {
                     &self.call_clobbers
                 };
                 for &reg in clobbers {
-                    out.set(reg, ValueSet::Top);
+                    out.set(reg.full_register(), ValueSet::Top);
                 }
             }
             Mnemonic::Syscall => {
+                // SYSCALL itself writes these before the configured callback runs.
+                out.set(Register::RCX, ValueSet::Top);
+                out.set(Register::R11, ValueSet::Top);
                 // Falls through; iced does not report RAX as written, so the clobber is explicit.
                 let clobbers: &[Register] = if self.conservative {
                     ALL_GPRS
@@ -556,18 +762,18 @@ impl ValueSetAnalyzer {
                     &self.syscall_clobbers
                 };
                 for &reg in clobbers {
-                    out.set(reg, ValueSet::Top);
+                    out.set(reg.full_register(), ValueSet::Top);
                 }
             }
-            Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Int3 if self.conservative => {
+            Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Int3 => {
                 // Software interrupt to an unanalysed handler (`int 0x80` returns in EAX):
-                // conservative mode clobbers every GPR; ABI-aware falls to the catch-all.
+                // neither the CALL nor the SYSCALL ABI describes its clobbers.
                 for &reg in ALL_GPRS {
                     out.set(reg, ValueSet::Top);
                 }
             }
             // Kill every register the instruction writes (implicit `mul`/`div`/`cpuid` operands,
-            // both `xchg` operands) via iced's info database, so none keeps a stale value.
+            // memory exchanges) via iced's info database, so none keeps a stale value.
             _ => {
                 let mut factory = InstructionInfoFactory::new();
                 let info = factory.info(inst);
@@ -590,6 +796,41 @@ impl ValueSetAnalyzer {
         }
 
         out
+    }
+
+    fn effective_addresses(&self, state: &RegisterValueSet, inst: &Instruction, op: u32) -> ValueSet {
+        let base = inst.memory_base();
+        let index = inst.memory_index();
+        let candidates = |reg| {
+            if reg == Register::None || matches!(reg, Register::RIP | Register::EIP) {
+                vec![0]
+            } else {
+                read_reg(state, reg).targets()
+            }
+        };
+        let bases = candidates(base);
+        let indices = candidates(index);
+        if bases.is_empty() || indices.is_empty() {
+            return ValueSet::Top;
+        }
+        let mut addresses = ValueSet::Empty;
+        for &b in &bases {
+            for &i in &indices {
+                if base == index && b != i {
+                    continue;
+                }
+                let address = inst.virtual_address(op, 0, |reg, _, _| {
+                    if reg == base { Some(b) } else if reg == index { Some(i) }
+                    else if reg.is_segment_register() && (inst.mnemonic() == Mnemonic::Lea
+                        || !matches!(reg, Register::FS | Register::GS)) { Some(0) }
+                    else { None }
+                });
+                let Some(address) = address else { return ValueSet::Top; };
+                addresses = addresses.join(&ValueSet::Constant(address as i64));
+                if addresses == ValueSet::Top { return addresses; }
+            }
+        }
+        addresses
     }
 
     /// Abstract value of operand `op_index`.
@@ -626,65 +867,37 @@ impl ValueSetAnalyzer {
 
             // Memory: resolve if it points into a read-only segment.
             OpKind::Memory => {
-                let base_reg = inst.memory_base();
-                let index_reg = inst.memory_index();
-                let disp = inst.memory_displacement64();
-                let scale = inst.memory_index_scale();
-
-                let mut addr = disp;
-
-                if base_reg != Register::None {
-                    let base_vs = read_reg(state, base_reg);
-                    if let ValueSet::Constant(c) = base_vs {
-                        addr = addr.wrapping_add(c as u64);
-                    } else if base_reg == Register::RIP {
-                        // iced resolves RIP-relative displacements to absolute addresses.
-                    } else {
-                        return ValueSet::Top;
-                    }
-                }
-
-                if index_reg != Register::None {
-                    let index_vs = read_reg(state, index_reg);
-                    if let ValueSet::Constant(c) = index_vs {
-                        addr = addr.wrapping_add((c as u64).wrapping_mul(scale as u64));
-                    } else {
-                        return ValueSet::Top;
-                    }
-                }
-
-                // Relocation slot: Top, never the pre-relocation value.
-                if self.relocation_addresses.contains(&addr) {
+                let size = match inst.memory_size() {
+                    MemorySize::UInt8 | MemorySize::Int8 => 1,
+                    MemorySize::UInt16 | MemorySize::Int16 => 2,
+                    MemorySize::UInt32 | MemorySize::Int32 | MemorySize::DwordOffset => 4,
+                    MemorySize::UInt64 | MemorySize::Int64 | MemorySize::QwordOffset => 8,
+                    _ => return ValueSet::Top,
+                };
+                let addresses = self.effective_addresses(state, inst, op_index);
+                if !addresses.is_resolvable() {
                     return ValueSet::Top;
                 }
-
-                for segment in &self.segments {
-                    if segment.contains(addr) {
-                        if segment.writable {
-                            return ValueSet::Top; // Writable is unpredictable
-                        }
-
-                        let size = match inst.memory_size() {
-                            MemorySize::UInt8 | MemorySize::Int8 => 1,
-                            MemorySize::UInt16 | MemorySize::Int16 => 2,
-                            MemorySize::UInt32 | MemorySize::Int32 | MemorySize::DwordOffset => 4,
-                            MemorySize::UInt64 | MemorySize::Int64 | MemorySize::QwordOffset => 8,
-                            _ => return ValueSet::Top,
-                        };
-
-                        if let Some(val) = segment.read(addr, size) {
-                            let val = match inst.memory_size() {
-                                MemorySize::Int8 => val as i8 as i64,
-                                MemorySize::Int16 => val as i16 as i64,
-                                MemorySize::Int32 => val as i32 as i64,
-                                _ => val as i64,
-                            };
-                            return ValueSet::Constant(val);
-                        }
+                let mut values = ValueSet::Empty;
+                for addr in addresses.targets() {
+                    // One writable, missing or relocated entry makes this read unknown.
+                    if !self.relocation_addresses.is_empty() && (0..size).any(|i| {
+                        self.relocation_addresses.contains(&addr.wrapping_add(i as u64))
+                    }) {
+                        return ValueSet::Top;
                     }
+                    let Some(val) = MemorySegment::read_immutable(&self.segments, addr, size) else {
+                        return ValueSet::Top;
+                    };
+                    let value = match inst.memory_size() {
+                        MemorySize::Int8 => val as i8 as i64,
+                        MemorySize::Int16 => val as i16 as i64,
+                        MemorySize::Int32 => val as i32 as i64,
+                        _ => val as i64,
+                    };
+                    values = values.join(&ValueSet::Constant(value));
                 }
-
-                ValueSet::Top
+                values
             }
 
             _ => ValueSet::Top,
@@ -695,13 +908,10 @@ impl ValueSetAnalyzer {
         &mut self,
         target_ip: u64,
         state: &RegisterValueSet,
-        instructions: &[Instruction],
+        indices: &HashMap<u64, usize>,
     ) {
-        let changed = self.merge(target_ip, state);
-        if changed {
-            if let Some(idx) = instructions.iter().position(|i| i.ip() == target_ip) {
-                self.worklist.push_back(idx);
-            }
+        if let Some(&idx) = indices.get(&target_ip) && self.merge(target_ip, state) {
+            self.worklist.push_back(idx);
         }
     }
 
@@ -742,7 +952,7 @@ impl ValueSetAnalyzer {
         }
         let pre_state = self.value_sets.get(&instruction.ip())?;
         let vs = match instruction.op0_kind() {
-            OpKind::Register => pre_state.get(instruction.op0_register()),
+            OpKind::Register => read_reg(pre_state, instruction.op0_register()),
             OpKind::Memory => self.eval_operand(pre_state, instruction, 0),
             // Near-branch immediate: a direct transfer.
             _ => return None,
@@ -764,18 +974,34 @@ pub fn resolved_indirect_targets(
     base: u64,
     segments: &[MemorySegment],
 ) -> ResolvedTargets {
-    let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
-    let mut instructions = Vec::new();
-    while decoder.can_decode() {
-        instructions.push(decoder.decode());
-    }
-
     let mut all_segments = Vec::with_capacity(segments.len() + 1);
     all_segments.push(MemorySegment::new(base, bytes.to_vec(), false));
     all_segments.extend(segments.iter().cloned());
 
     let mut vsa = ValueSetAnalyzer::with_segments(all_segments);
-    vsa.analyze(&instructions);
+    let mut entries = vec![base];
+    let mut decoded = HashSet::new();
+    let mut instructions = Vec::new();
+    loop {
+        for inst in crate::cfg::decode_reachable::<crate::arch::x86_64::X86_64>(bytes, base, &entries) {
+            if decoded.insert(inst.ip()) {
+                instructions.push(inst);
+            }
+        }
+        vsa.analyze(&instructions);
+        let mut missing = BTreeSet::new();
+        for inst in &instructions {
+            if let Some(targets) = vsa.indirect_targets(inst) {
+                missing.extend(targets.into_iter().filter(|pc| {
+                    pc.wrapping_sub(base) < bytes.len() as u64 && !decoded.contains(pc)
+                }));
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        entries = missing.into_iter().collect();
+    }
 
     let mut out = ResolvedTargets::default();
     for inst in &instructions {
@@ -812,14 +1038,13 @@ mod read_reg_tests {
     use super::*;
 
     #[test]
-    fn low_byte_read_is_exact_but_high_byte_read_is_conservative() {
+    fn high_and_low_byte_reads_select_their_respective_bits() {
         let mut state = RegisterValueSet::new();
         state.set(Register::RAX, ValueSet::Constant(0x1234));
 
         assert_eq!(read_reg(&state, Register::AL), ValueSet::Constant(0x34));
         assert_eq!(read_reg(&state, Register::EAX), ValueSet::Constant(0x1234));
-        // AH aliases untracked bits 8..15: must be `Top`, not the low byte.
-        assert_eq!(read_reg(&state, Register::AH), ValueSet::Top);
+        assert_eq!(read_reg(&state, Register::AH), ValueSet::Constant(0x12));
         assert_eq!(read_reg(&state, Register::BH), ValueSet::Top);
     }
 }

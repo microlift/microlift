@@ -32,7 +32,7 @@ impl SourceLocMap {
     /// [`encode`](Self::encode) returning `None` when out of range.
     pub fn try_encode(&self, va: u64) -> Option<SourceLoc> {
         let delta = va.wrapping_sub(self.lift_base) as i64;
-        let bits = u32::try_from(delta + SIGN_BIAS).ok()?;
+        let bits = u32::try_from(delta.checked_add(SIGN_BIAS)?).ok()?;
         if bits >= SourceLoc::default().bits() {
             return None;
         }
@@ -63,11 +63,11 @@ impl GuestCodeRange {
     }
 
     pub fn len(&self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.start == self.end
+        self.start >= self.end
     }
 }
 
@@ -87,6 +87,7 @@ impl GuestCodeMap {
             .buffer
             .get_srclocs_sorted()
             .iter()
+            .filter(|srcloc| srcloc.start < srcloc.end)
             .filter_map(|srcloc| {
                 Some(GuestCodeRange {
                     start: srcloc.start,
@@ -100,6 +101,7 @@ impl GuestCodeMap {
 
     /// From sorted, non-overlapping ranges.
     pub fn from_ranges(mut ranges: Vec<GuestCodeRange>) -> Self {
+        ranges.retain(|r| !r.is_empty());
         ranges.sort_by_key(|r| r.start);
         Self { ranges }
     }
@@ -159,6 +161,7 @@ mod tests {
     #[test]
     fn out_of_range_yields_no_location() {
         let map = SourceLocMap::new(0x1000);
+        assert!(map.try_encode(map.lift_base + i64::MAX as u64).is_none());
         assert!(map.try_encode(0x1000 + (1 << 30)).is_none());
         assert!(map.try_encode(0x1000u64.wrapping_sub(1 << 30) - 1).is_none());
         assert!(map.try_encode(0x1000 + (1 << 30) - 1).is_none());
@@ -202,4 +205,24 @@ mod tests {
         assert_eq!(map.guest_addresses(), vec![0x1000, 0x2000]);
         assert_eq!(map.code_size_for(0x1000), 8);
     }
+    #[test]
+    fn an_empty_mapping_cannot_hide_the_mapping_for_real_code() {
+        let map = GuestCodeMap::from_ranges(vec![
+            GuestCodeRange { start: 4, end: 8, guest_va: 0x1000 },
+            GuestCodeRange { start: 4, end: 4, guest_va: 0x1001 },
+        ]);
+        assert_eq!(map.lookup(5), Some(0x1000));
+        assert_eq!(map.guest_addresses(), [0x1000]);
+    }
+
+    #[test]
+    fn additional_inverted_source_range_does_not_hide_mapped_code() {
+        let bad = GuestCodeRange { start: 7, end: 6, guest_va: 0x88 };
+        let valid = GuestCodeRange { start: 0, end: 10, guest_va: 0x44 };
+        let map = GuestCodeMap::from_ranges(vec![bad, valid]);
+        assert!(bad.is_empty());
+        assert_eq!(bad.len(), 0);
+        assert_eq!(map.lookup(8), Some(0x44));
+    }
+
 }

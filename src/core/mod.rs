@@ -164,6 +164,17 @@ pub trait GuestArch: Sized {
         lifter.emit_indirect_jump_exit(target)
     }
 
+    /// Optionally emit a run of cached instructions starting at `first`. Return its exclusive
+    /// end, or `None` without emitting IR. A run must advance within this basic block,
+    /// consuming only valid, supported instructions and stopping before any other block leader.
+    fn try_lift_run(
+        _lifter: &mut LiftEngine<'_, Self>,
+        _first: &Self::Instr,
+        _decoded: &HashMap<u64, Self::Instr>,
+    ) -> crate::Result<Option<u64>> {
+        Ok(None)
+    }
+
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()>;
     fn load_state_from_context(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()>;
     fn sync_to_context(
@@ -469,6 +480,11 @@ fn require_no_helpers(code: LiftedCode) -> crate::Result<(Function, Vec<u64>)> {
              `LifterConfig::outline_helpers = false` to inline them instead",
             names.join(", ")
         )));
+    }
+    if !code.data_objects.is_empty() || !code.link_sites.is_empty() {
+        return Err(crate::MicroliftError::CraneliftError(
+            "a bare Function cannot carry constant tables or link cells; use lift_to_code".into(),
+        ));
     }
     Ok((code.func, code.analysis_call_targets))
 }
@@ -1456,13 +1472,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     pub fn outlined_helper(
         &mut self,
         name: &'static str,
-        signature: Signature,
+        mut signature: Signature,
         build: impl FnOnce(&mut FunctionBuilder),
     ) -> FuncRef {
         if let Some(&func_ref) = self.helper_refs.get(name) {
             return func_ref;
         }
 
+        // Helpers are cached by name across regions, including pinned and unpinned callers.
+        signature.call_conv = CallConv::Fast;
         // The index in the name is cosmetic; `finish` rewrites it.
         let mut func = Function::with_name_signature(UserFuncName::user(0, 0), signature.clone());
         let mut helper_ctx = FunctionBuilderContext::new();
@@ -1629,13 +1647,22 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
     }
 
+    // Low-level AOT callers can supply a C ABI different from the build machine's.
+    // An internal body convention (notably the pinned tail ABI) is not a C callback ABI.
+    fn host_callback_abi(&self) -> CallConv {
+        match self.builder.func.signature.call_conv {
+            cc @ (CallConv::SystemV | CallConv::WindowsFastcall | CallConv::AppleAarch64) => cc,
+            _ => get_host_calling_conv(),
+        }
+    }
+
     pub fn analysis_call_sig(&mut self) -> SigRef {
         match self.analysis_call_sig {
             Some(sig) => sig,
             None => {
                 let sig = self
                     .builder
-                    .import_signature(Signature::new(get_host_calling_conv()));
+                    .import_signature(Signature::new(self.host_callback_abi()));
                 self.analysis_call_sig = Some(sig);
                 sig
             }
@@ -1757,7 +1784,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if let Some(&sig) = self.callback_sigs.get(&extra) {
             return sig;
         }
-        let mut sig = Signature::new(get_host_calling_conv());
+        let mut sig = Signature::new(self.host_callback_abi());
         for _ in 0..=extra {
             sig.params.push(AbiParam::new(types::I64));
         }
@@ -1809,7 +1836,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let Some(following) = self.decode_cached(decoded, bytes, next) else {
                 return (next, count);
             };
-            let joins = !self.runs_off_region(next, following)
+            let joins = !self.runs_off_region(next, Some(following))
                 && !A::is_invalid(following)
                 && A::interprets(self, following);
             if !joins {
@@ -1830,7 +1857,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         match decoded.entry(addr) {
             Entry::Occupied(slot) => Some(slot.into_mut()),
             Entry::Vacant(slot) => {
-                let inst = A::decode_one(&bytes[(addr - self.lift_base) as usize..], addr)?;
+                let start = (addr - self.lift_base) as usize;
+                let end = (self.covering(addr)?.end - self.lift_base) as usize;
+                let inst = A::decode_one(&bytes[start..end], addr)?;
                 Some(slot.insert(inst))
             }
         }
@@ -2099,14 +2128,16 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     ///
     /// Never true at a range's first address, so the exit terminates rather than repeats.
     /// "The end" is the range's end, so a block abutting a hole is cut like one at the slice end.
-    fn runs_off_region(&self, addr: u64, inst: &A::Instr) -> bool {
+    fn runs_off_region(&self, addr: u64, inst: Option<&A::Instr>) -> bool {
         let Some(range) = self.covering(addr) else {
             return false;
         };
         self.config.region_tail_exit
             && addr != range.start
-            && (A::instr_next_ip(inst) > range.end
-                || (A::is_invalid(inst) && range.end - addr < A::MAX_INSTRUCTION_LEN))
+            && inst.is_none_or(|inst| {
+                A::instr_next_ip(inst) > range.end
+                    || (A::is_invalid(inst) && range.end - addr < A::MAX_INSTRUCTION_LEN)
+            })
     }
 
     /// The covered range holding `va`.
@@ -2918,7 +2949,12 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
     pub fn lift(&mut self, bytes: &[u8], ip: u64) -> crate::Result<()> {
         self.lift_base = ip;
-        self.lift_end = ip + bytes.len() as u64;
+        self.lift_end = ip.checked_add(bytes.len() as u64).ok_or_else(|| {
+            crate::MicroliftError::DecodeError {
+                offset: ip,
+                reason: "lifted byte range has no representable exclusive end".into(),
+            }
+        })?;
         self.covered = normalize_ranges(&self.config.block_ranges, ip, self.lift_end);
         // Guest addresses encode relative to the region base, so this precedes any IR.
         self.source_map = SourceLocMap::new(ip);
@@ -2965,28 +3001,22 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 continue;
             }
             // Overlap targets aren't in the linear prime; decode on demand.
-            if !decoded.contains_key(&addr) {
-                let off = (addr - self.lift_base) as usize;
-                match A::decode_one(&bytes[off..], addr) {
-                    Some(inst) => {
-                        decoded.insert(addr, inst);
-                    }
-                    None => continue,
-                }
-            }
-            let inst = &decoded[&addr];
+            let inst = self.decode_cached(&mut decoded, bytes, addr);
             // Truncated encodings give guessed control flow: stop here; phase 2 makes a resumable exit.
             if self.runs_off_region(addr, inst) {
                 leaders.insert(addr);
                 continue;
             }
+            let Some(inst) = inst else { continue };
             let cf = A::control_flow(inst);
             let next = A::instr_next_ip(inst);
             match cf.kind {
                 ControlFlowKind::Invalid => {
-                    // Post-invalid bytes are a re-sync point.
-                    leaders.insert(next);
-                    work.push(next);
+                    // Re-sync only when more guest bytes follow in this region.
+                    if self.in_region(next) {
+                        leaders.insert(next);
+                        work.push(next);
+                    }
                 }
                 ControlFlowKind::Fallthrough => {
                     work.push(next);
@@ -3116,27 +3146,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
                 first = false;
 
-                if !decoded.contains_key(&cur) {
-                    let off = (cur - self.lift_base) as usize;
-                    match A::decode_one(&bytes[off..], cur) {
-                        Some(inst) => {
-                            decoded.insert(cur, inst);
-                        }
-                        None => {
-                            self.current_ip = cur;
-                            self.set_source_loc(cur);
-                            A::sync_to_context(self, None, ExitReason::None)?;
-                            self.emit_static_exit(
-                                cur,
-                                None,
-                                crate::core::link::LinkSiteKind::StaticEdge,
-                            );
-                            self.block_terminated = true;
-                            break;
-                        }
-                    }
-                }
-                let inst = &decoded[&cur];
+                let (inst, cache) = match decoded.get(&cur) {
+                    Some(inst) => (Some(inst), Some(&decoded)),
+                    None => (self.decode_cached(&mut decoded, bytes, cur), None),
+                };
 
                 // Begins here, ends past the bytes given: a transfer *to* `cur`; the host resumes with a
                 // region holding all of it. See [`LifterConfig::region_tail_exit`].
@@ -3151,15 +3164,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     break;
                 }
 
-                if A::is_invalid(inst) {
-                    // PC points AT the invalid instruction. Not linkable: a fault with no translation.
-                    self.current_ip = A::instr_ip(inst);
+                let Some(inst) = inst.filter(|i| !A::is_invalid(i)) else {
+                    // PC points AT the invalid or incomplete instruction.
+                    self.current_ip = cur;
                     self.set_source_loc(self.current_ip);
                     A::sync_to_context(self, None, ExitReason::InvalidInstruction)?;
                     self.emit_host_return();
                     self.block_terminated = true;
                     break;
-                }
+                };
 
                 if A::interprets(self, inst) {
                     let (end, count) = self.interpreted_run(&mut decoded, bytes, cur);
@@ -3169,6 +3182,13 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     if self.block_terminated {
                         break;
                     }
+                    cur = end;
+                    continue;
+                }
+
+                if let Some(cache) = cache
+                    && let Some(end) = A::try_lift_run(self, inst, cache)?
+                {
                     cur = end;
                     continue;
                 }
@@ -3212,14 +3232,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let mut switch = Switch::new();
             for offset in arms {
                 if let Some(&block) = self.blocks.get(&offset) {
-                    switch.set_entry(offset.into(), block);
                     // Report only addresses that make progress. Out-of-region targets (exit stubs) and the
                     // instruction cut by [`LifterConfig::region_tail_exit`] leave the PC unchanged, so a
                     // host would spin on them.
                     let in_region = self.in_region(offset);
-                    let tail = decoded
-                        .get(&offset)
-                        .is_some_and(|inst| self.runs_off_region(offset, inst));
+                    let tail = self.runs_off_region(offset, decoded.get(&offset));
+                    if !self.config.strict_resume || (in_region && !tail) {
+                        switch.set_entry(offset.into(), block);
+                    }
                     if in_region && !tail {
                         self.emitted_resume_points.push(offset);
                     }
@@ -3242,7 +3262,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 self.emit_host_return();
                 self.visited_blocks.insert(refuse);
             }
-        } else if !self.config.analysis_mode {
+        } else if !self.config.analysis_mode && self.in_region(ip) {
             // [`VmResumptionPoints::None`]: the entry is the only enter point; report it so
             // `resume_points` is always what a host cache consults.
             self.emitted_resume_points.push(ip);
@@ -3309,6 +3329,23 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         edges::split_argument_edges(self.builder.func);
         self.finalize_helper_indices();
         self.finalize_data_indices();
+        crate::arch::x86_64::native_sse::seal(self.builder.func);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn additional_callback_uses_the_region_host_abi() {
+    let foreign = if get_host_calling_conv() == CallConv::WindowsFastcall {
+        CallConv::SystemV
+    } else {
+        CallConv::WindowsFastcall
+    };
+    let mut function = Function::with_name_signature(UserFuncName::user(0, 0), Signature::new(foreign));
+    let mut ctx = FunctionBuilderContext::new();
+    let builder = FunctionBuilder::new(&mut function, &mut ctx);
+    let mut engine = LiftEngine::<crate::arch::x86_64::X86_64>::with_config(builder, LifterConfig::default());
+    let sig = engine.callback_sig(0);
+    assert_eq!(engine.builder.func.dfg.signatures[sig].call_conv, foreign);
 }

@@ -449,9 +449,7 @@ impl<'a> Lifter<'a> {
         let shifted_src = self.builder.ins().ushr(src, right_count);
         let combined = self.builder.ins().bor(shifted_dst, shifted_src);
 
-        // A masked count of 0 leaves dst unchanged; the formula would give `dst | src` since `src >> N` re-masks to 0.
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count.value(), 0);
-        let result = self.builder.ins().select(is_zero, dst, combined);
+        let result = self.double_shift_result(dst, src, combined, count.value());
 
         self.write_place(place, result)?;
 
@@ -480,9 +478,7 @@ impl<'a> Lifter<'a> {
         let shifted_dst = self.builder.ins().ushr(dst, count.value());
         let combined = self.builder.ins().bor(shifted_src, shifted_dst);
 
-        // A masked count of 0 leaves the destination unchanged (see SHLD).
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count.value(), 0);
-        let result = self.builder.ins().select(is_zero, dst, combined);
+        let result = self.double_shift_result(dst, src, combined, count.value());
 
         self.write_place(place, result)?;
 
@@ -494,6 +490,25 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+
+    /// Cranelift masks shifts modulo the operand width. At either end of a double
+    /// shift, the combined value is `dst | src` instead of the one surviving operand.
+    fn double_shift_result(
+        &mut self,
+        dst: Value,
+        src: Value,
+        combined: Value,
+        count: Value,
+    ) -> Value {
+        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0);
+        let result = self.builder.ins().select(is_zero, dst, combined);
+        if self.builder.func.dfg.value_type(dst) == types::I16 {
+            let is_full = self.builder.ins().icmp_imm_s(IntCC::Equal, count, 16);
+            self.builder.ins().select(is_full, src, result)
+        } else {
+            result
+        }
+    }
 
     /// The `(loaded value, in-word bit index, effective pointer)` triple for a BT-family instruction.
     /// A register destination masks the index to the width; a memory destination with a register index is a bit string:
@@ -507,57 +522,15 @@ impl<'a> Lifter<'a> {
         let ty = size_to_type(size);
         let bits = (size * 8) as i64;
 
-        let bit_idx = match instruction.op1_kind() {
-            OpKind::Register => {
-                Some(self.get_reg_val(instruction.op1_register())?)
-            }
-            OpKind::Immediate8 => None,
-            _ => {
-                return Err(MicroliftError::UnsupportedInstruction {
-                    mnemonic: "bt-bit-idx".into(),
-                });
-            }
-        };
-
+        let index = self.read_operand(instruction, 1, size)?;
+        let masked = self.builder.ins().band_imm_u(index, bits - 1);
         match instruction.op0_kind() {
             OpKind::Register => {
                 let base = self.get_reg_val(instruction.op0_register())?;
-                let masked = match bit_idx {
-                    Some(idx) => {
-                        let mask = self.builder.ins().iconst(ty, bits - 1);
-                        self.builder.ins().band(idx, mask)
-                    }
-                    None => self
-                        .builder
-                        .ins()
-                        .iconst(ty, (instruction.immediate8() as i64) & (bits - 1)),
-                };
                 Ok((base, masked, size, None))
             }
             OpKind::Memory => {
-                let mut ptr = self.get_mem_ptr(instruction, 0)?;
-                let masked = match bit_idx {
-                    Some(idx) => {
-                        // Word offset = signed_index >> log2(width); the arithmetic shift handles negatives.
-                        let idx64 = if size == 8 {
-                            idx
-                        } else {
-                            self.builder.ins().sextend(types::I64, idx)
-                        };
-                        let word = self
-                            .builder
-                            .ins()
-                            .sshr_imm_u(idx64, bits.trailing_zeros() as i64);
-                        let byte_off = self.builder.ins().imul_imm_s(word, size as i64);
-                        ptr = self.builder.ins().iadd(ptr, byte_off);
-                        let mask = self.builder.ins().iconst(ty, bits - 1);
-                        self.builder.ins().band(idx, mask)
-                    }
-                    None => self
-                        .builder
-                        .ins()
-                        .iconst(ty, (instruction.immediate8() as i64) & (bits - 1)),
-                };
+                let ptr = self.bt_word_ptr(instruction, index, size)?;
                 let base = self.builder.ins().load(ty, self.guest_flags, ptr, 0);
                 Ok((base, masked, size, Some(ptr)))
             }
@@ -565,6 +538,28 @@ impl<'a> Lifter<'a> {
                 mnemonic: format!("bt-dst-{:?}", other),
             }),
         }
+    }
+
+    /// A register bit index selects a word before address-size wrapping and segment translation.
+    pub(super) fn bt_word_ptr(
+        &mut self,
+        instruction: &Instruction,
+        index: Value,
+        size: usize,
+    ) -> crate::Result<Value> {
+        if instruction.op1_kind() != OpKind::Register {
+            return self.get_mem_ptr(instruction, 0);
+        }
+        let signed_index = if size == 8 {
+            index
+        } else {
+            self.builder.ins().sextend(types::I64, index)
+        };
+        let shift = (size * 8).trailing_zeros();
+        let word = self.builder.ins().sshr_imm_u(signed_index, i64::from(shift));
+        let bytes = self.builder.ins().imul_imm_s(word, size as i64);
+        let offset = self.effective_address_with_offset(instruction, Some(bytes))?;
+        Ok(self.add_segment_base(offset, instruction.memory_segment()))
     }
 
     /// Shared front half of BT/BTS/BTR/BTC: resolve the operand and set CF from the addressed bit.

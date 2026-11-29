@@ -17,6 +17,20 @@ fn test_ud2_exit_reason() {
     assert_eq!(ctx.exit_reason, ExitReason::Ud2 as u32);
 }
 
+#[test]
+fn ud0_and_ud1_exit_at_the_faulting_opcode() {
+    for opcode in [0xff, 0xb9] {
+        let bytes = [0xb0, 42, 0x0f, opcode, 0xc0, 0xb0, 99, 0xc3];
+        for fallback in [false, true] {
+            let out = LiftTest::new(&bytes)
+                .with_config(|c| c.interpreter_fallback = fallback)
+                .run();
+            assert_eq!(out.exit, ExitReason::InvalidInstruction);
+            assert_eq!((out.ctx.rip, out.ctx.rax), (0x1002, 42));
+        }
+    }
+}
+
 /// RIP must point *at* the `ud2` instruction (VA 0x1000), not past it.
 #[test]
 fn test_ud2_rip_points_at_instruction() {

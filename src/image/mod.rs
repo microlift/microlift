@@ -122,7 +122,11 @@ pub fn link(
 ) -> crate::Result<()> {
     for reference in refs {
         let at = reference.offset as usize;
-        let site = text_va + u64::from(reference.offset);
+        let width = if reference.kind == GotRefKind::Riscv64HiLo { 8 } else { 4 };
+        if text.len().saturating_sub(at) < width {
+            return Err(malformed("GOT reference extends past text"));
+        }
+        let site = text_va.wrapping_add(u64::from(reference.offset));
         let entry = slot(reference.target);
         let word = |text: &[u8], at: usize| {
             u32::from_le_bytes(text[at..at + 4].try_into().expect("four bytes"))
@@ -134,7 +138,7 @@ pub fn link(
             GotRefKind::Aarch64Page21 => {
                 const IMMLO: u32 = 0x3 << 29;
                 const IMMHI: u32 = 0x7_ffff << 5;
-                let pages = (entry as i64 >> 12) - (site as i64 >> 12);
+                let pages = ((entry & !0xfff).wrapping_sub(site & !0xfff) as i64) >> 12;
                 if !(-(1 << 20)..(1 << 20)).contains(&pages) {
                     return Err(out_of_range(site, entry));
                 }
@@ -164,7 +168,8 @@ pub fn link(
             }
             GotRefKind::Riscv64HiLo => {
                 let delta = (entry as i64).wrapping_sub(site as i64);
-                if i32::try_from(delta).is_err() {
+                // AUIPC sign-extends its high 20 bits; LD adds a signed low 12.
+                if !(-0x8000_0800..=0x7fff_f7ff).contains(&delta) {
                     return Err(out_of_range(site, entry));
                 }
                 let hi = (delta + 0x800) >> 12;
@@ -253,4 +258,42 @@ mod tests {
         }];
         assert!(link(&mut text, &refs, 0, |_| 1 << 33).is_err());
     }
+    #[test]
+    fn riscv_pair_reaches_its_exact_signed_range() {
+        let site = 0x1_0000_0000u64;
+        let refs = [GotRef { offset: 0, target: 0, addend: 0, kind: GotRefKind::Riscv64HiLo }];
+        for delta in [-0x8000_0800, -0x8000_0001, 0x7fff_f7ff] {
+            let mut text = [0; 8];
+            link(&mut text, &refs, site, |_| site.wrapping_add_signed(delta)).unwrap();
+            let hi = i32::from_le_bytes(text[..4].try_into().unwrap()) & !0xfff;
+            let lo = i32::from_le_bytes(text[4..].try_into().unwrap()) >> 20;
+            assert_eq!(i64::from(hi) + i64::from(lo), delta);
+        }
+        for delta in [-0x8000_0801, 0x7fff_f800] {
+            assert!(link(&mut [0; 8], &refs, site, |_| site.wrapping_add_signed(delta)).is_err());
+        }
+    }
+
+    #[test]
+    fn adrp_crosses_the_sign_bit_by_one_page() {
+        let word = linked(GotRefKind::Aarch64Page21, &[0x9000_0000], (1 << 63) - 4, 1 << 63);
+        assert_eq!(word[0], 0xb000_0000);
+    }
+
+    #[test]
+    fn additional_relocation_site_wraps_in_the_guest_address_space() {
+        let mut text = [0; 8];
+        let reference = GotRef { kind: GotRefKind::X86PcRel32, offset: 4, target: 0, addend: -4 };
+        link(&mut text, &[reference], u64::MAX - 3, |_| 12).unwrap();
+        assert_eq!(&text[4..], &8_i32.to_le_bytes());
+    }
+
+    #[test]
+    fn additional_truncated_riscv_pair_returns_a_link_error() {
+        let mut text = [0; 4];
+        let reference = GotRef { kind: GotRefKind::Riscv64HiLo, offset: 0, target: 0, addend: 0 };
+        assert!(link(&mut text, &[reference], 0x1000, |_| 0x2000).is_err());
+        assert_eq!(text, [0; 4]);
+    }
+
 }

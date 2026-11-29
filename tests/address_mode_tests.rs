@@ -8,6 +8,22 @@ const LIFT_BASE: u64 = 0x1000;
 const RELOC_BASE: u64 = 0x8000_0000;
 
 #[test]
+fn eip_relative_lea_wraps_after_relocation() {
+    let bytes = [0x67, 0x48, 0x8D, 0x05, 0x10, 0, 0, 0, 0xC3]; // lea rax, [eip + 16]
+    for (mode, expected) in [
+        (AddressMode::Direct, 8),
+        (AddressMode::ImageBaseRelative, 0xabcd_0018),
+    ] {
+        let out = LiftTest::new(&bytes)
+            .at(0x1_ffff_fff0)
+            .image_base(0x2_abcd_0000)
+            .address_mode(mode)
+            .run();
+        assert_eq!(out.ctx.rax, expected);
+    }
+}
+
+#[test]
 fn direct_rip_relative_lea_ignores_image_base() {
     let bytes = [0x48, 0x8D, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
 

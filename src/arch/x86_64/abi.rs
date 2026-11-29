@@ -39,11 +39,13 @@ pub fn gpr_mask(regs: &[Register]) -> RegMask {
     mask
 }
 
-/// [`RegMask`] over XMM indices (`0` = `XMM0`).
+/// [`RegMask`] over the 16 guest XMM registers. Other indices are ignored.
 pub fn xmm_mask(indices: &[u8]) -> RegMask {
     let mut mask = RegMask::NONE;
     for &idx in indices {
-        mask = mask.with_vec(idx);
+        if idx < 16 {
+            mask = mask.with_vec(idx);
+        }
     }
     mask
 }
@@ -58,35 +60,39 @@ pub fn abi_bridge_effects(
     arg_types: &[FunctionArgumentType],
 ) -> Option<BridgeEffects> {
     let mut reads = RegMask::NONE;
-    for (_, loc) in abi.place_args(arg_types)? {
+    for (ty, loc) in abi.place_args(arg_types)? {
         match loc {
             ArgLocation::IntReg(r) => {
-                if let Some(idx) = gpr_index(x86_reg(r).ok()?) {
-                    reads = reads.with_gpr(idx);
-                }
+                reads = reads.with_gpr(abi_gpr_index(r, ty)?);
             }
-            ArgLocation::FpReg(i) => reads = reads.with_vec(i),
+            ArgLocation::FpReg(i) if i < 16 => reads = reads.with_vec(i),
+            ArgLocation::FpReg(_) => return None,
             // Stack arguments go through SP, which sync always stores.
             ArgLocation::Stack(_) => {}
         }
     }
     let mut writes = RegMask::NONE.with_flags();
-    if let Some(ret) = arg_types
-        .first()
-        .copied()
-        .and_then(|t| abi.return_location(t))
+    if let Some(&ty) = arg_types.first()
+        && let Some(ret) = abi.return_location(ty)
     {
         match ret {
             ArgLocation::IntReg(r) => {
-                if let Some(idx) = gpr_index(x86_reg(r).ok()?) {
-                    writes = writes.with_gpr(idx);
-                }
+                writes = writes.with_gpr(abi_gpr_index(r, ty)?);
             }
-            ArgLocation::FpReg(i) => writes = writes.with_vec(i),
+            ArgLocation::FpReg(i) if i < 16 => writes = writes.with_vec(i),
+            ArgLocation::FpReg(_) => return None,
             ArgLocation::Stack(_) => return None,
         }
     }
     Some(BridgeEffects::new(reads, writes))
+}
+
+fn abi_gpr_index(reg: GuestReg, ty: FunctionArgumentType) -> Option<u8> {
+    let reg = x86_reg(reg).ok()?;
+    if reg.size() < crate::core::fat_to_cl_type(ty)?.bytes() as usize {
+        return None;
+    }
+    gpr_index(reg)
 }
 
 /// Spilled arguments use 8-byte stack slots in both ABIs.

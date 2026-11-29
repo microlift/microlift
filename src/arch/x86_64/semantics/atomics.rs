@@ -32,6 +32,26 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// Preserve the entire register on the untaken side, including a dword's upper half.
+    fn cmpxchg_write_if(
+        &mut self,
+        reg: Register,
+        condition: Value,
+        value: Value,
+    ) -> crate::Result<()> {
+        let (reg, value) = if reg.size() == 4 {
+            (
+                reg.full_register(),
+                self.builder.ins().uextend(types::I64, value),
+            )
+        } else {
+            (reg, value)
+        };
+        let old = self.get_reg_val(reg)?;
+        let result = self.builder.ins().select(condition, value, old);
+        self.set_reg_val(reg, result)
+    }
+
     /// CMPXCHG dst, src
     ///
     /// Compares AL/AX/EAX/RAX with `dst`. Equal: ZF=1, dst <- src. Otherwise: ZF=0, accumulator <- dst.
@@ -67,9 +87,8 @@ impl<'a> Lifter<'a> {
 
                 self.sub_with_flags(acc_narrow, old, size)?;
 
-                let succeeded = self.builder.ins().icmp(IntCC::Equal, old, acc_narrow);
-                let new_acc = self.builder.ins().select(succeeded, acc_narrow, old);
-                self.set_reg_val(acc_reg, new_acc)?;
+                let failed = self.builder.ins().icmp(IntCC::NotEqual, old, acc_narrow);
+                self.cmpxchg_write_if(acc_reg, failed, old)?;
             }
             OpKind::Register => {
                 let dst_val = self.read_operand(instruction, 0, size)?;
@@ -78,11 +97,9 @@ impl<'a> Lifter<'a> {
 
                 let equal = self.builder.ins().icmp(IntCC::Equal, acc_narrow, dst_val);
 
-                let new_dst = self.builder.ins().select(equal, src_val, dst_val);
-                self.write_operand(instruction, 0, new_dst)?;
-
-                let new_acc = self.builder.ins().select(equal, acc_narrow, dst_val);
-                self.set_reg_val(acc_reg, new_acc)?;
+                let failed = self.builder.ins().icmp_imm_s(IntCC::Equal, equal, 0);
+                self.cmpxchg_write_if(instruction.op0_register(), equal, src_val)?;
+                self.cmpxchg_write_if(acc_reg, failed, dst_val)?;
             }
             other => {
                 return Err(MicroliftError::UnsupportedInstruction {
@@ -126,10 +143,9 @@ impl<'a> Lifter<'a> {
         let old_eax32 = self.builder.ins().ireduce(types::I32, old);
         let old_edx_shifted = self.builder.ins().ushr_imm_u(old, 32);
         let old_edx32 = self.builder.ins().ireduce(types::I32, old_edx_shifted);
-        let new_eax = self.builder.ins().select(succeeded, eax, old_eax32);
-        let new_edx = self.builder.ins().select(succeeded, edx, old_edx32);
-        self.set_reg_val(Register::EAX, new_eax)?;
-        self.set_reg_val(Register::EDX, new_edx)?;
+        let failed = self.builder.ins().icmp_imm_s(IntCC::Equal, succeeded, 0);
+        self.cmpxchg_write_if(Register::EAX, failed, old_eax32)?;
+        self.cmpxchg_write_if(Register::EDX, failed, old_edx32)?;
 
         Ok(())
     }
@@ -485,35 +501,9 @@ impl<'a> Lifter<'a> {
         let size = self.operand_size(instruction, 0)?;
         let ty = size_to_type(size);
         let bits = (size * 8) as i64;
-        let mut ptr = self.get_mem_ptr(instruction, 0)?;
-
-        // A register index selects a bit-string position: word at `EA + (signed_index div width) * size`, bit `index mod width`; an immediate is masked.
-        let shift = match instruction.op1_kind() {
-            OpKind::Register => {
-                let idx = self.get_reg_val(instruction.op1_register())?;
-                let idx64 = if size == 8 {
-                    idx
-                } else {
-                    self.builder.ins().sextend(types::I64, idx)
-                };
-                let word = self
-                    .builder
-                    .ins()
-                    .sshr_imm_u(idx64, bits.trailing_zeros() as i64);
-                let byte_off = self.builder.ins().imul_imm_s(word, size as i64);
-                ptr = self.builder.ins().iadd(ptr, byte_off);
-                self.builder.ins().band_imm_u(idx, bits - 1)
-            }
-            OpKind::Immediate8 => self
-                .builder
-                .ins()
-                .iconst(ty, (instruction.immediate8() as i64) & (bits - 1)),
-            other => {
-                return Err(MicroliftError::UnsupportedInstruction {
-                    mnemonic: format!("lock-bt-idx-{:?}", other),
-                });
-            }
-        };
+        let index = self.read_operand(instruction, 1, size)?;
+        let ptr = self.bt_word_ptr(instruction, index, size)?;
+        let shift = self.builder.ins().band_imm_u(index, bits - 1);
 
         let one = self.builder.ins().iconst(ty, 1);
         let mask = self.builder.ins().ishl(one, shift);

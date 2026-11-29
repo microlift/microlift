@@ -70,7 +70,7 @@ pub struct HostStack {
 impl HostStack {
     pub fn new(words: usize) -> Self {
         Self {
-            mem: vec![0u64; words],
+            mem: vec![0u64; words.max(1)],
         }
     }
 
@@ -214,4 +214,12 @@ where
         import_vas,
         handler_factory,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn series_empty_host_stack_reserves_the_exit_slot() {
+    let stack = HostStack::new(0);
+    assert!(!stack.mem.is_empty());
+    assert_eq!(stack.rsp(), stack.mem.as_ptr() as u64);
 }

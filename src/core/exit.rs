@@ -245,16 +245,27 @@ impl MemorySegment {
     }
 
     pub fn contains(&self, addr: u64) -> bool {
-        addr >= self.address && addr < self.address + self.data.len() as u64
+        addr.checked_sub(self.address).is_some_and(|offset| offset < self.data.len() as u64)
+    }
+
+    /// Reads a constant only when no writable segment overlaps any byte of the operand.
+    pub(crate) fn read_immutable(segments: &[Self], addr: u64, size: u8) -> Option<u64> {
+        let last = addr.checked_add(u64::from(size.checked_sub(1)?))?;
+        if segments.iter().any(|s| s.writable && !s.data.is_empty()
+            && (s.contains(addr) || (addr..=last).contains(&s.address)))
+        {
+            return None;
+        }
+        segments.iter().find_map(|s| s.read(addr, usize::from(size)))
     }
 
     pub fn read(&self, addr: u64, size: usize) -> Option<u64> {
-        if !self.contains(addr) || !self.contains(addr + size as u64 - 1) {
+        if !(1..=8).contains(&size) {
             return None;
         }
-
-        let offset = (addr - self.address) as usize;
-        let bytes = &self.data[offset..offset + size];
+        addr.checked_add((size - 1) as u64)?;
+        let offset = usize::try_from(addr.checked_sub(self.address)?).ok()?;
+        let bytes = self.data.get(offset..offset.checked_add(size)?)?;
 
         let mut val = 0u64;
         for (i, &b) in bytes.iter().enumerate() {
@@ -267,6 +278,20 @@ impl MemorySegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_can_end_at_the_last_guest_byte() {
+        let seg = MemorySegment::new(u64::MAX - 1, vec![0x34, 0x12], false);
+        assert!(seg.contains(u64::MAX));
+        assert!(!seg.contains(0));
+        assert_eq!(seg.read(u64::MAX - 1, 2), Some(0x1234));
+        assert_eq!(seg.read(u64::MAX, 2), None);
+        assert_eq!(seg.read(u64::MAX, 0), None);
+
+        let overlong = MemorySegment::new(u64::MAX, vec![0x34, 0x12], false);
+        assert_eq!(overlong.read(u64::MAX, 1), Some(0x34));
+        assert_eq!(overlong.read(u64::MAX, 2), None);
+    }
 
     #[test]
     fn exit_reason_display_and_roundtrip() {

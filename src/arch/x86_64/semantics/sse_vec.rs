@@ -4,7 +4,8 @@
 //! handlers call [`Lifter::vec_mode`] and emit a native `I64X2` sequence instead.
 //! [`Lifter::vec_shuffle`] is the key primitive: most shuffles/unpacks are a lift-time constant permutation of two inputs.
 
-use super::sse::{F32_INDEFINITE, F64_INDEFINITE};
+use super::sse::{FpOp, F32_INDEFINITE, F64_INDEFINITE};
+use crate::arch::x86_64::native_sse::Op;
 use crate::core::GeneratedNan;
 use crate::lifter::Lifter;
 use cranelift::codegen::ir::ConstantData;
@@ -42,7 +43,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// [`Optimization::UnsafeImpreciseNaN`](crate::core::optimize::Optimization::UnsafeImpreciseNaN)
-    pub(super) fn generated_nan(&self) -> GeneratedNan {
+    pub(in crate::arch::x86_64) fn generated_nan(&self) -> GeneratedNan {
         if self
             .config
             .optimizations
@@ -162,10 +163,13 @@ impl<'a> Lifter<'a> {
     /// Saturation already gives `INT_MIN`; only NaN or too-positive lanes are patched to the indefinite.
     pub(super) fn vec_fp_to_sint_x86(&mut self, x: Value, ity: Type, truncate: bool) -> Value {
         let fty = self.builder.func.dfg.value_type(x);
+        let x = self.fp_operand(x);
+        let source = x;
         let x = if truncate {
-            x
+            self.builder.ins().trunc(x)
         } else {
-            self.builder.ins().nearest(x)
+            let mode = self.mxcsr_round_mode();
+            super::sse::apply_round(&mut self.builder, mode, x)
         };
         let sat = self.builder.ins().fcvt_to_sint_sat(ity, x);
 
@@ -176,6 +180,16 @@ impl<'a> Lifter<'a> {
         };
         let limit = self.builder.ins().splat(fty, limit);
         let invalid = self.vec_fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, x, limit);
+
+        let min = self.builder.ins().fneg(limit);
+        let below = self.vec_fcmp(FloatCC::LessThan, x, min);
+        let invalid = self.builder.ins().bor(invalid, below);
+        let fractional = self.vec_fcmp(FloatCC::NotEqual, source, x);
+        let inexact = self.builder.ins().band_not(fractional, invalid);
+        let any_invalid = self.builder.ins().vany_true(invalid);
+        let any_inexact = self.builder.ins().vany_true(inexact);
+        self.mxcsr_raise(any_invalid, 1);
+        self.mxcsr_raise(any_inexact, 1 << 5);
 
         let indefinite = self
             .builder
@@ -209,35 +223,6 @@ impl<'a> Lifter<'a> {
         self.builder.ins().bitselect(negative, indefinite, r)
     }
 
-    /// Lane-wise arithmetic with x86's generated-NaN bits (twin of [`fp_arith_x86`](super::sse::fp_arith_x86)):
-    /// a lane whose NaN neither operand supplied yields the sign-set indefinite unless [`GeneratedNan::HostDefault`];
-    /// NaN operands use host propagation, which matches.
-    pub(super) fn vec_fp_arith_x86(
-        &mut self,
-        a: Value,
-        b: Value,
-        op: impl FnOnce(&mut Self, Value, Value) -> Value,
-    ) -> Value {
-        let fty = self.builder.func.dfg.value_type(a);
-        let r = op(self, a, b);
-        if self.generated_nan() == GeneratedNan::HostDefault {
-            return r;
-        }
-
-        let indefinite = if fty.lane_type() == types::F32 {
-            self.builder.ins().f32const(F32_INDEFINITE)
-        } else {
-            self.builder.ins().f64const(F64_INDEFINITE)
-        };
-        let indefinite = self.builder.ins().splat(fty, indefinite);
-
-        let generated = self.vec_fcmp(FloatCC::Unordered, r, r);
-        let operands_ok = self.vec_fcmp(FloatCC::Ordered, a, b);
-        let invalid = self.builder.ins().band(generated, operands_ok);
-        let invalid = self.vec_bitcast(invalid, fty);
-        self.builder.ins().bitselect(invalid, indefinite, r)
-    }
-
     /// Emit a packed FP op over whole vectors when XMM is vector-backed; returns `false` without emitting in scalar mode.
     /// `single` selects `F32X4` over `F64X2`; operand 0 is the destination, operand 1 the `xmm/m128` source.
     pub(super) fn try_packed_fp_vec(
@@ -259,12 +244,27 @@ impl<'a> Lifter<'a> {
         let b = self.vec_bitcast(src, fty);
 
         let r = match op {
-            PackedFpOp::Add => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fadd(a, b)),
-            PackedFpOp::Sub => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fsub(a, b)),
-            PackedFpOp::Mul => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fmul(a, b)),
-            PackedFpOp::Div => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fdiv(a, b)),
-            PackedFpOp::Sqrt => self.vec_fp_sqrt_x86(b),
+            PackedFpOp::Add => self.fp_arithmetic(FpOp::Add, a, b),
+            PackedFpOp::Sub => self.fp_arithmetic(FpOp::Sub, a, b),
+            PackedFpOp::Mul => self.fp_arithmetic(FpOp::Mul, a, b),
+            PackedFpOp::Div => self.fp_arithmetic(FpOp::Div, a, b),
+            PackedFpOp::Sqrt => self.with_native_fp(Op::Sqrt, b, b, |s| {
+                let b = s.fp_operand(b);
+                let nearest = s.vec_fp_sqrt_x86(b);
+                let mut result = nearest;
+                for i in 0..fty.lane_count() as u8 {
+                    let x = s.builder.ins().extractlane(b, i);
+                    let r = s.builder.ins().extractlane(nearest, i);
+                    let rounded = s.round_sqrt(x, r);
+                    result = s.builder.ins().insertlane(result, rounded, i);
+                }
+                result
+            }),
             PackedFpOp::Min | PackedFpOp::Max => {
+                let daz = self.mxcsr_daz();
+                let a = super::sse::fp_input(&mut self.builder, daz, a);
+                let b = super::sse::fp_input(&mut self.builder, daz, b);
+                self.compare_exceptions(a, b, true);
                 let cc = if matches!(op, PackedFpOp::Min) {
                     FloatCC::LessThan
                 } else {
@@ -276,6 +276,10 @@ impl<'a> Lifter<'a> {
                 self.builder.ins().bitselect(c, a, b)
             }
             PackedFpOp::Cmp(cc) => {
+                let daz = self.mxcsr_daz();
+                let a = super::sse::fp_input(&mut self.builder, daz, a);
+                let b = super::sse::fp_input(&mut self.builder, daz, b);
+                self.compare_exceptions(a, b, Self::signaling_predicate(cc));
                 let c = self.vec_fcmp(cc, a, b);
                 let r = self.vec_bitcast(c, types::I64X2);
                 self.set_xmm_vec(dst_idx, r);
@@ -283,10 +287,12 @@ impl<'a> Lifter<'a> {
             }
             PackedFpOp::Rcp { sqrt } => {
                 // Through `vec_fp_sqrt_x86`: a negative lane must give x86's sign-set indefinite.
+                let b = super::sse::flush_subnormal(&mut self.builder, b);
                 let y = if sqrt { self.vec_fp_sqrt_x86(b) } else { b };
                 let one = self.builder.ins().f32const(1.0);
                 let one = self.builder.ins().splat(fty, one);
-                self.builder.ins().fdiv(one, y)
+                let result = self.builder.ins().fdiv(one, y);
+                if sqrt { result } else { super::sse::flush_subnormal(&mut self.builder, result) }
             }
         };
 
@@ -304,7 +310,7 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         who: &str,
         single: bool,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<bool> {
         if !self.vec_mode() {
             return Ok(false);
@@ -316,7 +322,7 @@ impl<'a> Lifter<'a> {
         let a = self.xmm_lane(dst, fty, 0);
         let b = self.read_scalar_fp_vec_src(instruction, 1, fty, who)?;
 
-        let r = op(&mut self.builder, a, b);
+        let r = op(self, a, b);
 
         // Lanes 1.. are untouched: the destination merge scalar forms specify.
         let merged = self.xmm_with_lane(dst, fty, 0, r);
@@ -419,8 +425,20 @@ impl<'a> Lifter<'a> {
         let a = self.vec_bitcast(dst, fty);
         let b = self.vec_bitcast(src, fty);
 
-        let sub = self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fsub(a, b));
-        let add = self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fadd(a, b));
+        // Neutralize the lanes each operation discards, so their exceptions
+        // do not leak into the architectural result of ADDSUB.
+        let mask = if single { 0x0000_0000_ffff_ffff } else { u64::MAX };
+        let lo = self.builder.ins().iconst(types::I64, mask as i64);
+        let hi = if single { lo } else { self.builder.ins().iconst(types::I64, 0) };
+        let select = self.builder.ins().scalar_to_vector(types::I64X2, lo);
+        let select = self.builder.ins().insertlane(select, hi, 1);
+        let select = self.vec_bitcast(select, fty);
+        let sub_a = self.builder.ins().band(a, select);
+        let sub_b = self.builder.ins().band(b, select);
+        let add_a = self.builder.ins().band_not(a, select);
+        let add_b = self.builder.ins().band_not(b, select);
+        let sub = self.fp_arithmetic(FpOp::Sub, sub_a, sub_b);
+        let add = self.fp_arithmetic(FpOp::Add, add_a, add_b);
         let sub = self.vec_bitcast(sub, types::I64X2);
         let add = self.vec_bitcast(add, types::I64X2);
 

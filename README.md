@@ -91,7 +91,7 @@ Optimizations are held to the same standard. A target specialization may not cha
 
 * Flags are SSA. Dead flag math is removed by Cranelift in optimization phases, which is why emitted IR looks far messier than the source assembly and compiles into much cleaner machine code. When reading IR, it helps to run Cranelift's optimization passes first.
 * Register-context load/store is removed by the lifter's own optimizations (`lazy_register_sync`, on by default) and at `opt_level = speed` or above, by per-field alias regions Cranelift's egraph can see through.
-* Vectors. With `use_vector_xmm`, XMM state is native `I64X2` and SSE instructions become Cranelift vector ops. x86 NaN behavior is still emulated for exactness, which costs extra compares on hosts with different NaN rules.
+* Vectors. With `use_vector_xmm`, XMM state is stored as `I64X2`. Microlift’s JIT and artifact backends lower SSE add, subtract, multiply, divide and square root to native SSE on x86-64 and scalar FP or packed NEON on little-endian AArch64. Both XMM layouts use the guest MXCSR and restore the caller’s floating-point environment. Standalone Cranelift IR, caller-edited IR and other output architectures retain the portable arithmetic path.
 * Linking. Block linking is the biggest optimization: it lets lifted code resolve its own successors instead of returning to a dispatch loop, which can achieve performance improvements of ~20x depending on the guest.
 
 ## Execution modes
@@ -100,7 +100,7 @@ Optimizations are held to the same standard. A target specialization may not cha
 
 ## Known limitations
 
-* MXCSR is not honored. Rounding mode, FZ/DAZ and sticky flags are stored faithfully but do not affect lifted arithmetic. Do not use Microlift for scientific work, and expect adversarial guests to detect it.
+* Lifted SSE addition, subtraction, multiplication, division, square root, rounding, and numeric conversions honor the applicable guest rounding and denormal controls. These operations, comparisons, and min/max instructions record the applicable MXCSR status flags. Delivery of unmasked SIMD floating-point exceptions is still unsupported. Do not use Microlift for scientific work, and expect adversarial guests to detect it.
 * x87 is software. Cranelift has no 80-bit float, so the FPU is pure IR, apfloat-verified. Transcendentals share an outlined kernel that is faithful to about 1 ulp, not bit-exact. `FPATAN`, `F2XM1`, `FYL2X` and `FYL2XP1` are unimplemented.
 * NaN emulation overhead. Hosts whose NaN rules differ from x86 (such as AArch64) pay extra comparisons in vectorized floating point.
 * AES-NI is not constant time. Do not rely on guest AES-NI for timing-attack resistance.

@@ -6,6 +6,7 @@ pub mod context;
 pub mod decode;
 pub mod flag_effects;
 pub mod jumptable;
+pub(crate) mod native_sse;
 pub mod pin;
 pub mod regs;
 pub mod semantics;
@@ -111,7 +112,8 @@ impl GuestArch for X86_64 {
                 .get(reg.index as usize)
                 .and_then(|r| state.gprs.get(r))
                 .copied(),
-            RegClass::Vector => state.xmms_vec.get(&(reg.index as u8)).copied(),
+            RegClass::Vector if reg.index < 16 => state.xmms_vec.get(&(reg.index as u8)).copied(),
+            RegClass::Vector => None,
         }
     }
 
@@ -291,6 +293,14 @@ impl GuestArch for X86_64 {
 
     fn emit_return_exit(lifter: &mut LiftEngine<'_, Self>, target: Value) -> crate::Result<()> {
         lifter.emit_return_exit(target)
+    }
+
+    fn try_lift_run(
+        lifter: &mut LiftEngine<'_, Self>,
+        first: &Instruction,
+        decoded: &std::collections::HashMap<u64, Instruction>,
+    ) -> crate::Result<Option<u64>> {
+        lifter.try_stack_run(first, decoded)
     }
 
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()> {

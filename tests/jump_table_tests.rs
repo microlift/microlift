@@ -311,3 +311,100 @@ fn plain_indirect_jump_is_left_alone() {
     assert_eq!(out.exit, ExitReason::UnknownJump);
     assert!(analyze_jump_tables(&[0xFF, 0xE0], BASE, &[]).is_empty());
 }
+
+#[test]
+fn table_stride_must_match_the_width_being_walked() {
+    let mut code = ABS_SWITCH.to_vec();
+    code[16] = 0x81; // jmp qword ptr [rcx + rax*4]
+    let table = MemorySegment::new(RODATA, abs_entries(BASE), false);
+    assert!(analyze_jump_tables(&code, BASE, &[table]).is_empty());
+}
+
+#[test]
+fn indexed_lea_does_not_define_a_constant_table_base() {
+    let code = [
+        0x48, 0x8d, 0x0c, 0x95, 0, 0x20, 0, 0, // lea rcx, [rdx*4 + 0x2000]
+        0xff, 0x24, 0xc1,                       // jmp [rcx + rax*8]
+    ];
+    let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
+    assert!(analyze_jump_tables(&code, BASE, &[table]).is_empty());
+}
+
+#[test]
+fn table_base_respects_partial_register_writes_and_dword_copies() {
+    let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
+    let partial = [
+        0x66, 0xb9, 0x00, 0x20, // mov cx, 0x2000
+        0xff, 0x24, 0xc1,       // jmp [rcx + rax*8]
+    ];
+    assert!(analyze_jump_tables(&partial, BASE, std::slice::from_ref(&table)).is_empty());
+
+    let copy = [
+        0x48, 0xba, 0, 0x20, 0, 0, 1, 0, 0, 0, // mov rdx, 0x1_0000_2000
+        0x89, 0xd1,                             // mov ecx, edx
+        0xff, 0x24, 0xc1,                       // jmp [rcx + rax*8]
+    ];
+    let tables = analyze_jump_tables(&copy, BASE, &[table]);
+    assert_eq!(tables[&(BASE + 12)].table, RODATA);
+}
+
+#[test]
+fn segmented_dispatch_does_not_use_a_flat_table() {
+    let table = MemorySegment::new(RODATA, BASE.to_le_bytes().to_vec(), false);
+    for prefix in [0x64, 0x65] {
+        let code = [prefix, 0xff, 0x24, 0xc5, 0, 0x20, 0, 0]; // jmp fs/gs:[rax*8 + 0x2000]
+        assert!(analyze_jump_tables(&code, BASE, std::slice::from_ref(&table)).is_empty());
+    }
+}
+
+#[test]
+fn only_an_unsigned_guard_that_bypasses_dispatch_bounds_the_table() {
+    let mut data = BASE.to_le_bytes().to_vec();
+    data.extend_from_slice(&(BASE + 1).to_le_bytes());
+    let table = MemorySegment::new(RODATA, data, false);
+    for (cmp, branch, bounded) in [
+        (&[0x48, 0x83, 0xf8, 0][..], [0x77, 8], true),  // cmp rax,0; ja past jump
+        (&[0x48, 0x83, 0xf8, 0][..], [0x77, 1], false), // ja directly to dispatch
+        (&[0x48, 0x83, 0xf8, 0][..], [0x7f, 8], false), // jg admits negative indices
+        (&[0x3c, 0][..], [0x77, 8], false),             // cmp al leaves the high bits free
+    ] {
+        let mut code = cmp.to_vec();
+        code.extend(branch);
+        code.push(0x90);
+        let jump = BASE + code.len() as u64;
+        code.extend([0xff, 0x24, 0xc5, 0, 0x20, 0, 0]); // jmp [rax*8 + 0x2000]
+        let tables = analyze_jump_tables(&code, BASE, std::slice::from_ref(&table));
+        assert_eq!(tables[&jump].bounded, bounded);
+        assert_eq!(tables[&jump].entries, if bounded { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn bound_must_govern_the_index_at_the_table_load() {
+    let mut data = BASE.to_le_bytes().to_vec();
+    data.extend_from_slice(&(BASE + 1).to_le_bytes());
+    let table = MemorySegment::new(RODATA, data, false);
+    let load_then_copy = [
+        0x48, 0x83, 0xfb, 0, 0x77, 13,         // cmp rbx,0; ja past dispatch
+        0x48, 0x8b, 0x14, 0xc5, 0, 0x20, 0, 0, // mov rdx,[rax*8 + 0x2000]
+        0x48, 0x89, 0xd8, 0xff, 0xe2,           // mov rax,rbx; jmp rdx
+    ];
+    let bypass = [
+        0x75, 6, 0x48, 0x83, 0xf8, 0, 0x77, 7, // jne dispatch; cmp rax,0; ja past dispatch
+        0xff, 0x24, 0xc5, 0, 0x20, 0, 0,        // dispatch: jmp [rax*8 + 0x2000]
+    ];
+    for (code, offset) in [(&load_then_copy[..], 17), (&bypass[..], 8)] {
+        let tables = analyze_jump_tables(code, BASE, std::slice::from_ref(&table));
+        assert!(!tables[&(BASE + offset)].bounded);
+        assert_eq!(tables[&(BASE + offset)].entries, 2);
+    }
+
+    let sign_extended = [
+        0x83, 0xff, 0, 0x77, 10,         // cmp edi,0; ja past dispatch
+        0x48, 0x63, 0xc7,               // movsxd rax,edi
+        0xff, 0x24, 0xc5, 0, 0x20, 0, 0,
+    ];
+    let tables = analyze_jump_tables(&sign_extended, BASE, &[table]);
+    assert!(tables[&(BASE + 8)].bounded);
+    assert_eq!(tables[&(BASE + 8)].entries, 1);
+}

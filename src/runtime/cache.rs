@@ -106,12 +106,14 @@ impl Translation {
     pub fn from_owned(
         region: CompiledRegion,
         image_base: u64,
-        resume_points: Vec<u64>,
+        mut resume_points: Vec<u64>,
         covered: Vec<Range<u64>>,
         data_dependencies: Vec<Range<u64>>,
         link_sites: Vec<LinkSite>,
         owner: Arc<dyn CodeOwner>,
     ) -> Self {
+        resume_points.sort_unstable();
+        resume_points.dedup();
         Self {
             entry: region.entry,
             link_target: region.link_target,
@@ -175,8 +177,14 @@ impl Translation {
 
     /// Whether a write to `[start, start + len)` may have changed this translation.
     fn depends_on(&self, start: u64, len: u64) -> bool {
-        let end = start.saturating_add(len);
-        let hit = |r: &Range<u64>| r.start < end && start < r.end;
+        let last = start.wrapping_add(len - 1);
+        let hit = |r: &Range<u64>| {
+            !r.is_empty() && if last < start {
+                start < r.end || r.start <= last
+            } else {
+                start < r.end && r.start <= last
+            }
+        };
         self.covered.iter().any(hit) || self.data_dependencies.iter().any(hit)
     }
 
@@ -184,6 +192,7 @@ impl Translation {
         self.covered
             .iter()
             .chain(self.data_dependencies.iter())
+            .filter(|r| !r.is_empty())
             .flat_map(|r| (r.start >> PAGE_SHIFT)..=((r.end - 1) >> PAGE_SHIFT))
     }
 }
@@ -208,7 +217,7 @@ pub struct CacheStats {
 impl CacheStats {
     /// Fraction of lookups that missed; `None` with no lookups.
     pub fn miss_rate(&self) -> Option<f64> {
-        (self.lookups > 0).then(|| (self.lookups - self.hits) as f64 / self.lookups as f64)
+        (self.lookups > 0).then(|| self.lookups.saturating_sub(self.hits) as f64 / self.lookups as f64)
     }
 }
 
@@ -323,8 +332,22 @@ impl CodeCache {
     /// Records `translation` and makes it findable at every resume point (none: never found by address).
     pub fn insert(&mut self, translation: Translation) -> Arc<Translation> {
         let translation = Arc::new(translation);
+        let mut displaced = HashMap::new();
         for &pc in &translation.resume_points {
-            self.by_resume_point.insert(pc, Arc::clone(&translation));
+            if let Some(old) = self.by_resume_point.insert(pc, Arc::clone(&translation)) {
+                displaced.entry(Arc::as_ptr(&old)).or_insert(old);
+            }
+        }
+        for old in displaced.into_values() {
+            if old.covered != translation.covered || old.data_dependencies != translation.data_dependencies {
+                self.prune_pages(&old);
+            }
+            if !old.resume_points.iter().any(|pc| {
+                self.by_resume_point.get(pc).is_some_and(|t| Arc::ptr_eq(t, &old))
+            }) {
+                self.forget_cells_of(&old);
+                self.retired.push(old);
+            }
         }
         // Every resume point, so the sweep finds this after earlier invalidations removed some.
         // A replacement lists the same addresses again; keep each once, or every tier-up
@@ -338,7 +361,9 @@ impl CodeCache {
             slot.sort_unstable();
             slot.dedup();
         }
-        self.install_cells(&translation);
+        if !translation.resume_points.is_empty() {
+            self.install_cells(&translation);
+        }
         bump(&self.stats.inserts, 1);
         translation
     }
@@ -428,15 +453,21 @@ impl CodeCache {
     /// unpublished addresses for each thread to retract
     /// ([`ThreadRuntime::invalidate_range`](super::ThreadRuntime::invalidate_range)).
     pub fn invalidate_range(&mut self, start: u64, len: u64) -> Vec<u64> {
-        let end = start.saturating_add(len);
-        let (lo, hi) = (start >> PAGE_SHIFT, (end.saturating_sub(1)) >> PAGE_SHIFT);
-
-        // The page index narrows the sweep; `depends_on` decides.
-        let candidates: Vec<u64> = self
-            .pages
-            .range(lo..=hi)
-            .flat_map(|(_, entries)| entries.iter().copied())
-            .collect();
+        if len == 0 {
+            return Vec::new();
+        }
+        let last = start.wrapping_add(len - 1);
+        let (lo, hi) = (start >> PAGE_SHIFT, last >> PAGE_SHIFT);
+        let mut candidates: Vec<u64> = Vec::new();
+        let mut collect = |first, last| {
+            candidates.extend(self.pages.range(first..=last).flat_map(|(_, entries)| entries));
+        };
+        if last < start {
+            collect(lo, u64::MAX >> PAGE_SHIFT);
+            collect(0, hi);
+        } else {
+            collect(lo, hi);
+        }
 
         let mut unpublished = Vec::new();
         let mut doomed: Vec<Arc<Translation>> = Vec::new();
@@ -463,14 +494,7 @@ impl CodeCache {
         }
 
         for translation in &doomed {
-            for page in translation.pages() {
-                if let Some(entries) = self.pages.get_mut(&page) {
-                    entries.retain(|pc| translation.resume_points.binary_search(pc).is_err());
-                    if entries.is_empty() {
-                        self.pages.remove(&page);
-                    }
-                }
-            }
+            self.prune_pages(translation);
         }
 
         // Clear cells pointing at the dying translation and forget cells belonging to it.
@@ -486,6 +510,19 @@ impl CodeCache {
         // Held, not dropped: another thread may be executing it until `reclaim`.
         self.retired.extend(doomed);
         unpublished
+    }
+
+    /// A displaced resume point may still belong to a replacement on the same page.
+    fn prune_pages(&mut self, old: &Translation) {
+        for page in old.pages() {
+            if let Some(entries) = self.pages.get_mut(&page) {
+                entries.retain(|pc| self.by_resume_point.get(pc)
+                    .is_some_and(|active| active.depends_on(page << PAGE_SHIFT, 1 << PAGE_SHIFT)));
+                if entries.is_empty() {
+                    self.pages.remove(&page);
+                }
+            }
+        }
     }
 
     /// Drops every cell reference owned by `translation` (else its `Arc` lives forever and installs write into it).
@@ -526,5 +563,47 @@ impl CodeCache {
 
     pub fn retired_count(&self) -> usize {
         self.retired.len()
+    }
+}
+
+#[cfg(test)]
+mod page_index_tests {
+    use super::*;
+
+    fn region(points: &[u64], code: Range<u64>) -> Translation {
+        struct Owner;
+        impl CodeOwner for Owner {}
+        let compiled = CompiledRegion {
+            entry: std::ptr::null(),
+            link_target: std::ptr::null(),
+            link_cells: std::ptr::null_mut(),
+        };
+        Translation::from_owned(compiled, 0, points.to_vec(), vec![code], vec![], vec![], Arc::new(Owner))
+    }
+
+    #[test]
+    fn a_displaced_region_remains_mapped_until_the_safepoint() {
+        let mut cache = CodeCache::new();
+        let old = Arc::downgrade(&cache.insert(region(&[10, 20], 10..21)));
+        cache.insert(region(&[10], 10..11));
+        assert_eq!(cache.retired_count(), 0);
+        cache.insert(region(&[20], 20..21));
+        assert!(old.upgrade().is_some());
+        assert_eq!(cache.reclaim(), 1);
+        assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn replaced_addresses_only_occupy_pages_the_current_region_covers() {
+        let mut cache = CodeCache::new();
+        cache.insert(region(&[10, 20], 0x1000..0x1008));
+        cache.insert(region(&[20], 0x2000..0x2008));
+        assert_eq!(cache.invalidate_range(0x1000, 1), [10]);
+        assert!(!cache.pages.contains_key(&1));
+        assert_eq!(cache.pages[&2], [20]);
+
+        cache.insert(region(&[20], 0x3000..0x3008));
+        assert!(!cache.pages.contains_key(&2));
+        assert_eq!(cache.pages[&3], [20]);
     }
 }

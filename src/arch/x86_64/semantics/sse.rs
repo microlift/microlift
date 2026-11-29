@@ -6,13 +6,14 @@
 
 use crate::MicroliftError;
 use crate::arch::x86_64::context::{MXCSR_MASK, RegisterContext};
+use crate::arch::x86_64::native_sse::{Op, Shape};
 use crate::arch::x86_64::semantics::helpers::xmm_register_index;
 use crate::arch::x86_64::semantics::sse_vec::{B, PackedFpOp};
 use crate::core::GeneratedNan;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift::prelude::*;
-use iced_x86::{Instruction, OpKind};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 
 /// x86's single-precision *floating indefinite*: the sign-set QNaN generated for invalid operations (aarch64's default NaN is positive).
 pub(super) const F32_INDEFINITE: Ieee32 = Ieee32::with_bits(0xFFC0_0000);
@@ -37,57 +38,57 @@ pub(super) fn fp_sqrt_x86(nan: GeneratedNan, b: &mut FunctionBuilder, x: Value) 
     b.ins().select(negative, indefinite, r)
 }
 
-/// One `F32`/`F64` arithmetic lane with x86's *generated*-NaN bits (binary companion of [`fp_sqrt_x86`]).
-/// A NaN result neither operand supplied is the invalid case (`inf - inf`, `0 * inf`, `0 / 0`, ...) and must be the sign-set indefinite;
-/// NaN operands propagate correctly on the host. [`GeneratedNan::HostDefault`] opts out.
-pub(super) fn fp_arith_x86(
-    nan: GeneratedNan,
-    b: &mut FunctionBuilder,
-    x: Value,
-    y: Value,
-    op: impl FnOnce(&mut FunctionBuilder, Value, Value) -> Value,
-) -> Value {
-    let r = op(b, x, y);
-    if nan == GeneratedNan::HostDefault {
-        return r;
+/// One guest operation, including the intermediate operations in reductions.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum FpOp { Add, Sub, Mul, Div }
+
+impl FpOp {
+    fn native(self) -> Op {
+        match self {
+            Self::Add => Op::Add,
+            Self::Sub => Op::Sub,
+            Self::Mul => Op::Mul,
+            Self::Div => Op::Div,
+        }
     }
-    let indefinite = if b.func.dfg.value_type(r) == types::F32 {
-        b.ins().f32const(F32_INDEFINITE)
+}
+
+/// Comparisons of an exact product or quotient with the nearest result and
+/// with the unbounded-exponent overflow and tininess limits.
+struct MulDivBounds {
+    large: Value,
+    small: Value,
+    beyond: Value,
+    near_tiny: Value,
+    away_tiny: Value,
+    toward_tiny: Value,
+}
+
+/// Replace each subnormal with a zero carrying its sign bit.
+pub(super) fn flush_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
+    let ty = b.func.dfg.value_type(value);
+    let min = if ty.lane_type() == types::F32 {
+        b.ins().f32const(f32::MIN_POSITIVE)
     } else {
-        b.ins().f64const(F64_INDEFINITE)
+        b.ins().f64const(f64::MIN_POSITIVE)
     };
-    let generated = b.ins().fcmp(FloatCC::Unordered, r, r);
-    let operands_ok = b.ins().fcmp(FloatCC::Ordered, x, y);
-    let invalid = b.ins().band(generated, operands_ok);
-    b.ins().select(invalid, indefinite, r)
+    let min = if ty.is_vector() { b.ins().splat(ty, min) } else { min };
+    let mag = b.ins().fabs(value);
+    let tiny = b.ins().fcmp(FloatCC::LessThan, mag, min);
+    // The sign bit is the only bit that differs between x and abs(x).
+    let signed_zero = b.ins().bxor(value, mag);
+    if ty.is_vector() {
+        let mask = b.ins().bitcast(ty, MemFlagsData::new(), tiny);
+        b.ins().bitselect(mask, signed_zero, value)
+    } else {
+        b.ins().select(tiny, signed_zero, value)
+    }
 }
 
-/// [`fp_arith_x86`] over `FADD` as the lane closure the plumbing expects, with `nan` bound in (curried: `op` gets only the builder).
-pub(super) fn fadd_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fadd(x, y))
-}
-
-/// [`fadd_x86`] over `FSUB`.
-pub(super) fn fsub_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fsub(x, y))
-}
-
-/// [`fadd_x86`] over `FMUL`.
-pub(super) fn fmul_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fmul(x, y))
-}
-
-/// [`fadd_x86`] over `FDIV`.
-pub(super) fn fdiv_x86<'a>(
-    nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fdiv(x, y))
+/// Apply guest DAZ to a scalar or all lanes of a packed floating operand.
+pub(super) fn fp_input(b: &mut FunctionBuilder, daz: Value, x: Value) -> Value {
+    let flushed = flush_subnormal(b, x);
+    b.ins().select(daz, flushed, x)
 }
 
 /// The rounding a `ROUND*` instruction's `imm8` selects.
@@ -101,20 +102,7 @@ pub(super) enum RoundMode {
     Ceil,
     /// Toward zero.
     Trunc,
-}
-
-/// Decode `imm8[2:0]` of a `ROUND*` instruction.
-/// Bit 2 ("use MXCSR") resolves to nearest-even since no arithmetic consults MXCSR; bit 3 (precision exception) is unobservable.
-pub(super) fn round_mode(imm: u8) -> RoundMode {
-    if imm & 0b100 != 0 {
-        return RoundMode::Nearest;
-    }
-    match imm & 0b11 {
-        0b00 => RoundMode::Nearest,
-        0b01 => RoundMode::Floor,
-        0b10 => RoundMode::Ceil,
-        _ => RoundMode::Trunc,
-    }
+    Mxcsr(Value),
 }
 
 /// Apply `mode` to one float value; a free function like [`fp_sqrt_x86`].
@@ -124,6 +112,18 @@ pub(super) fn apply_round(b: &mut FunctionBuilder, mode: RoundMode, x: Value) ->
         RoundMode::Floor => b.ins().floor(x),
         RoundMode::Ceil => b.ins().ceil(x),
         RoundMode::Trunc => b.ins().trunc(x),
+        RoundMode::Mxcsr(rc) => {
+            let nearest = b.ins().nearest(x);
+            let floor = b.ins().floor(x);
+            let ceil = b.ins().ceil(x);
+            let trunc = b.ins().trunc(x);
+            let low = b.ins().band_imm_u(rc, 1);
+            let odd = b.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+            let upper = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, rc, 2);
+            let lower_pair = b.ins().select(odd, floor, nearest);
+            let upper_pair = b.ins().select(odd, trunc, ceil);
+            b.ins().select(upper, upper_pair, lower_pair)
+        }
     }
 }
 
@@ -304,6 +304,56 @@ impl PackedIntOp {
 }
 
 impl<'a> Lifter<'a> {
+    pub(super) fn mxcsr_round_mode(&mut self) -> RoundMode {
+        RoundMode::Mxcsr(self.mxcsr_rc())
+    }
+
+    fn mxcsr_value(&mut self) -> Value {
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32)
+    }
+
+    pub(super) fn mxcsr_daz(&mut self) -> Value {
+        let mxcsr = self.mxcsr_value();
+        let bit = self.builder.ins().band_imm_u(mxcsr, 1 << 6);
+        self.builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
+    }
+
+    pub(super) fn fp_operand(&mut self, x: Value) -> Value {
+        let daz = self.mxcsr_daz();
+        fp_input(&mut self.builder, daz, x)
+    }
+
+    pub(super) fn mxcsr_raise(&mut self, event: Value, bits: u32) {
+        let event = if self.builder.func.dfg.value_type(event).is_vector() {
+            self.builder.ins().vany_true(event)
+        } else { event };
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
+        let old = self.ctx_load(types::I32, ctx, off);
+        let raised = self.builder.ins().bor_imm_u(old, i64::from(bits));
+        let value = self.builder.ins().select(event, raised, old);
+        self.ctx_store(value, ctx, off);
+    }
+
+    fn mxcsr_rc(&mut self) -> Value {
+        let mxcsr = self.mxcsr_value();
+        let bits = self.builder.ins().ushr_imm_u(mxcsr, 13);
+        self.builder.ins().band_imm_u(bits, 3)
+    }
+
+    fn round_mode(&mut self, imm: u8) -> RoundMode {
+        if imm & 4 != 0 {
+            return self.mxcsr_round_mode();
+        }
+        match imm & 3 {
+            0 => RoundMode::Nearest,
+            1 => RoundMode::Floor,
+            2 => RoundMode::Ceil,
+            _ => RoundMode::Trunc,
+        }
+    }
+
     /// Load a 128-bit XMM source as a `(lo, hi)` pair: XMM register, GPR (zero-extended into lo, hi = 0) or memory (two 8-byte loads).
     pub(super) fn read_xmm_src(
         &mut self,
@@ -1327,12 +1377,412 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// Choose per lane for vector masks and normally for scalar predicates.
+    fn fp_choose(&mut self, mask: Value, yes: Value, no: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(yes);
+        if ty.is_vector() {
+            let mask = self.vec_bitcast(mask, ty);
+            self.builder.ins().bitselect(mask, yes, no)
+        } else { self.builder.ins().select(mask, yes, no) }
+    }
+
+    fn fp_constant(&mut self, ty: Type, value: f64) -> Value {
+        let scalar = if ty.lane_type() == types::F32 {
+            self.builder.ins().f32const(value as f32)
+        } else { self.builder.ins().f64const(value) };
+        if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
+    }
+
+    /// Select one adjacent floating-point magnitude for directed rounding.
+    fn fp_round_magnitude(&mut self, r: Value, large: Value, small: Value, rc: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(r);
+        let it = ty.as_int();
+        let bits = self.builder.ins().bitcast(it, MemFlagsData::new(), r);
+        let zero = self.lane_iconst(it, 0);
+        let neg = self.builder.ins().icmp(IntCC::SignedLessThan, bits, zero);
+        let one = self.lane_iconst(it, 1);
+        let inc = self.builder.ins().iadd(bits, one);
+        let dec = self.builder.ins().isub(bits, one);
+        let larger = self.fp_choose(small, inc, bits);
+        let smaller = self.fp_choose(large, dec, bits);
+        let floor = self.fp_choose(neg, larger, smaller);
+        let ceil = self.fp_choose(neg, smaller, larger);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let trunc = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 3);
+        let bits = self.builder.ins().select(down, floor, bits);
+        let bits = self.builder.ins().select(up, ceil, bits);
+        let bits = self.builder.ins().select(trunc, smaller, bits);
+        self.builder.ins().bitcast(ty, MemFlagsData::new(), bits)
+    }
+
+    fn fp_sum(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(r);
+        let term = if op == FpOp::Sub { self.builder.ins().fneg(b) } else { b };
+        let zero = self.fp_constant(ty, 0.0);
+        // FastTwoSum recovers even a one-subnormal addend lost next to a large value.
+        let abs_a = self.builder.ins().fabs(a);
+        let abs_b = self.builder.ins().fabs(term);
+        let order = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_a, abs_b);
+        let hi = self.fp_choose(order, a, term);
+        let lo = self.fp_choose(order, term, a);
+        let difference = self.builder.ins().fsub(hi, r);
+        let residual = self.builder.ins().fadd(difference, lo);
+        let below = self.builder.ins().fcmp(FloatCC::GreaterThan, residual, zero);
+        let above = self.builder.ins().fcmp(FloatCC::LessThan, residual, zero);
+        let inexact = self.builder.ins().bor(above, below);
+        self.mxcsr_raise(inexact, 0x20);
+        let negative = self.builder.ins().fcmp(FloatCC::LessThan, r, zero);
+        let large = self.fp_choose(negative, below, above);
+        let small = self.fp_choose(negative, above, below);
+        let rc = self.mxcsr_rc();
+        let nearest = r;
+        let r = self.fp_round_magnitude(r, large, small, rc);
+        let inf = self.fp_constant(ty, f64::INFINITY);
+        let abs = self.builder.ins().fabs(r);
+        let grew_to_inf = self.builder.ins().fcmp(FloatCC::Equal, abs, inf);
+        let nearest_abs = self.builder.ins().fabs(nearest);
+        let nearest_inf = self.builder.ins().fcmp(FloatCC::Equal, nearest_abs, inf);
+        // With a saturated finite result, overflow begins at the next exponent.
+        // Near this boundary both halving the larger addend and subtracting it
+        // from the limit are exact (Sterbenz's lemma).
+        let limit = self.fp_constant(ty, if ty.lane_type() == types::F32 { 2f64.powi(127) } else { 2f64.powi(1023) });
+        let half = self.fp_constant(ty, 0.5);
+        let hi = self.builder.ins().fabs(hi);
+        let lo = self.builder.ins().fabs(lo);
+        let hi = self.builder.ins().fmul(hi, half);
+        let lo = self.builder.ins().fmul(lo, half);
+        let gap = self.builder.ins().fsub(limit, hi);
+        let beyond = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lo, gap);
+        let beyond = self.builder.ins().band(nearest_inf, beyond);
+        let overflow = self.builder.ins().bor(grew_to_inf, beyond);
+        let overflow = self.builder.ins().band(overflow, inexact);
+        self.mxcsr_raise(overflow, 8);
+        let is_zero = self.builder.ins().fcmp(FloatCC::Equal, r, zero);
+        let xor = self.builder.ins().bxor(a, term);
+        let opposite = self.builder.ins().bitcast(ty.as_int(), MemFlagsData::new(), xor);
+        let izero = self.lane_iconst(ty.as_int(), 0);
+        let opposite = self.builder.ins().icmp(IntCC::SignedLessThan, opposite, izero);
+        let cancel = self.builder.ins().band(is_zero, opposite);
+        let minus_zero = self.fp_constant(ty, -0.0);
+        let floor = self.fp_choose(cancel, minus_zero, r);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        self.builder.ins().select(down, floor, r)
+    }
+
+    /// Decompose |x| as mantissa * 2^(exponent - bias - fraction bits).
+    /// Normalize subnormals so comparisons need at most 106 significand bits.
+    fn fp_double_parts(&mut self, x: Value) -> (Value, Value) {
+        let p = 52;
+        let abs = self.builder.ins().fabs(x);
+        let bits = self.builder.ins().bitcast(types::I64, MemFlagsData::new(), abs);
+        let raw_exp = self.builder.ins().ushr_imm_u(bits, p);
+        let sub = self.builder.ins().icmp_imm_s(IntCC::Equal, raw_exp, 0);
+        let frac = self.builder.ins().band_imm_u(bits, (1i64 << p) - 1);
+        let normal = self.builder.ins().bor_imm_u(frac, 1i64 << p);
+        let lead = self.builder.ins().clz(frac);
+        let shift = self.builder.ins().iadd_imm_s(lead, p - 63);
+        let normalized = self.builder.ins().ishl(frac, shift);
+        let mant = self.builder.ins().select(sub, normalized, normal);
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let sub_exp = self.builder.ins().isub(one, shift);
+        let exp = self.builder.ins().select(sub, sub_exp, raw_exp);
+        (mant, exp)
+    }
+
+    fn fp_muldiv(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(r);
+        if !ty.is_vector() { return self.fp_muldiv_lane(op, a, b, r); }
+        let mut packed = r;
+        for lane in 0..ty.lane_count() as u8 {
+            let a = self.builder.ins().extractlane(a, lane);
+            let b = self.builder.ins().extractlane(b, lane);
+            let x = self.builder.ins().extractlane(r, lane);
+            let x = self.fp_muldiv_lane(op, a, b, x);
+            packed = self.builder.ins().insertlane(packed, x, lane);
+        }
+        packed
+    }
+
+    // Binary64 represents every product of two binary32 values exactly, including
+    // thresholds times a divisor. Compare num / den without a rounded division.
+    fn fp_muldiv_single_bounds(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> MulDivBounds {
+        let magnitude = |s: &mut Self, x| {
+            let abs = s.builder.ins().fabs(x);
+            s.builder.ins().fpromote(types::F64, abs)
+        };
+        let a = magnitude(self, a);
+        let b = magnitude(self, b);
+        let rounded = magnitude(self, r);
+        let num = if op == FpOp::Mul { self.builder.ins().fmul(a, b) } else { a };
+        let scaled = |s: &mut Self, x| if op == FpOp::Div { s.builder.ins().fmul(x, b) } else { x };
+        let rounded = scaled(self, rounded);
+        let large = self.builder.ins().fcmp(FloatCC::GreaterThan, rounded, num);
+        let small = self.builder.ins().fcmp(FloatCC::LessThan, rounded, num);
+        let compare = |s: &mut Self, cc, limit| {
+            let limit = s.builder.ins().f64const(limit);
+            let bound = scaled(s, limit);
+            s.builder.ins().fcmp(cc, num, bound)
+        };
+        let normal = f64::from(f32::MIN_POSITIVE);
+        let beyond = compare(self, FloatCC::GreaterThanOrEqual, 2f64.powi(128));
+        let near = compare(self, FloatCC::LessThan, normal - 2f64.powi(-151));
+        let away = compare(self, FloatCC::LessThanOrEqual, normal - 2f64.powi(-150));
+        let toward = compare(self, FloatCC::LessThan, normal);
+        MulDivBounds { large, small, beyond, near_tiny: near, away_tiny: away, toward_tiny: toward }
+    }
+
+    fn fp_muldiv_double_bounds(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> MulDivBounds {
+        let (p, bias) = (52, 1023);
+        let (am, ae) = self.fp_double_parts(a);
+        let (bm, be) = self.fp_double_parts(b);
+        let (rm, re) = self.fp_double_parts(r);
+        let extend = |s: &mut Self, x| s.builder.ins().uextend(types::I128, x);
+        let am = extend(self, am);
+        let bm = extend(self, bm);
+        let rm = extend(self, rm);
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let one = extend(self, one);
+        // The normalized exact significand is the ratio num / den.
+        let (num, den, exp) = if op == FpOp::Mul {
+            let num = self.builder.ins().imul(am, bm);
+            let top = self.builder.ins().ishl_imm_u(one, 2 * p + 1);
+            let high = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, num, top);
+            let carry = self.builder.ins().uextend(types::I64, high);
+            let shift = self.builder.ins().iadd_imm_s(carry, p);
+            let den = self.builder.ins().ishl(one, shift);
+            let exp = self.builder.ins().iadd(ae, be);
+            let exp = self.builder.ins().iadd_imm_s(exp, -bias);
+            let exp = self.builder.ins().iadd(exp, carry);
+            (num, den, exp)
+        } else {
+            let low = self.builder.ins().icmp(IntCC::UnsignedLessThan, am, bm);
+            let borrow = self.builder.ins().uextend(types::I64, low);
+            let shift = self.builder.ins().iadd_imm_s(borrow, p);
+            let num = self.builder.ins().ishl(am, shift);
+            let exp = self.builder.ins().isub(ae, be);
+            let exp = self.builder.ins().iadd_imm_s(exp, bias);
+            let exp = self.builder.ins().isub(exp, borrow);
+            (num, bm, exp)
+        };
+        let rounded = self.builder.ins().imul(rm, den);
+        let equal_exp = self.builder.ins().icmp(IntCC::Equal, re, exp);
+        let larger_mant = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rounded, num);
+        let smaller_mant = self.builder.ins().icmp(IntCC::UnsignedLessThan, rounded, num);
+        let larger_exp = self.builder.ins().icmp(IntCC::SignedGreaterThan, re, exp);
+        let smaller_exp = self.builder.ins().icmp(IntCC::SignedLessThan, re, exp);
+        let large = self.builder.ins().select(equal_exp, larger_mant, larger_exp);
+        let small = self.builder.ins().select(equal_exp, smaller_mant, smaller_exp);
+        let ft = self.builder.func.dfg.value_type(r);
+        let zero = self.fp_constant(ft, 0.0);
+        let inf = self.fp_constant(ft, f64::INFINITY);
+        let abs = self.builder.ins().fabs(r);
+        let zero_r = self.builder.ins().fcmp(FloatCC::Equal, abs, zero);
+        let inf_r = self.builder.ins().fcmp(FloatCC::Equal, abs, inf);
+        let large = self.builder.ins().bor(large, inf_r);
+        let large = self.builder.ins().band_not(large, zero_r);
+        let small = self.builder.ins().bor(small, zero_r);
+        let small = self.builder.ins().band_not(small, inf_r);
+        let finite_nonzero = |s: &mut Self, x| {
+            let x = s.builder.ins().fabs(x);
+            let nz = s.builder.ins().fcmp(FloatCC::GreaterThan, x, zero);
+            let finite = s.builder.ins().fcmp(FloatCC::LessThan, x, inf);
+            s.builder.ins().band(nz, finite)
+        };
+        let ordinary_a = finite_nonzero(self, a);
+        let ordinary_b = finite_nonzero(self, b);
+        let ordinary = self.builder.ins().band(ordinary_a, ordinary_b);
+        let large = self.builder.ins().band(large, ordinary);
+        let small = self.builder.ins().band(small, ordinary);
+        let beyond = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, exp, 2 * bias);
+        let ulps = self.builder.ins().ishl_imm_u(one, p + 1);
+        let max = self.builder.ins().isub(ulps, one);
+        let cut = self.builder.ins().imul(den, max);
+        let away_tiny = self.builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, num, cut);
+        let near_cut = self.builder.ins().ishl_imm_u(cut, 1);
+        let near_cut = self.builder.ins().iadd(near_cut, den);
+        let twice = self.builder.ins().ishl_imm_u(num, 1);
+        let near_tiny = self.builder.ins().icmp(IntCC::UnsignedLessThan, twice, near_cut);
+        let edge = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+        let below = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 0);
+        let at_edge = |s: &mut Self, boundary| {
+            let tiny = s.builder.ins().band(edge, boundary);
+            s.builder.ins().bor(below, tiny)
+        };
+        let near = at_edge(self, near_tiny);
+        let away = at_edge(self, away_tiny);
+        let toward = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, exp, 0);
+        MulDivBounds { large, small, beyond, near_tiny: near, away_tiny: away, toward_tiny: toward }
+    }
+
+    fn fp_muldiv_lane(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let ft = self.builder.func.dfg.value_type(r);
+        let MulDivBounds { large, small, beyond, near_tiny, away_tiny, toward_tiny } = if ft == types::F32 {
+            self.fp_muldiv_single_bounds(op, a, b, r)
+        } else {
+            self.fp_muldiv_double_bounds(op, a, b, r)
+        };
+        let inf = self.fp_constant(ft, f64::INFINITY);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 0x20);
+        let rc = self.mxcsr_rc();
+        let directed = self.fp_round_magnitude(r, large, small, rc);
+        let abs_directed = self.builder.ins().fabs(directed);
+        let rounded_inf = self.builder.ins().fcmp(FloatCC::Equal, abs_directed, inf);
+        let overflow = self.builder.ins().bor(beyond, rounded_inf);
+        let overflow = self.builder.ins().band(inexact, overflow);
+        self.mxcsr_raise(overflow, 8);
+        // At exponent zero the unbounded rounded significand may carry into
+        // the smallest normal binade. Rounding away carries one ulp earlier.
+        let neg = self.builder.ins().bitcast(ft.as_int(), MemFlagsData::new(), r);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, neg, 0);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let away = self.builder.ins().select(neg, down, up);
+        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let directed_tiny = self.builder.ins().select(away, away_tiny, toward_tiny);
+        let tiny = self.builder.ins().select(nearest, near_tiny, directed_tiny);
+        let underflow = self.builder.ins().band(inexact, tiny);
+        self.mxcsr_raise(underflow, 0x10);
+        let mxcsr = self.mxcsr_value();
+        let mask = (1 << 15) | (1 << 11);
+        let fm = self.builder.ins().band_imm_u(mxcsr, mask);
+        let ftz = self.builder.ins().icmp_imm_s(IntCC::Equal, fm, mask);
+        let flush = self.builder.ins().band(ftz, underflow);
+        let mag = self.builder.ins().fabs(directed);
+        let signed_zero = self.builder.ins().bxor(directed, mag);
+        self.builder.ins().select(flush, signed_zero, directed)
+    }
+
+    /// Arithmetic on one lane or a whole vector, including SSE3 reductions.
+    pub(super) fn fp_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
+        self.with_native_fp(op.native(), a, b, |s| s.portable_arithmetic(op, a, b))
+    }
+
+    fn portable_arithmetic(&mut self, op: FpOp, a: Value, b: Value) -> Value {
+        let daz = self.mxcsr_daz();
+        let a = fp_input(&mut self.builder, daz, a);
+        let b = fp_input(&mut self.builder, daz, b);
+        let ty = self.builder.func.dfg.value_type(a);
+        let r = match op {
+            FpOp::Add => self.builder.ins().fadd(a, b),
+            FpOp::Sub => self.builder.ins().fsub(a, b),
+            FpOp::Mul => self.builder.ins().fmul(a, b),
+            FpOp::Div => self.builder.ins().fdiv(a, b),
+        };
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, r, r);
+        let ordered = self.builder.ins().fcmp(FloatCC::Ordered, a, b);
+        let invalid = self.builder.ins().band(nan, ordered);
+        let (snan_a, denormal_a) = self.fp_classes(a);
+        let (snan_b, denormal_b) = self.fp_classes(b);
+        let signaling = self.builder.ins().bor(snan_a, snan_b);
+        let exception = self.builder.ins().bor(signaling, invalid);
+        self.mxcsr_raise(exception, 1);
+        let denormal = self.builder.ins().bor(denormal_a, denormal_b);
+        let denormal = self.builder.ins().band(denormal, ordered);
+        let denormal = if op == FpOp::Div {
+            let zero = self.fp_constant(ty, 0.0);
+            let inf = self.fp_constant(ty, f64::INFINITY);
+            let abs_a = self.builder.ins().fabs(a);
+            let nonzero = self.builder.ins().fcmp(FloatCC::LessThan, zero, abs_a);
+            let finite = self.builder.ins().fcmp(FloatCC::LessThan, abs_a, inf);
+            let numerator = self.builder.ins().band(nonzero, finite);
+            let zero_b = self.builder.ins().fcmp(FloatCC::Equal, b, zero);
+            let divzero = self.builder.ins().band(numerator, zero_b);
+            self.mxcsr_raise(divzero, 4);
+            self.builder.ins().band_not(denormal, divzero)
+        } else { denormal };
+        self.mxcsr_raise(denormal, 2);
+        let r = if matches!(op, FpOp::Add | FpOp::Sub) {
+            self.fp_sum(op, a, b, r)
+        } else { self.fp_muldiv(op, a, b, r) };
+        let (_, subnormal) = self.fp_classes(r);
+        let mxcsr = self.mxcsr_value();
+        let mask = (1 << 15) | (1 << 11);
+        let fm = self.builder.ins().band_imm_u(mxcsr, mask);
+        let ftz = self.builder.ins().icmp_imm_s(IntCC::Equal, fm, mask);
+        let r = {
+            let zeros = self.lane_iconst(self.builder.func.dfg.value_type(subnormal), 0);
+            let event = self.builder.ins().select(ftz, subnormal, zeros);
+            self.mxcsr_raise(event, 0x30);
+            let abs = self.builder.ins().fabs(r);
+            let signed_zero = self.builder.ins().bxor(r, abs);
+            self.fp_choose(event, signed_zero, r)
+        };
+        if self.generated_nan() == GeneratedNan::HostDefault { return r; }
+        let indefinite = if ty.lane_type() == types::F32 {
+            self.builder.ins().f32const(F32_INDEFINITE)
+        } else {
+            self.builder.ins().f64const(F64_INDEFINITE)
+        };
+        if ty.is_vector() {
+            let indefinite = self.builder.ins().splat(ty, indefinite);
+            let mask = self.vec_bitcast(invalid, ty);
+            self.builder.ins().bitselect(mask, indefinite, r)
+        } else {
+            self.builder.ins().select(invalid, indefinite, r)
+        }
+    }
+
+    fn packed_arithmetic(
+        &mut self,
+        instruction: &Instruction,
+        who: &str,
+        single: bool,
+        op: FpOp,
+    ) -> crate::Result<()> {
+        self.packed_native_fp(instruction, who, single, op.native(), |s, a, b| {
+            s.portable_arithmetic(op, a, b)
+        })
+    }
+
+    /// Keep the default split XMM layout portable, with one native packed
+    /// operation over both halves when the code generator supplies a SIMD leaf.
+    fn packed_native_fp(
+        &mut self,
+        instruction: &Instruction,
+        who: &str,
+        single: bool,
+        op: Op,
+        lane: impl Fn(&mut Self, Value, Value) -> Value,
+    ) -> crate::Result<()> {
+        let dst = self.xmm_operand_index(instruction, 0, who)?;
+        let b = self.read_xmm_src(instruction, 1)?;
+        let a = if op == Op::Sqrt {
+            b
+        } else {
+            (self.get_xmm_lo(dst), self.get_xmm_hi(dst))
+        };
+        let (lo, hi) = self.packed_native_halves(op, single, a, b, lane);
+        self.set_xmm_lo(dst, lo);
+        self.set_xmm_hi(dst, hi);
+        Ok(())
+    }
+
+    fn packed_native_halves(
+        &mut self,
+        op: Op,
+        single: bool,
+        a: (Value, Value),
+        b: (Value, Value),
+        lane: impl Fn(&mut Self, Value, Value) -> Value,
+    ) -> (Value, Value) {
+        let shape = if single { Shape::Ps } else { Shape::Pd };
+        self.with_native_fp_pair(op, shape, a, b, |s| {
+            if single {
+                (s.f32_pair_arith(a.0, b.0, &lane), s.f32_pair_arith(a.1, b.1, &lane))
+            } else {
+                (s.f64_bits_arith(a.0, b.0, &lane), s.f64_bits_arith(a.1, b.1, &lane))
+            }
+        })
+    }
+
     /// Apply `op` to two `f64` raw `I64` bit patterns, returning the result's bits.
     fn f64_bits_arith(
         &mut self,
         a_bits: Value,
         b_bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let a = self
             .builder
@@ -1342,7 +1792,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), b_bits);
-        let r = op(&mut self.builder, a, b);
+        let r = op(self, a, b);
         self.builder
             .ins()
             .bitcast(types::I64, MemFlagsData::new(), r)
@@ -1353,7 +1803,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         a_bits: Value,
         b_bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let a0 = self.builder.ins().ireduce(types::I32, a_bits);
         let b0 = self.builder.ins().ireduce(types::I32, b_bits);
@@ -1376,7 +1826,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         a_bits: Value,
         b_bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let a = self
             .builder
@@ -1386,7 +1836,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), b_bits);
-        let r = op(&mut self.builder, a, b);
+        let r = op(self, a, b);
         self.builder
             .ins()
             .bitcast(types::I32, MemFlagsData::new(), r)
@@ -1397,7 +1847,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         if self.try_scalar_fp_vec(instruction, who, false, &op)? {
             return Ok(());
@@ -1411,62 +1861,36 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// Shared SSE3 horizontal double ops (`HADDPD`/`HSUBPD`): dst's two lanes combine into the low lane, src's into the high.
-    /// Both operands are read before either result is written (`haddpd xmm0, xmm0`).
-    fn horizontal_double_arith(
+    /// Gather the even and odd elements before completing all horizontal lane
+    /// pairs with one packed add/sub. The source may alias the destination.
+    fn horizontal_fp_arithmetic(
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        single: bool,
+        op: FpOp,
     ) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
-        let dst_lo = self.get_xmm_lo(dst_idx);
-        let dst_hi = self.get_xmm_hi(dst_idx);
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-
-        let res_lo = self.f64_bits_arith(dst_lo, dst_hi, &op);
-        let res_hi = self.f64_bits_arith(src_lo, src_hi, &op);
-
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
+        let dst = self.xmm_operand_index(instruction, 0, who)?;
+        let a = (self.get_xmm_lo(dst), self.get_xmm_hi(dst));
+        let b = self.read_xmm_src(instruction, 1)?;
+        let (even, odd) = if single {
+            let deinterleave = |s: &mut Self, (lo, hi)| {
+                let (x0, x1) = s.split_dwords(lo);
+                let (x2, x3) = s.split_dwords(hi);
+                (s.join_dwords(x0, x2), s.join_dwords(x1, x3))
+            };
+            let (ae, ao) = deinterleave(self, a);
+            let (be, bo) = deinterleave(self, b);
+            ((ae, be), (ao, bo))
+        } else {
+            ((a.0, b.0), (a.1, b.1))
+        };
+        let (lo, hi) = self.packed_native_halves(op.native(), single, even, odd, |s, a, b| {
+            s.portable_arithmetic(op, a, b)
+        });
+        self.set_xmm_lo(dst, lo);
+        self.set_xmm_hi(dst, hi);
         Ok(())
-    }
-
-    /// Shared SSE3 horizontal single ops (`HADDPS`/`HSUBPS`): each 64-bit half gives one lane; dst's halves fill the low half, src's the high.
-    fn horizontal_single_arith(
-        &mut self,
-        instruction: &Instruction,
-        who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
-    ) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
-        let dst_lo = self.get_xmm_lo(dst_idx);
-        let dst_hi = self.get_xmm_hi(dst_idx);
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-
-        let r0 = self.f32_pair_horizontal(dst_lo, &op);
-        let r1 = self.f32_pair_horizontal(dst_hi, &op);
-        let r2 = self.f32_pair_horizontal(src_lo, &op);
-        let r3 = self.f32_pair_horizontal(src_hi, &op);
-
-        let res_lo = self.join_dwords(r0, r1);
-        let res_hi = self.join_dwords(r2, r3);
-
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
-        Ok(())
-    }
-
-    /// Apply `op` to the two packed `f32` lanes of a 64-bit half, returning the single 32-bit result's bits.
-    fn f32_pair_horizontal(
-        &mut self,
-        bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
-    ) -> Value {
-        let lane0 = self.builder.ins().ireduce(types::I32, bits);
-        let lane1_64 = self.builder.ins().ushr_imm_u(bits, 32);
-        let lane1 = self.builder.ins().ireduce(types::I32, lane1_64);
-        self.f32_bits_arith(lane0, lane1, op)
     }
 
     /// Two 32-bit values as one 64-bit half, `lo` in bits [31:0].
@@ -1480,7 +1904,7 @@ impl<'a> Lifter<'a> {
     /// DPPS - single-precision dot product broadcast into the destination lanes `imm8[3:0]` selects.
     /// `imm8[7:4]` masks the multiplies (a cleared lane contributes `+0.0`, so NaN/inf in it cannot reach the sum);
     /// `imm8[3:0]` masks the broadcast (a cleared lane is `+0.0`).
-    /// The sum order is architectural, `(t0 + t1) + (t2 + t3)` each rounded to single, via [`fadd_x86`]/[`fmul_x86`].
+    /// The sum order is architectural, `(t0 + t1) + (t2 + t3)` each rounded to single, using guest arithmetic.
     pub(super) fn handle_dpps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "dpps")?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1495,18 +1919,17 @@ impl<'a> Lifter<'a> {
         let d = [d0, d1, d2, d3];
         let s = [s0, s1, s2, s3];
 
-        let nan = self.generated_nan();
         let pos_zero = self.builder.ins().iconst(types::I32, 0);
         let mut terms = [pos_zero; 4];
         for (lane, term) in terms.iter_mut().enumerate() {
             if imm & (1 << (4 + lane)) != 0 {
-                *term = self.f32_bits_arith(d[lane], s[lane], &fmul_x86(nan));
+                *term = self.f32_bits_arith(d[lane], s[lane], &|s, a, b| s.fp_arithmetic(FpOp::Mul, a, b));
             }
         }
 
-        let left = self.f32_bits_arith(terms[0], terms[1], &fadd_x86(nan));
-        let right = self.f32_bits_arith(terms[2], terms[3], &fadd_x86(nan));
-        let sum = self.f32_bits_arith(left, right, &fadd_x86(nan));
+        let left = self.f32_bits_arith(terms[0], terms[1], &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
+        let right = self.f32_bits_arith(terms[2], terms[3], &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
+        let sum = self.f32_bits_arith(left, right, &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
 
         let pick = |lane: u8| {
             if imm & (1 << lane) != 0 {
@@ -1531,7 +1954,6 @@ impl<'a> Lifter<'a> {
         let imm = instruction.immediate8();
 
         let pos_zero = self.builder.ins().iconst(types::I64, 0);
-        let nan = self.generated_nan();
         let mut terms = [pos_zero; 2];
         for (lane, term) in terms.iter_mut().enumerate() {
             if imm & (1 << (4 + lane)) != 0 {
@@ -1540,10 +1962,10 @@ impl<'a> Lifter<'a> {
                 } else {
                     (dst_hi, src_hi)
                 };
-                *term = self.f64_bits_arith(a, b, &fmul_x86(nan));
+                *term = self.f64_bits_arith(a, b, &|s, a, b| s.fp_arithmetic(FpOp::Mul, a, b));
             }
         }
-        let sum = self.f64_bits_arith(terms[0], terms[1], &fadd_x86(nan));
+        let sum = self.f64_bits_arith(terms[0], terms[1], &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
 
         let res_lo = if imm & 0b01 != 0 { sum } else { pos_zero };
         let res_hi = if imm & 0b10 != 0 { sum } else { pos_zero };
@@ -1557,8 +1979,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "haddpd", false, false)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_double_arith(instruction, "haddpd", fadd_x86(nan))
+        self.horizontal_fp_arithmetic(instruction, "haddpd", false, FpOp::Add)
     }
 
     /// HSUBPD - horizontal subtract: `dst[0] - dst[1]`, then `src[0] - src[1]`.
@@ -1566,8 +1987,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "hsubpd", false, true)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_double_arith(instruction, "hsubpd", fsub_x86(nan))
+        self.horizontal_fp_arithmetic(instruction, "hsubpd", false, FpOp::Sub)
     }
 
     /// HADDPS - horizontal add of adjacent single-precision lane pairs.
@@ -1575,8 +1995,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "haddps", true, false)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_single_arith(instruction, "haddps", fadd_x86(nan))
+        self.horizontal_fp_arithmetic(instruction, "haddps", true, FpOp::Add)
     }
 
     /// HSUBPS - horizontal subtract of adjacent single-precision lane pairs.
@@ -1584,8 +2003,7 @@ impl<'a> Lifter<'a> {
         if self.try_horizontal_fp_spec(instruction, "hsubps", true, true)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.horizontal_single_arith(instruction, "hsubps", fsub_x86(nan))
+        self.horizontal_fp_arithmetic(instruction, "hsubps", true, FpOp::Sub)
     }
 
     /// ADDSUBPS - subtract in the even single lanes, add in the odd: `dst[2i] -= src[2i]`, `dst[2i+1] += src[2i+1]`.
@@ -1600,12 +2018,11 @@ impl<'a> Lifter<'a> {
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
         // Both halves hold an even lane below an odd one, so one sub-then-add pair covers both.
-        let nan = self.generated_nan();
         let half = |s: &mut Self, d: Value, x: Value| {
             let (d0, d1) = s.split_dwords(d);
             let (x0, x1) = s.split_dwords(x);
-            let r0 = s.f32_bits_arith(d0, x0, &fsub_x86(nan));
-            let r1 = s.f32_bits_arith(d1, x1, &fadd_x86(nan));
+            let r0 = s.f32_bits_arith(d0, x0, &|s, a, b| s.fp_arithmetic(FpOp::Sub, a, b));
+            let r1 = s.f32_bits_arith(d1, x1, &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
             s.join_dwords(r0, r1)
         };
         let res_lo = half(self, dst_lo, src_lo);
@@ -1626,9 +2043,8 @@ impl<'a> Lifter<'a> {
         let dst_hi = self.get_xmm_hi(dst_idx);
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
-        let nan = self.generated_nan();
-        let res_lo = self.f64_bits_arith(dst_lo, src_lo, &fsub_x86(nan));
-        let res_hi = self.f64_bits_arith(dst_hi, src_hi, &fadd_x86(nan));
+        let res_lo = self.f64_bits_arith(dst_lo, src_lo, &|s, a, b| s.fp_arithmetic(FpOp::Sub, a, b));
+        let res_hi = self.f64_bits_arith(dst_hi, src_hi, &|s, a, b| s.fp_arithmetic(FpOp::Add, a, b));
 
         self.set_xmm_lo(dst_idx, res_lo);
         self.set_xmm_hi(dst_idx, res_hi);
@@ -1640,7 +2056,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1660,7 +2076,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         if self.try_scalar_fp_vec(instruction, who, true, &op)? {
             return Ok(());
@@ -1680,7 +2096,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1698,22 +2114,19 @@ impl<'a> Lifter<'a> {
     /// ADDSD - scalar double-precision add of the low 64 bits; the high 64 bits
     /// of the destination are preserved.
     pub(super) fn handle_addsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "addsd", fadd_x86(nan))
+        self.scalar_double_arith(instruction, "addsd", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// MULSD - scalar double-precision multiply of the low 64 bits; the high 64
     /// bits of the destination are preserved.
     pub(super) fn handle_mulsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "mulsd", fmul_x86(nan))
+        self.scalar_double_arith(instruction, "mulsd", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
     }
 
     /// DIVSD - scalar double-precision divide of the low 64 bits (`dst / src`);
     /// the high 64 bits of the destination are preserved.
     pub(super) fn handle_divsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "divsd", fdiv_x86(nan))
+        self.scalar_double_arith(instruction, "divsd", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
     }
 
     /// ADDPD - packed double-precision add of both 64-bit lanes.
@@ -1721,8 +2134,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "addpd", false, PackedFpOp::Add)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "addpd", fadd_x86(nan))
+        self.packed_arithmetic(instruction, "addpd", false, FpOp::Add)
     }
 
     /// SUBPD - packed double-precision subtract of both 64-bit lanes.
@@ -1730,36 +2142,31 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "subpd", false, PackedFpOp::Sub)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "subpd", fsub_x86(nan))
+        self.packed_arithmetic(instruction, "subpd", false, FpOp::Sub)
     }
 
     /// ADDSS - scalar single-precision add of the low 32 bits; bits[127:32] of
     /// the destination are preserved.
     pub(super) fn handle_addss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "addss", fadd_x86(nan))
+        self.scalar_single_arith(instruction, "addss", |s, a, b| s.fp_arithmetic(FpOp::Add, a, b))
     }
 
     /// SUBSS - scalar single-precision subtract of the low 32 bits (`dst - src`);
     /// bits[127:32] of the destination are preserved.
     pub(super) fn handle_subss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "subss", fsub_x86(nan))
+        self.scalar_single_arith(instruction, "subss", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// MULSS - scalar single-precision multiply of the low 32 bits; bits[127:32]
     /// of the destination are preserved.
     pub(super) fn handle_mulss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "mulss", fmul_x86(nan))
+        self.scalar_single_arith(instruction, "mulss", |s, a, b| s.fp_arithmetic(FpOp::Mul, a, b))
     }
 
     /// DIVSS - scalar single-precision divide of the low 32 bits (`dst / src`);
     /// bits[127:32] of the destination are preserved.
     pub(super) fn handle_divss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, "divss", fdiv_x86(nan))
+        self.scalar_single_arith(instruction, "divss", |s, a, b| s.fp_arithmetic(FpOp::Div, a, b))
     }
 
     /// MULPS - packed single-precision multiply of all four 32-bit lanes.
@@ -1767,8 +2174,28 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "mulps", true, PackedFpOp::Mul)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "mulps", fmul_x86(nan))
+        self.packed_arithmetic(instruction, "mulps", true, FpOp::Mul)
+    }
+
+    fn signed_to_float_bits(&mut self, src: Value, float: Type, rc: Value) -> Value {
+        let ity = self.builder.func.dfg.value_type(src);
+        let converted = self.builder.ins().fcvt_from_sint(float, src);
+        let out_type = if float == types::F64 { types::I64 } else { types::I32 };
+        let bits = self.builder.ins().bitcast(out_type, MemFlagsData::new(), converted);
+        if ity == types::I32 && float == types::F64 {
+            return bits;
+        }
+        // The rounded magnitude can be 2^63. Compare unsigned to preserve that endpoint.
+        let mag = self.builder.ins().iabs(src);
+        let mag = if ity == types::I32 { self.builder.ins().uextend(types::I64, mag) } else { mag };
+        let rounded = self.builder.ins().fabs(converted);
+        let rounded = self.builder.ins().fcvt_to_uint_sat(types::I64, rounded);
+        let large = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rounded, mag);
+        let small = self.builder.ins().icmp(IntCC::UnsignedLessThan, rounded, mag);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 1 << 5);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, src, 0);
+        self.directed_float_bits(bits, rc, neg, large, small)
     }
 
     /// CVTSI2SS - convert a signed integer to a scalar single-precision float.
@@ -1780,11 +2207,8 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsi2ss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2ss")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2ss")?;
-        let f = self.builder.ins().fcvt_from_sint(types::F32, src);
-        let bits32 = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), f);
+        let rc = self.mxcsr_rc();
+        let bits32 = self.signed_to_float_bits(src, types::F32, rc);
         self.merge_xmm_dword0(dst_idx, bits32);
         Ok(())
     }
@@ -1804,22 +2228,57 @@ impl<'a> Lifter<'a> {
         self.scalar_fp_to_si(instruction, types::F32, truncate, who)
     }
 
-    /// UCOMISD / COMISD - compare the low scalar doubles and set ZF/PF/CF (OF/SF/AF cleared).
-    /// Ordered and unordered forms differ only in exception behaviour, which is not modelled.
-    pub(super) fn handle_ucomisd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, "ucomisd")?;
-        let a_bits = self.get_xmm_lo(dst_idx);
-        let b_bits = self.read_scalar_f64_bits(instruction, 1)?;
+    /// Classify an operand before the comparison quiets any signaling NaN.
+    fn fp_classes(&mut self, x: Value) -> (Value, Value) {
+        let fty = self.builder.func.dfg.value_type(x);
+        let ty = fty.as_int();
+        let (exp, quiet, normal): (i64, i64, i64) = if fty.lane_type() == types::F32 {
+            (0x7f80_0000, 1 << 22, 1 << 23)
+        } else {
+            (0x7ff0_0000_0000_0000, 1 << 51, 1 << 52)
+        };
+        let abs = self.builder.ins().fabs(x);
+        let bits = self.builder.ins().bitcast(ty, MemFlagsData::new(), abs);
+        let inf = self.lane_iconst(ty, exp);
+        let quiet = self.lane_iconst(ty, exp | quiet);
+        let smallest = self.fp_constant(fty, if normal == 1 << 23 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE });
+        let zero = self.fp_constant(fty, 0.0);
+        let nan = self.builder.ins().icmp(IntCC::SignedGreaterThan, bits, inf);
+        let low = self.builder.ins().icmp(IntCC::SignedLessThan, bits, quiet);
+        let signaling = self.builder.ins().band(nan, low);
+        let nonzero = self.builder.ins().fcmp(FloatCC::GreaterThan, abs, zero);
+        let tiny = self.builder.ins().fcmp(FloatCC::LessThan, abs, smallest);
+        let denormal = self.builder.ins().band(nonzero, tiny);
+        (signaling, denormal)
+    }
 
-        let a = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), a_bits);
-        let b = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), b_bits);
+    fn lane_iconst(&mut self, ty: Type, value: i64) -> Value {
+        let scalar = self.builder.ins().iconst(ty.lane_type(), value);
+        if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
+    }
 
+    /// CMP predicates select signaling comparisons with LT, LE, NLT or NLE.
+    pub(super) fn compare_exceptions(&mut self, a: Value, b: Value, signaling: bool) {
+        let unordered = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
+        let (snan_a, denorm_a) = self.fp_classes(a);
+        let (snan_b, denorm_b) = self.fp_classes(b);
+        let invalid = if signaling { unordered } else { self.builder.ins().bor(snan_a, snan_b) };
+        self.mxcsr_raise(invalid, 1);
+        let denormal = self.builder.ins().bor(denorm_a, denorm_b);
+        let denormal = self.builder.ins().band_not(denormal, unordered);
+        self.mxcsr_raise(denormal, 2);
+    }
+
+    pub(super) fn signaling_predicate(cc: FloatCC) -> bool {
+        matches!(cc, FloatCC::LessThan | FloatCC::LessThanOrEqual |
+            FloatCC::UnorderedOrGreaterThanOrEqual | FloatCC::UnorderedOrGreaterThan)
+    }
+
+    fn sse_compare_flags(&mut self, op: Mnemonic, a: Value, b: Value) -> crate::Result<()> {
+        let daz = self.mxcsr_daz();
+        let a = fp_input(&mut self.builder, daz, a);
+        let b = fp_input(&mut self.builder, daz, b);
+        self.compare_exceptions(a, b, matches!(op, Mnemonic::Comiss | Mnemonic::Comisd));
         let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
         let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
         let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
@@ -1834,6 +2293,24 @@ impl<'a> Lifter<'a> {
         self.set_flag(X86Flag::Sign, zero)?;
         self.set_flag(X86Flag::Auxiliary, zero)?;
         Ok(())
+    }
+
+    /// UCOMISD / COMISD - compare the low scalar doubles and set ZF/PF/CF (OF/SF/AF cleared).
+    pub(super) fn handle_ucomisd(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let dst_idx = self.xmm_operand_index(instruction, 0, "ucomisd")?;
+        let a_bits = self.get_xmm_lo(dst_idx);
+        let b_bits = self.read_scalar_f64_bits(instruction, 1)?;
+
+        let a = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), a_bits);
+        let b = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), b_bits);
+
+        self.sse_compare_flags(instruction.mnemonic(), a, b)
     }
 
 
@@ -2311,8 +2788,7 @@ impl<'a> Lifter<'a> {
     /// SUBSD - scalar double-precision subtract of the low 64 bits (`dst - src`);
     /// the high 64 bits of the destination are preserved.
     pub(super) fn handle_subsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let nan = self.generated_nan();
-        self.scalar_double_arith(instruction, "subsd", fsub_x86(nan))
+        self.scalar_double_arith(instruction, "subsd", |s, a, b| s.fp_arithmetic(FpOp::Sub, a, b))
     }
 
     /// MULPD - packed double-precision multiply of both 64-bit lanes.
@@ -2320,8 +2796,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "mulpd", false, PackedFpOp::Mul)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "mulpd", fmul_x86(nan))
+        self.packed_arithmetic(instruction, "mulpd", false, FpOp::Mul)
     }
 
     /// DIVPD - packed double-precision divide of both 64-bit lanes.
@@ -2329,8 +2804,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "divpd", false, PackedFpOp::Div)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_double_arith(instruction, "divpd", fdiv_x86(nan))
+        self.packed_arithmetic(instruction, "divpd", false, FpOp::Div)
     }
 
     /// ADDPS - packed single-precision add of all four 32-bit lanes.
@@ -2338,8 +2812,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "addps", true, PackedFpOp::Add)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "addps", fadd_x86(nan))
+        self.packed_arithmetic(instruction, "addps", true, FpOp::Add)
     }
 
     /// SUBPS - packed single-precision subtract of all four 32-bit lanes.
@@ -2347,8 +2820,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "subps", true, PackedFpOp::Sub)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "subps", fsub_x86(nan))
+        self.packed_arithmetic(instruction, "subps", true, FpOp::Sub)
     }
 
     /// DIVPS - packed single-precision divide of all four 32-bit lanes.
@@ -2356,15 +2828,19 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "divps", true, PackedFpOp::Div)? {
             return Ok(());
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, "divps", fdiv_x86(nan))
+        self.packed_arithmetic(instruction, "divps", true, FpOp::Div)
     }
 
     /// MINSS / MINSD / MINPS / MINPD, MAXSS / MAXSD / MAXPS / MAXPD.
     /// Not IEEE `minNum`/`maxNum` and not commutative: the result is the destination only when the strict compare holds, else the
     /// *source* (covers NaN operands and `min(+0.0, -0.0)`), so `select(dst < src, dst, src)` is exact; Cranelift's `fmin`/`fmax` cannot be used.
-    fn fp_min_max(min: bool) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, x, y| {
+    fn fp_min_max(min: bool, daz: Value) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value {
+        move |s, x, y| {
+            let b = &mut s.builder;
+            let x = fp_input(b, daz, x);
+            let y = fp_input(b, daz, y);
+            s.compare_exceptions(x, y, true);
+            let b = &mut s.builder;
             let cc = if min {
                 FloatCC::LessThan
             } else {
@@ -2383,7 +2859,8 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> crate::Result<()> {
         let who = if min { "minsd" } else { "maxsd" };
-        self.scalar_double_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.scalar_double_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// MINPD / MAXPD - packed double-precision minimum/maximum of both lanes.
@@ -2401,7 +2878,8 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, who, false, op)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.packed_double_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// MINSS / MAXSS - scalar single-precision minimum/maximum of the low 32
@@ -2412,7 +2890,8 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> crate::Result<()> {
         let who = if min { "minss" } else { "maxss" };
-        self.scalar_single_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.scalar_single_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
     /// MINPS / MAXPS - packed single-precision minimum/maximum of all four lanes.
@@ -2430,7 +2909,74 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, who, true, op)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, who, Self::fp_min_max(min))
+        let daz = self.mxcsr_daz();
+        self.packed_single_arith(instruction, who, Self::fp_min_max(min, daz))
+    }
+
+    /// Compare the nearest root squared with the input exactly, including for
+    /// subnormal inputs. Every nonzero binary64 square root is normal.
+    pub(super) fn round_sqrt(&mut self, x: Value, nearest: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(x);
+        let int = if ty == types::F32 { types::I32 } else { types::I64 };
+        let (signaling, denormal) = self.fp_classes(x);
+        let zero = if ty == types::F32 { self.builder.ins().f32const(0.0) } else { self.builder.ins().f64const(0.0) };
+        let negative = self.builder.ins().fcmp(FloatCC::LessThan, x, zero);
+        let invalid = self.builder.ins().bor(negative, signaling);
+        self.mxcsr_raise(invalid, 1);
+        let denormal = self.builder.ins().band_not(denormal, invalid);
+        self.mxcsr_raise(denormal, 2);
+        let b = &mut self.builder;
+        let rbits = b.ins().bitcast(int, MemFlagsData::new(), nearest);
+        let (above, below) = if ty == types::F32 {
+            let r = b.ins().fpromote(types::F64, nearest);
+            let square = b.ins().fmul(r, r);
+            let exact = b.ins().fpromote(types::F64, x);
+            (b.ins().fcmp(FloatCC::GreaterThan, square, exact),
+             b.ins().fcmp(FloatCC::LessThan, square, exact))
+        } else {
+            // Compare rm² to xm * 2^(xe - 2*re + bias + fraction_bits).
+            // Both significands fit in 53 bits. Subnormals use biased exponent 1.
+            let bits = b.ins().bitcast(int, MemFlagsData::new(), x);
+            let xe = b.ins().ushr_imm_u(bits, 52);
+            let sub = b.ins().icmp_imm_s(IntCC::Equal, xe, 0);
+            let one = b.ins().iconst(int, 1);
+            let xe = b.ins().select(sub, one, xe);
+            let mask = (1_i64 << 52) - 1;
+            let frac = b.ins().band_imm_u(bits, mask);
+            let xm = b.ins().bor_imm_u(frac, 1 << 52);
+            let xm = b.ins().select(sub, frac, xm);
+            let re = b.ins().ushr_imm_u(rbits, 52);
+            let twice = b.ins().iadd(re, re);
+            let delta = b.ins().isub(xe, twice);
+            let shift = b.ins().iadd_imm_s(delta, 1023 + 52);
+            let rm = b.ins().band_imm_u(rbits, mask);
+            let rm = b.ins().bor_imm_u(rm, 1 << 52);
+            let rm = b.ins().uextend(types::I128, rm);
+            let square = b.ins().imul(rm, rm);
+            let xm = b.ins().uextend(types::I128, xm);
+            let exact = b.ins().ishl(xm, shift);
+            (b.ins().icmp(IntCC::UnsignedGreaterThan, square, exact),
+             b.ins().icmp(IntCC::UnsignedLessThan, square, exact))
+        };
+        let pos = b.ins().fcmp(FloatCC::GreaterThan, x, zero);
+        let inf = if ty == types::F32 { b.ins().f32const(f32::INFINITY) } else { b.ins().f64const(f64::INFINITY) };
+        let finite = b.ins().fcmp(FloatCC::LessThan, x, inf);
+        let real = b.ins().band(pos, finite);
+        let above = b.ins().band(real, above);
+        let below = b.ins().band(real, below);
+        let inexact = self.builder.ins().bor(above, below);
+        self.mxcsr_raise(inexact, 0x20);
+        let positive = self.builder.ins().iconst(types::I8, 0);
+        let rc = self.mxcsr_rc();
+        let corrected = self.directed_float_bits(rbits, rc, positive, above, below);
+        self.builder.ins().bitcast(ty, MemFlagsData::new(), corrected)
+    }
+
+    fn portable_sqrt_scalar(&mut self, x: Value) -> Value {
+        let x = self.fp_operand(x);
+        let nan = self.generated_nan();
+        let nearest = fp_sqrt_x86(nan, &mut self.builder, x);
+        self.round_sqrt(x, nearest)
     }
 
     /// SQRTSD - scalar double-precision square root of the *source*; only the destination's low lane is written (bits[127:64] preserved).
@@ -2441,8 +2987,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let nan = self.generated_nan();
-        let r = fp_sqrt_x86(nan, &mut self.builder, x);
+        let r = self.with_native_fp(Op::Sqrt, x, x, |s| s.portable_sqrt_scalar(x));
         let bits = self
             .builder
             .ins()
@@ -2460,8 +3005,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let nan = self.generated_nan();
-        let r = fp_sqrt_x86(nan, &mut self.builder, x);
+        let r = self.with_native_fp(Op::Sqrt, x, x, |s| s.portable_sqrt_scalar(x));
         let bits = self
             .builder
             .ins()
@@ -2476,16 +3020,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "sqrtpd", false, PackedFpOp::Sqrt)? {
             return Ok(());
         }
-        let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtpd")?;
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        // Unary op as a binary one ignoring its second argument.
-        let nan = self.generated_nan();
-        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| fp_sqrt_x86(nan, b, x);
-        let res_lo = self.f64_bits_arith(src_lo, src_lo, &sqrt);
-        let res_hi = self.f64_bits_arith(src_hi, src_hi, &sqrt);
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
-        Ok(())
+        self.packed_native_fp(instruction, "sqrtpd", false, Op::Sqrt, |s, _, b| s.portable_sqrt_scalar(b))
     }
 
     /// SQRTPS - packed single-precision square root of all four lanes of the
@@ -2494,28 +3029,36 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "sqrtps", true, PackedFpOp::Sqrt)? {
             return Ok(());
         }
-        let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtps")?;
-        let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let nan = self.generated_nan();
-        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| fp_sqrt_x86(nan, b, x);
-        let res_lo = self.f32_pair_arith(src_lo, src_lo, &sqrt);
-        let res_hi = self.f32_pair_arith(src_hi, src_hi, &sqrt);
-        self.set_xmm_lo(dst_idx, res_lo);
-        self.set_xmm_hi(dst_idx, res_hi);
-        Ok(())
+        self.packed_native_fp(instruction, "sqrtps", true, Op::Sqrt, |s, _, b| s.portable_sqrt_scalar(b))
     }
 
-    /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with the mode chosen by `imm8`, not MXCSR;
+    pub(super) fn round_fp(&mut self, mode: RoundMode, daz: Value, x: Value, suppress: bool) -> Value {
+        let x = fp_input(&mut self.builder, daz, x);
+        let (signaling, _) = self.fp_classes(x);
+        self.mxcsr_raise(signaling, 1);
+        let rounded = apply_round(&mut self.builder, mode, x);
+        if !suppress {
+            let below = self.builder.ins().fcmp(FloatCC::LessThan, x, rounded);
+            let above = self.builder.ins().fcmp(FloatCC::LessThan, rounded, x);
+            let changed = self.builder.ins().bor(below, above);
+            self.mxcsr_raise(changed, 1 << 5);
+        }
+        rounded
+    }
+
+    /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with an immediate mode or MXCSR.RC;
     /// scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
-        let mode = round_mode(instruction.immediate8());
+        let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
+        let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = self.round_fp(mode, daz, x, suppress);
         let bits = self
             .builder
             .ins()
@@ -2527,13 +3070,15 @@ impl<'a> Lifter<'a> {
     /// ROUNDSS - see [`Self::handle_roundsd`]; bits[127:32] are preserved.
     pub(super) fn handle_roundss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundss")?;
-        let mode = round_mode(instruction.immediate8());
+        let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
+        let mode = self.round_mode(instruction.immediate8());
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "roundss")?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = self.round_fp(mode, daz, x, suppress);
         let bits = self
             .builder
             .ins()
@@ -2544,13 +3089,15 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPD - both 64-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundpd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let mode = round_mode(instruction.immediate8());
-        if self.try_packed_round_spec(instruction, "roundpd", false, mode)? {
+        let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
+        let mode = self.round_mode(instruction.immediate8());
+        if self.try_packed_round_spec(instruction, "roundpd", false, mode, daz)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundpd")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_round(b, mode, x);
+        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| s.round_fp(mode, daz, x, suppress);
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &round);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2560,13 +3107,15 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPS - all four 32-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundps(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let mode = round_mode(instruction.immediate8());
-        if self.try_packed_round_spec(instruction, "roundps", true, mode)? {
+        let daz = self.mxcsr_daz();
+        let suppress = instruction.immediate8() & 8 != 0;
+        let mode = self.round_mode(instruction.immediate8());
+        if self.try_packed_round_spec(instruction, "roundps", true, mode, daz)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_round(b, mode, x);
+        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| s.round_fp(mode, daz, x, suppress);
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &round);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2591,20 +3140,7 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), b_bits);
 
-        let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
-        let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
-        let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
-
-        let zf = self.builder.ins().bor(eq, unord);
-        let cf = self.builder.ins().bor(lt, unord);
-        self.set_flag(X86Flag::Zero, zf)?;
-        self.set_flag(X86Flag::Parity, unord)?;
-        self.set_flag(X86Flag::Carry, cf)?;
-        let zero = self.builder.ins().iconst(types::I8, 0);
-        self.set_flag(X86Flag::Overflow, zero)?;
-        self.set_flag(X86Flag::Sign, zero)?;
-        self.set_flag(X86Flag::Auxiliary, zero)?;
-        Ok(())
+        self.sse_compare_flags(instruction.mnemonic(), a, b)
     }
 
     /// Read an `r/m32` or `r/m64` integer source for `CVTSI2S*`.
@@ -2657,11 +3193,8 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsi2sd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2sd")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2sd")?;
-        let f = self.builder.ins().fcvt_from_sint(types::F64, src);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), f);
+        let rc = self.mxcsr_rc();
+        let bits = self.signed_to_float_bits(src, types::F64, rc);
         self.set_xmm_lo(dst_idx, bits);
         Ok(())
     }
@@ -2684,15 +3217,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtss2sd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtss2sd")?;
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "cvtss2sd")?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = self.builder.ins().fpromote(types::F64, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), r);
+        let bits = self.f32_bits_to_f64_bits(src_bits);
         self.set_xmm_lo(dst_idx, bits);
         Ok(())
     }
@@ -2702,15 +3227,8 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsd2ss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsd2ss")?;
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = self.builder.ins().fdemote(types::F32, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r);
+        let rc = self.mxcsr_rc();
+        let bits = self.f64_bits_to_f32_bits(src_bits, rc);
         self.merge_xmm_dword0(dst_idx, bits);
         Ok(())
     }
@@ -2735,13 +3253,16 @@ impl<'a> Lifter<'a> {
     /// Convert one float (`F32`/`F64`) to a signed integer (`I32`/`I64`) with x86's out-of-range behaviour:
     /// NaN, infinity or out of range gives the *integer indefinite* (`INT_MIN`). `fcvt_to_sint_sat` already does so on the negative
     /// side, so only `UnorderedOrGreaterThanOrEqual` against `2^(width-1)` is patched.
-    /// `truncate` selects `CVTT*`; plain `CVT*` rounds per MXCSR.RC, whose reset value is the only mode modelled.
+    /// `truncate` selects `CVTT*`; plain `CVT*` rounds per MXCSR.RC.
     fn fp_to_sint_x86(&mut self, x: Value, ty: Type, truncate: bool) -> Value {
         let src_ty = self.builder.func.dfg.value_type(x);
+        let x = self.fp_operand(x);
+        let source = x;
         let x = if truncate {
-            x
+            self.builder.ins().trunc(x)
         } else {
-            self.builder.ins().nearest(x)
+            let mode = self.mxcsr_round_mode();
+            apply_round(&mut self.builder, mode, x)
         };
 
         let sat = self.builder.ins().fcvt_to_sint_sat(ty, x);
@@ -2760,6 +3281,13 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, x, limit);
+        let min = self.builder.ins().fneg(limit);
+        let below = self.builder.ins().fcmp(FloatCC::LessThan, x, min);
+        let invalid = self.builder.ins().bor(invalid, below);
+        let fractional = self.builder.ins().fcmp(FloatCC::NotEqual, source, x);
+        let inexact = self.builder.ins().band_not(fractional, invalid);
+        self.mxcsr_raise(invalid, 1);
+        self.mxcsr_raise(inexact, 1 << 5);
         let indefinite = self.builder.ins().iconst(ty, indefinite);
         self.builder.ins().select(invalid, indefinite, sat)
     }
@@ -2798,16 +3326,85 @@ impl<'a> Lifter<'a> {
         self.set_reg_val(dst_reg, res)
     }
 
+    /// Correct a nearest conversion by one representable magnitude for directed rounding.
+    /// The sign bit is unchanged, including when a tiny negative value rounds to zero.
+    fn directed_float_bits(
+        &mut self, bits: Value, rc: Value, negative: Value, too_large: Value, too_small: Value,
+    ) -> Value {
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let trunc = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 3);
+        let away = self.builder.ins().select(negative, down, up);
+        let toward = self.builder.ins().select(negative, up, down);
+        let toward = self.builder.ins().bor(toward, trunc);
+        let increment = self.builder.ins().band(too_small, away);
+        let decrement = self.builder.ins().band(too_large, toward);
+        let ty = self.builder.func.dfg.value_type(bits);
+        let increment = self.builder.ins().uextend(ty, increment);
+        let decrement = self.builder.ins().uextend(ty, decrement);
+        let larger = self.builder.ins().iadd(bits, increment);
+        self.builder.ins().isub(larger, decrement)
+    }
+
     /// Convert the `f64` in `bits` (`I64`) to an `f32`'s `I32` bit pattern.
-    fn f64_bits_to_f32_bits(&mut self, bits: Value) -> Value {
+    fn f64_bits_to_f32_bits(&mut self, bits: Value, rc: Value) -> Value {
         let x = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), bits);
+        let x = self.fp_operand(x);
+        let (signaling, denormal) = self.fp_classes(x);
+        self.mxcsr_raise(signaling, 1);
+        self.mxcsr_raise(denormal, 2);
         let r = self.builder.ins().fdemote(types::F32, x);
-        self.builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r)
+        let rounded = self.builder.ins().fpromote(types::F64, r);
+        let rounded = self.builder.ins().fabs(rounded);
+        let magnitude = self.builder.ins().fabs(x);
+        let large = self.builder.ins().fcmp(FloatCC::GreaterThan, rounded, magnitude);
+        let small = self.builder.ins().fcmp(FloatCC::LessThan, rounded, magnitude);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0);
+        let bits = self.builder.ins().bitcast(types::I32, MemFlagsData::new(), r);
+        let bits = self.directed_float_bits(bits, rc, neg, large, small);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 1 << 5);
+
+        // Test tininess after rounding to 24 bits with an unrestricted exponent.
+        // Immediately below 2^-126, that format has a spacing of 2^-150.
+        let min = f64::from(f32::MIN_POSITIVE);
+        let nearest_edge = self.builder.ins().f64const(min - 2f64.powi(-151));
+        let away_edge = self.builder.ins().f64const(min - 2f64.powi(-150));
+        let min = self.builder.ins().f64const(min);
+        let near_tiny = self.builder.ins().fcmp(FloatCC::LessThan, magnitude, nearest_edge);
+        let away_tiny = self.builder.ins().fcmp(FloatCC::LessThanOrEqual, magnitude, away_edge);
+        let toward_tiny = self.builder.ins().fcmp(FloatCC::LessThan, magnitude, min);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let away = self.builder.ins().select(neg, down, up);
+        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let tiny = self.builder.ins().select(away, away_tiny, toward_tiny);
+        let tiny = self.builder.ins().select(nearest, near_tiny, tiny);
+        let zero = self.builder.ins().f64const(0.0);
+        let nonzero = self.builder.ins().fcmp(FloatCC::GreaterThan, magnitude, zero);
+        let tiny = self.builder.ins().band(tiny, nonzero);
+        let underflow = self.builder.ins().band(tiny, inexact);
+        self.mxcsr_raise(underflow, 1 << 4);
+
+        // A directed overflow can return the largest finite number.
+        let limit = self.builder.ins().f64const(2f64.powi(128));
+        let exceeds = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, limit);
+        let abs = self.builder.ins().band_imm_u(bits, 0x7fff_ffff);
+        let infinite = self.builder.ins().icmp_imm_u(IntCC::Equal, abs, 0x7f80_0000);
+        let overflow = self.builder.ins().bor(exceeds, infinite);
+        let overflow = self.builder.ins().band(inexact, overflow);
+        self.mxcsr_raise(overflow, 1 << 3);
+        let mxcsr = self.mxcsr_value();
+        let flush_mask = (1 << 15) | (1 << 11);
+        let mode = self.builder.ins().band_imm_u(mxcsr, flush_mask);
+        let flush = self.builder.ins().icmp_imm_s(IntCC::Equal, mode, flush_mask);
+        let flush = self.builder.ins().band(flush, tiny);
+        self.mxcsr_raise(flush, 0x30); // Underflow and precision, even for an exact subnormal.
+        let sign = self.builder.ins().band_imm_u(bits, 1 << 31);
+        self.builder.ins().select(flush, sign, bits)
     }
 
     /// Convert the `f32` in `bits` (`I32`) to an `f64`'s `I64` bit pattern.
@@ -2816,6 +3413,10 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), bits);
+        let x = self.fp_operand(x);
+        let (signaling, denormal) = self.fp_classes(x);
+        self.mxcsr_raise(signaling, 1);
+        self.mxcsr_raise(denormal, 2);
         let r = self.builder.ins().fpromote(types::F64, x);
         self.builder
             .ins()
@@ -2864,20 +3465,11 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtpd2ps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtpd2ps")?;
 
-        if self.vec_mode() {
-            // `fvdemote` narrows into the low two lanes and zeroes the upper half.
-            let src = self.read_xmm_src_vec(instruction, 1)?;
-            let x = self.vec_bitcast(src, types::F64X2);
-            let f = self.builder.ins().fvdemote(x);
-            let r = self.vec_bitcast(f, types::I64X2);
-            self.set_xmm_vec(dst_idx, r);
-            return Ok(());
-        }
-
+        let rc = self.mxcsr_rc();
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
-        let d0 = self.f64_bits_to_f32_bits(src_lo);
-        let d1 = self.f64_bits_to_f32_bits(src_hi);
+        let d0 = self.f64_bits_to_f32_bits(src_lo, rc);
+        let d1 = self.f64_bits_to_f32_bits(src_hi, rc);
         let res_lo = self.pack_dwords(d0, d1);
         let zero = self.builder.ins().iconst(types::I64, 0);
 
@@ -2894,6 +3486,14 @@ impl<'a> Lifter<'a> {
         if self.vec_mode() {
             let src = self.read_low_qword_src_vec(instruction, "cvtps2pd")?;
             let x = self.vec_bitcast(src, types::F32X4);
+            let x = self.fp_operand(x);
+            // Only the low two singles participate, even for a register source.
+            for i in 0..2 {
+                let lane = self.builder.ins().extractlane(x, i);
+                let (signaling, denormal) = self.fp_classes(lane);
+                self.mxcsr_raise(signaling, 1);
+                self.mxcsr_raise(denormal, 2);
+            }
             let f = self.builder.ins().fvpromote_low(x);
             let r = self.vec_bitcast(f, types::I64X2);
             self.set_xmm_vec(dst_idx, r);
@@ -2915,36 +3515,20 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtdq2ps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtdq2ps")?;
 
-        if self.vec_mode() {
-            let src = self.read_xmm_src_vec(instruction, 1)?;
-            let a = self.vec_bitcast(src, types::I32X4);
-            let f = self.builder.ins().fcvt_from_sint(types::F32X4, a);
-            let r = self.vec_bitcast(f, types::I64X2);
-            self.set_xmm_vec(dst_idx, r);
-            return Ok(());
-        }
-
+        let rc = self.mxcsr_rc();
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
 
         let mut halves = [src_lo, src_hi];
         for half in &mut halves {
             let (a, b) = self.split_dwords(*half);
-            let a = self.sint32_to_f32_bits(a);
-            let b = self.sint32_to_f32_bits(b);
+            let a = self.signed_to_float_bits(a, types::F32, rc);
+            let b = self.signed_to_float_bits(b, types::F32, rc);
             *half = self.pack_dwords(a, b);
         }
 
         self.set_xmm_lo(dst_idx, halves[0]);
         self.set_xmm_hi(dst_idx, halves[1]);
         Ok(())
-    }
-
-    /// Convert the signed `I32` in `v` to an `f32`, returning its `I32` bits.
-    fn sint32_to_f32_bits(&mut self, v: Value) -> Value {
-        let f = self.builder.ins().fcvt_from_sint(types::F32, v);
-        self.builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), f)
     }
 
     /// CVTPS2DQ / CVTTPS2DQ - convert four packed singles to four signed dwords,
@@ -3065,8 +3649,13 @@ impl<'a> Lifter<'a> {
     }
 
     /// The `CMP*` lane op: all-ones when the predicate holds, else zero; the mask is bitcast to a float to reuse the shared lane plumbing.
-    fn fp_cmp_mask(cc: FloatCC) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, x, y| {
+    fn fp_cmp_mask(cc: FloatCC, daz: Value) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value {
+        move |s, x, y| {
+            let b = &mut s.builder;
+            let x = fp_input(b, daz, x);
+            let y = fp_input(b, daz, y);
+            s.compare_exceptions(x, y, Self::signaling_predicate(cc));
+            let b = &mut s.builder;
             let fty = b.func.dfg.value_type(x);
             let ity = if fty == types::F32 {
                 types::I32
@@ -3088,7 +3677,8 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "cmpps", true, PackedFpOp::Cmp(cc))? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "cmpps", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.packed_single_arith(instruction, "cmpps", Self::fp_cmp_mask(cc, daz))
     }
 
     /// CMPPD - packed double-precision compare.
@@ -3097,21 +3687,24 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "cmppd", false, PackedFpOp::Cmp(cc))? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "cmppd", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.packed_double_arith(instruction, "cmppd", Self::fp_cmp_mask(cc, daz))
     }
 
     /// CMPSS - scalar single-precision compare; bits[127:32] of the destination
     /// are preserved.
     pub(super) fn handle_cmpss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let cc = Self::cmp_predicate(instruction.immediate8());
-        self.scalar_single_arith(instruction, "cmpss", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.scalar_single_arith(instruction, "cmpss", Self::fp_cmp_mask(cc, daz))
     }
 
     /// CMPSD (SSE2 form) - scalar double-precision compare; the high 64 bits of
     /// the destination are preserved.
     pub(super) fn handle_cmpsd_sse(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let cc = Self::cmp_predicate(instruction.immediate8());
-        self.scalar_double_arith(instruction, "cmpsd", Self::fp_cmp_mask(cc))
+        let daz = self.mxcsr_daz();
+        self.scalar_double_arith(instruction, "cmpsd", Self::fp_cmp_mask(cc, daz))
     }
 
     /// SHUFPS - the destination's low two dwords are selected from the
@@ -3253,11 +3846,14 @@ impl<'a> Lifter<'a> {
     fn fp_reciprocal(
         nan: GeneratedNan,
         sqrt: bool,
-    ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, _x, y| {
+    ) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value {
+        move |s, _x, y| {
+            let b = &mut s.builder;
+            let y = flush_subnormal(b, y);
             let y = if sqrt { fp_sqrt_x86(nan, b, y) } else { y };
             let one = b.ins().f32const(1.0);
-            b.ins().fdiv(one, y)
+            let result = b.ins().fdiv(one, y);
+            if sqrt { result } else { flush_subnormal(b, result) }
         }
     }
 

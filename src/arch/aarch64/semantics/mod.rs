@@ -9,7 +9,7 @@ use crate::arch::aarch64::Lifter64;
 use crate::arch::aarch64::decode::A64Instr;
 use crate::arch::aarch64::regs::{FLAG_ORDER, Nzcv, ZR};
 use crate::arch::aarch64::sync::SP_SLOT;
-use crate::core::GuestArch;
+use crate::core::{GuestArch, RegionDispatch};
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
@@ -38,10 +38,20 @@ impl<'a> Lifter64<'a> {
         let op2 = instr.inst.operands[2];
         let op3 = instr.inst.operands[3];
 
-        match instr.inst.opcode {
+        if let Some(taken) = crate::arch::aarch64::decode::zero_register_branch(instr) {
+            return if taken {
+                self.handle_b(instr, TransferKind::ConditionalJump)
+            } else {
+                Ok(())
+            };
+        }
+        let result = match instr.inst.opcode {
             Opcode::MOVZ => self.handle_movz(op0, op1),
             Opcode::MOVN => self.handle_movn(op0, op1),
             Opcode::MOVK => self.handle_movk(op0, op1),
+            Opcode::ADC | Opcode::ADCS | Opcode::SBC | Opcode::SBCS => {
+                self.handle_carry(op0, op1, op2, instr.inst.opcode)
+            }
             Opcode::ADD => self.handle_addsub(op0, op1, op2, false, false),
             Opcode::ADDS => self.handle_addsub(op0, op1, op2, false, true),
             Opcode::SUB => self.handle_addsub(op0, op1, op2, true, false),
@@ -50,54 +60,170 @@ impl<'a> Lifter64<'a> {
             Opcode::ORR => self.handle_logical(op0, op1, op2, LogicOp::Or),
             Opcode::EOR => self.handle_logical(op0, op1, op2, LogicOp::Xor),
             // TST is ANDS to the zero register.
-            Opcode::ANDS => self.handle_ands(op0, op1, op2),
+            Opcode::ANDS | Opcode::BICS => self.handle_ands(op0, op1, op2, instr.inst.opcode == Opcode::BICS),
             Opcode::ORN => self.handle_logical_neg(op0, op1, op2, LogicOp::Or),
             Opcode::EON => self.handle_logical_neg(op0, op1, op2, LogicOp::Xor),
-            // BICS also sets NZ.
             Opcode::BIC => self.handle_logical_neg(op0, op1, op2, LogicOp::And),
+            Opcode::CCMP | Opcode::CCMN => self.handle_cond_compare(op0, op1, op2, op3, instr.inst.opcode == Opcode::CCMP),
             Opcode::CSEL => self.handle_csel(op0, op1, op2, op3),
             Opcode::CSINC => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inc),
             Opcode::CSINV => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inv),
             Opcode::CSNEG => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Neg),
-            Opcode::MADD => self.handle_madd(op0, op1, op2, op3, false),
-            Opcode::MSUB => self.handle_madd(op0, op1, op2, op3, true),
+            Opcode::SMULH | Opcode::UMULH => {
+                let (rd, _, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("mulh", op0))?;
+                let n = self.read_source(op1, types::I64)?;
+                let m = self.read_source(op2, types::I64)?;
+                let high = if instr.inst.opcode == Opcode::SMULH {
+                    self.builder.ins().smulhi(n, m)
+                } else {
+                    self.builder.ins().umulhi(n, m)
+                };
+                self.write_reg_val(rd, false, types::I64, high);
+                Ok(())
+            }
+            Opcode::MADD | Opcode::MSUB | Opcode::SMADDL | Opcode::SMSUBL |
+            Opcode::UMADDL | Opcode::UMSUBL => self.handle_madd(op0, op1, op2, op3, instr.inst.opcode),
             Opcode::UDIV => self.handle_div(op0, op1, op2, false),
             Opcode::SDIV => self.handle_div(op0, op1, op2, true),
+            Opcode::EXTR => self.handle_extr(op0, op1, op2, op3),
             Opcode::LSLV => self.handle_shift_var(op0, op1, op2, ShiftStyle::LSL),
             Opcode::LSRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::LSR),
             Opcode::ASRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ASR),
             Opcode::RORV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ROR),
+            Opcode::CLS => self.handle_bit_unary(op0, op1, BitUnary::Cls),
+            Opcode::SBFM | Opcode::UBFM | Opcode::BFM => {
+                self.handle_bitfield(op0, op1, op2, op3, instr.inst.opcode)
+            }
             Opcode::CLZ => self.handle_bit_unary(op0, op1, BitUnary::Clz),
             Opcode::RBIT => self.handle_bit_unary(op0, op1, BitUnary::Rbit),
+            Opcode::REV16 => self.handle_bit_unary(op0, op1, BitUnary::Rev16),
+            Opcode::REV32 => self.handle_bit_unary(op0, op1, BitUnary::Rev32),
             Opcode::REV => self.handle_bit_unary(op0, op1, BitUnary::Rev),
             Opcode::ADRP => self.handle_adrp(instr, op0),
             Opcode::ADR => self.handle_adr(instr, op0),
-            Opcode::LDR => self.handle_ldr(op0, op1),
-            Opcode::STR => self.handle_str(op0, op1),
-            Opcode::STP => self.handle_stp(op0, op1, op2),
-            Opcode::LDP => self.handle_ldp(op0, op1, op2),
-            Opcode::B => self.handle_b(instr),
-            Opcode::Bcc(cond) => self.handle_bcc(instr, cond),
+            Opcode::LDR | Opcode::LDUR => self.handle_ldr(instr.ip, op0, op1, None, false),
+            Opcode::LDRB | Opcode::LDURB => self.handle_ldr(instr.ip, op0, op1, Some(types::I8), false),
+            Opcode::LDRH | Opcode::LDURH => self.handle_ldr(instr.ip, op0, op1, Some(types::I16), false),
+            Opcode::LDRSB | Opcode::LDURSB => self.handle_ldr(instr.ip, op0, op1, Some(types::I8), true),
+            Opcode::LDRSH | Opcode::LDURSH => self.handle_ldr(instr.ip, op0, op1, Some(types::I16), true),
+            Opcode::LDRSW | Opcode::LDURSW => self.handle_ldr(instr.ip, op0, op1, Some(types::I32), true),
+            Opcode::STR | Opcode::STUR => self.handle_str(op0, op1, None),
+            Opcode::STRB | Opcode::STURB => self.handle_str(op0, op1, Some(types::I8)),
+            Opcode::STRH | Opcode::STURH => self.handle_str(op0, op1, Some(types::I16)),
+            Opcode::STP | Opcode::STNP => self.handle_stp(op0, op1, op2),
+            Opcode::LDP | Opcode::LDNP => self.handle_ldp(op0, op1, op2, false),
+            Opcode::LDPSW => self.handle_ldp(op0, op1, op2, true),
+            Opcode::B => self.handle_b(instr, TransferKind::DirectJump),
+            Opcode::Bcc(14 | 15) | Opcode::BCcc(14 | 15) => {
+                self.handle_b(instr, TransferKind::ConditionalJump)
+            }
+            Opcode::Bcc(cond) | Opcode::BCcc(cond) => self.handle_bcc(instr, cond),
             Opcode::CBZ => self.handle_cb(instr, op0, true),
             Opcode::CBNZ => self.handle_cb(instr, op0, false),
             Opcode::TBZ => self.handle_tb(instr, op0, op1, true),
             Opcode::TBNZ => self.handle_tb(instr, op0, op1, false),
+            Opcode::BR => {
+                let target = self.read_source(op0, types::I64)?;
+                self.emit_runtime_indirect_jump(target)
+            }
             Opcode::BL => self.handle_bl(instr),
             Opcode::BLR => self.handle_blr(op0),
             Opcode::RET => self.handle_ret(op0),
-            Opcode::SVC => self.handle_svc(),
-            Opcode::HINT => Ok(()),
+            Opcode::BRK => {
+                let Operand::Imm16(code) = op0 else {
+                    return Err(Self::bad_operand("brk", op0));
+                };
+                let pc = self.runtime_addr(instr.ip);
+                self.sync_to_context(Some(pc), ExitReason::Breakpoint)?;
+                self.write_exit_code(u32::from(code));
+                self.resumes_at(self.current_ip);
+                self.emit_host_return();
+                self.block_terminated = true;
+                Ok(())
+            }
+            // The pinned decoder represents CFINV as an MSR immediate.
+            Opcode::MSR if (op0, op1) == (Operand::PstateField(0), Operand::Imm16(0)) => {
+                let carry = self.get_flag(Nzcv::C);
+                let inverted = self.builder.ins().bxor_imm_u(carry, 1);
+                self.set_flag(Nzcv::C, inverted);
+                Ok(())
+            }
+            Opcode::MRS if op1 == Operand::SystemReg(0x5a10) => {
+                let mut value = self.builder.ins().iconst(types::I64, 0);
+                for (shift, flag) in (28..=31).rev().zip(FLAG_ORDER) {
+                    let bit = self.get_flag(flag);
+                    let bit = self.builder.ins().uextend(types::I64, bit);
+                    let positioned = self.builder.ins().ishl_imm_u(bit, shift);
+                    value = self.builder.ins().bor(value, positioned);
+                }
+                if let Operand::Register(SizeCode::X, rd) = op0 {
+                    self.write_reg_val(rd, false, types::I64, value);
+                }
+                Ok(())
+            }
+            Opcode::MSR if op0 == Operand::SystemReg(0x5a10) => {
+                let value = self.read_source(op1, types::I64)?;
+                for (shift, flag) in (28..=31).rev().zip(FLAG_ORDER) {
+                    let shifted = self.builder.ins().ushr_imm_u(value, shift);
+                    let bit = self.builder.ins().band_imm_u(shifted, 1);
+                    self.set_flag(flag, bit);
+                }
+                Ok(())
+            }
+            Opcode::MRS if op1 == Operand::SystemReg(0x5e82) => {
+                let value = self.builder.use_var(self.state.tpidr_el0);
+                if let Operand::Register(SizeCode::X, rd) = op0 {
+                    self.write_reg_val(rd, false, types::I64, value);
+                }
+                Ok(())
+            }
+            Opcode::MSR if op0 == Operand::SystemReg(0x5e82) => {
+                let value = self.read_source(op1, types::I64)?;
+                self.builder.def_var(self.state.tpidr_el0, value);
+                self.mark_written(crate::arch::aarch64::sync::TPIDR_SLOT);
+                Ok(())
+            }
+            Opcode::RMIF => {
+                let value = self.read_source(op0, types::I64)?;
+                let Operand::Imm16(shift) = op1 else { return Err(Self::bad_operand("rmif", op1)); };
+                let Operand::Imm16(mask) = op2 else { return Err(Self::bad_operand("rmif", op2)); };
+                let rotated = self.builder.ins().rotr_imm_u(value, i64::from(shift));
+                for (bit, flag) in (0..4).rev().zip(FLAG_ORDER) {
+                    if mask & (1 << bit) != 0 {
+                        let shifted = self.builder.ins().ushr_imm_u(rotated, bit);
+                        let value = self.builder.ins().band_imm_u(shifted, 1);
+                        self.set_flag(flag, value);
+                    }
+                }
+                Ok(())
+            }
+            Opcode::SETF8 | Opcode::SETF16 => {
+                let bits = if instr.inst.opcode == Opcode::SETF8 { 8 } else { 16 };
+                let value = self.read_source(op0, types::I32)?;
+                let low = self.builder.ins().ishl_imm_u(value, 32 - bits);
+                self.set_nz(low, types::I32);
+                let above = self.builder.ins().ushr_imm_u(value, bits);
+                let above = self.builder.ins().band_imm_u(above, 1);
+                let sign = self.get_flag(Nzcv::N);
+                let above = self.builder.ins().ireduce(types::I8, above);
+                let overflow = self.builder.ins().bxor(sign, above);
+                self.set_flag(Nzcv::V, overflow);
+                Ok(())
+            }
+            Opcode::SVC => self.handle_svc(op0),
+            // Prefetch is an advisory hint and has no register or memory result.
+            Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
             // Without PAC enforcement sign/authenticate round-trips; modelled as no-ops.
             Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
-            other => {
-                if self.config.interpreter_fallback {
-                    self.interpret_unimplemented(instr)
-                } else {
-                    Err(MicroliftError::UnsupportedInstruction {
-                        mnemonic: format!("{other:?}"),
-                    })
-                }
+            other => Err(MicroliftError::UnsupportedInstruction {
+                mnemonic: format!("{other:?}"),
+            }),
+        };
+        match result {
+            Err(MicroliftError::UnsupportedInstruction { .. }) if self.config.interpreter_fallback => {
+                self.interpret_unimplemented(instr)
             }
+            other => other,
         }
     }
 
@@ -112,10 +238,10 @@ impl<'a> Lifter64<'a> {
             self.state.gprs[&num]
         };
         let full = self.builder.use_var(var);
-        if ty == types::I32 {
-            self.builder.ins().ireduce(types::I32, full)
-        } else {
+        if ty == types::I64 {
             full
+        } else {
+            self.builder.ins().ireduce(ty, full)
         }
     }
 
@@ -149,17 +275,29 @@ impl<'a> Lifter64<'a> {
                 .builder
                 .ins()
                 .iconst(ty, ((imm as u64) << shift) as i64)),
-            Operand::RegShift(style, amount, _sz, n) => {
-                let base = self.read_reg_val(n, false, ty);
+            Operand::RegShift(style, amount, sz, n) => {
+                // yaxpeax also spells UXTW as LSL, retaining W as the register size.
+                let src_ty = match style {
+                    ShiftStyle::UXTB | ShiftStyle::SXTB => types::I8,
+                    ShiftStyle::UXTH | ShiftStyle::SXTH => types::I16,
+                    _ => size_ty(sz),
+                };
+                let base = self.read_reg_val(n, false, src_ty);
+                let base = if src_ty == ty {
+                    base
+                } else if matches!(style, ShiftStyle::SXTB | ShiftStyle::SXTH | ShiftStyle::SXTW) {
+                    self.builder.ins().sextend(ty, base)
+                } else {
+                    self.builder.ins().uextend(ty, base)
+                };
                 Ok(match style {
-                    ShiftStyle::LSL => self.builder.ins().ishl_imm_u(base, amount as i64),
                     ShiftStyle::LSR => self.builder.ins().ushr_imm_u(base, amount as i64),
                     ShiftStyle::ASR => self.builder.ins().sshr_imm_u(base, amount as i64),
                     ShiftStyle::ROR => self.builder.ins().rotr_imm_u(base, amount as i64),
-                    _ => {
-                        return Err(MicroliftError::UnsupportedInstruction {
-                            mnemonic: format!("shift-{style:?}"),
-                        });
+                    ShiftStyle::LSL
+                    | ShiftStyle::UXTB | ShiftStyle::UXTH | ShiftStyle::UXTW | ShiftStyle::UXTX
+                    | ShiftStyle::SXTB | ShiftStyle::SXTH | ShiftStyle::SXTW | ShiftStyle::SXTX => {
+                        self.builder.ins().ishl_imm_u(base, amount as i64)
                     }
                 })
             }
@@ -267,6 +405,29 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
+    fn handle_carry(&mut self, dst: Operand, lhs: Operand, rhs: Operand, opcode: Opcode) -> crate::Result<()> {
+        let (rd, size, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("carry", dst))?;
+        let ty = size_ty(size);
+        let a = self.read_source(lhs, ty)?;
+        let b = self.read_source(rhs, ty)?;
+        let b = if matches!(opcode, Opcode::SBC | Opcode::SBCS) { self.builder.ins().bnot(b) } else { b };
+        let carry = self.get_flag(Nzcv::C);
+        let carry_wide = self.builder.ins().uextend(ty, carry);
+        let partial = self.builder.ins().iadd(a, b);
+        let result = self.builder.ins().iadd(partial, carry_wide);
+        if matches!(opcode, Opcode::ADCS | Opcode::SBCS) {
+            self.set_nzcv(a, b, result, ty, false);
+            // Adding an all-ones operand with carry wraps back to a.
+            let same = self.builder.ins().icmp(IntCC::Equal, result, a);
+            let wrapped_equal = self.builder.ins().band(same, carry);
+            let wrapped_less = self.get_flag(Nzcv::C);
+            let out = self.builder.ins().bor(wrapped_less, wrapped_equal);
+            self.set_flag(Nzcv::C, out);
+        }
+        self.write_reg_val(rd, false, ty, result);
+        Ok(())
+    }
+
     fn handle_addsub(
         &mut self,
         op0: Operand,
@@ -316,13 +477,14 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    /// `ANDS` (and `TST`): AND that sets NZ and clears C and V.
-    fn handle_ands(&mut self, op0: Operand, op1: Operand, op2: Operand) -> crate::Result<()> {
+    /// Flag-setting logical AND and bit-clear (including TST).
+    fn handle_ands(&mut self, op0: Operand, op1: Operand, op2: Operand, invert: bool) -> crate::Result<()> {
         let (d, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ands", op0))?;
         let ty = size_ty(sz);
         let (n, _, n_sp) = decode_reg(op1).ok_or_else(|| Self::bad_operand("ands", op1))?;
         let a = self.read_reg_val(n, n_sp, ty);
         let b = self.read_source(op2, ty)?;
+        let b = if invert { self.builder.ins().bnot(b) } else { b };
         let result = self.builder.ins().band(a, b);
         self.set_nz(result, ty);
         let zero = self.builder.ins().iconst(types::I8, 0);
@@ -333,6 +495,25 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `CSEL Rd, Rn, Rm, cond`: `Rn` if `cond` holds, else `Rm`.
+    fn handle_cond_compare(&mut self, lhs: Operand, rhs: Operand, nzcv: Operand, cc: Operand, subtract: bool) -> crate::Result<()> {
+        let (_, size, _) = decode_reg(lhs).ok_or_else(|| Self::bad_operand("ccmp", lhs))?;
+        let Operand::Immediate(literal) = nzcv else { return Err(Self::bad_operand("ccmp", nzcv)); };
+        let Operand::ConditionCode(cond) = cc else { return Err(Self::bad_operand("ccmp", cc)); };
+        let ty = size_ty(size);
+        let a = self.read_source(lhs, ty)?;
+        let b = self.read_source(rhs, ty)?;
+        let take = self.eval_condition(cond);
+        let result = if subtract { self.builder.ins().isub(a, b) } else { self.builder.ins().iadd(a, b) };
+        self.set_nzcv(a, b, result, ty, subtract);
+        for (bit, flag) in (0..4).rev().zip(FLAG_ORDER) {
+            let calculated = self.get_flag(flag);
+            let fallback = self.builder.ins().iconst(types::I8, i64::from((literal >> bit) & 1));
+            let selected = self.builder.ins().select(take, calculated, fallback);
+            self.set_flag(flag, selected);
+        }
+        Ok(())
+    }
+
     fn handle_csel(
         &mut self,
         op0: Operand,
@@ -413,20 +594,48 @@ impl<'a> Lifter64<'a> {
         op1: Operand,
         op2: Operand,
         op3: Operand,
-        is_sub: bool,
+        opcode: Opcode,
     ) -> crate::Result<()> {
         let (d, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("madd", op0))?;
         let ty = size_ty(sz);
-        let n = self.read_source(op1, ty)?;
-        let m = self.read_source(op2, ty)?;
+        let mut multiplicand = |op| match opcode {
+            Opcode::SMADDL | Opcode::SMSUBL => {
+                let value = self.read_source(op, types::I32)?;
+                Ok(self.builder.ins().sextend(types::I64, value))
+            }
+            Opcode::UMADDL | Opcode::UMSUBL => {
+                let value = self.read_source(op, types::I32)?;
+                Ok(self.builder.ins().uextend(types::I64, value))
+            }
+            _ => self.read_source(op, ty),
+        };
+        let n = multiplicand(op1)?;
+        let m = multiplicand(op2)?;
         let a = self.read_source(op3, ty)?;
         let prod = self.builder.ins().imul(n, m);
-        let result = if is_sub {
+        let result = if matches!(opcode, Opcode::MSUB | Opcode::SMSUBL | Opcode::UMSUBL) {
             self.builder.ins().isub(a, prod)
         } else {
             self.builder.ins().iadd(a, prod)
         };
         self.write_reg_val(d, false, ty, result);
+        Ok(())
+    }
+
+    fn handle_extr(&mut self, dst: Operand, hi: Operand, lo: Operand, shift: Operand) -> crate::Result<()> {
+        let (rd, size, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("extr", dst))?;
+        let Operand::Immediate(amount) = shift else { return Err(Self::bad_operand("extr", shift)); };
+        let ty = size_ty(size);
+        let low = self.read_source(lo, ty)?;
+        let result = if amount == 0 {
+            low
+        } else {
+            let high = self.read_source(hi, ty)?;
+            let lower = self.builder.ins().ushr_imm_u(low, i64::from(amount));
+            let upper = self.builder.ins().ishl_imm_u(high, i64::from(ty.bits() - amount));
+            self.builder.ins().bor(upper, lower)
+        };
+        self.write_reg_val(rd, false, ty, result);
         Ok(())
     }
 
@@ -504,6 +713,32 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
+    fn handle_bitfield(&mut self, dst: Operand, src: Operand, immr: Operand, imms: Operand, opcode: Opcode) -> crate::Result<()> {
+        let (rd, size, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("bitfield", dst))?;
+        let Operand::Immediate(r) = immr else { return Err(Self::bad_operand("bitfield", immr)); };
+        let Operand::Immediate(s) = imms else { return Err(Self::bad_operand("bitfield", imms)); };
+        let ty = size_ty(size);
+        let bits = ty.bits();
+        let (src_lsb, dst_lsb, count) = if s >= r { (r, 0, s - r + 1) } else { (0, bits - r, s + 1) };
+        let source = self.read_source(src, ty)?;
+        let right = self.builder.ins().ushr_imm_u(source, i64::from(src_lsb));
+        let mask = u64::MAX >> (64 - count);
+        let field = if opcode == Opcode::SBFM {
+            let aligned = self.builder.ins().ishl_imm_u(right, i64::from(bits - count));
+            self.builder.ins().sshr_imm_u(aligned, i64::from(bits - count))
+        } else {
+            self.builder.ins().band_imm_u(right, mask as i64)
+        };
+        let mut result = self.builder.ins().ishl_imm_u(field, i64::from(dst_lsb));
+        if opcode == Opcode::BFM {
+            let old = self.read_reg_val(rd, false, ty);
+            let keep = self.builder.ins().band_imm_u(old, !(mask << dst_lsb) as i64);
+            result = self.builder.ins().bor(keep, result);
+        }
+        self.write_reg_val(rd, false, ty, result);
+        Ok(())
+    }
+
     /// `CLZ`/`RBIT`/`REV Rd, Rn`: count leading zeros, bit-reverse, byte-swap.
     fn handle_bit_unary(
         &mut self,
@@ -515,8 +750,21 @@ impl<'a> Lifter64<'a> {
         let ty = size_ty(sz);
         let a = self.read_source(op1, ty)?;
         let result = match kind {
+            BitUnary::Cls => self.builder.ins().cls(a),
             BitUnary::Clz => self.builder.ins().clz(a),
             BitUnary::Rbit => self.builder.ins().bitrev(a),
+            BitUnary::Rev16 => {
+                let mask = if ty == types::I64 { 0x00ff_00ff_00ff_00ff } else { 0x00ff_00ff };
+                let low = self.builder.ins().band_imm_u(a, mask);
+                let low = self.builder.ins().ishl_imm_u(low, 8);
+                let high = self.builder.ins().ushr_imm_u(a, 8);
+                let high = self.builder.ins().band_imm_u(high, mask);
+                self.builder.ins().bor(low, high)
+            }
+            BitUnary::Rev32 => {
+                let swapped = self.builder.ins().bswap(a);
+                self.builder.ins().rotr_imm_u(swapped, 32)
+            }
             BitUnary::Rev => self.builder.ins().bswap(a),
         };
         self.write_reg_val(d, false, ty, result);
@@ -561,13 +809,16 @@ impl<'a> Lifter64<'a> {
                 // Access uses the original base.
                 Ok((base_val, Some((base, new_base))))
             }
-            Operand::RegRegOffset(base, index, _idx_sz, style, amount) => {
+            Operand::RegRegOffset(base, index, index_size, style, amount) => {
                 let base_val = self.read_addr_base(base);
-                let idx_val = self.read_reg_val(index, false, types::I64);
-                let scaled = match style {
-                    ShiftStyle::LSL => self.builder.ins().ishl_imm_u(idx_val, amount as i64),
-                    _ => idx_val,
+                let idx_val = self.read_reg_val(index, false, size_ty(index_size));
+                let extended = match style {
+                    ShiftStyle::UXTW => self.builder.ins().uextend(types::I64, idx_val),
+                    ShiftStyle::SXTW => self.builder.ins().sextend(types::I64, idx_val),
+                    ShiftStyle::LSL | ShiftStyle::SXTX => idx_val,
+                    _ => return Err(Self::bad_operand("memory", op)),
                 };
+                let scaled = self.builder.ins().ishl_imm_u(extended, amount as i64);
                 let addr = self.builder.ins().iadd(base_val, scaled);
                 Ok((addr, None))
             }
@@ -586,19 +837,30 @@ impl<'a> Lifter64<'a> {
         }
     }
 
-    fn handle_ldr(&mut self, op0: Operand, op1: Operand) -> crate::Result<()> {
+    fn handle_ldr(&mut self, ip: u64, op0: Operand, op1: Operand, mem_ty: Option<Type>, signed: bool) -> crate::Result<()> {
         let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldr", op0))?;
         let ty = size_ty(sz);
-        let (addr, wb) = self.mem_address(op1)?;
-        let val = self.builder.ins().load(ty, self.guest_flags, addr, 0);
+        let (addr, wb) = match op1 {
+            Operand::PCOffset(offset) => (self.runtime_addr(ip.wrapping_add_signed(offset)), None),
+            _ => self.mem_address(op1)?,
+        };
+        let mem_ty = mem_ty.unwrap_or(ty);
+        let val = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
+        let val = if mem_ty == ty {
+            val
+        } else if signed {
+            self.builder.ins().sextend(ty, val)
+        } else {
+            self.builder.ins().uextend(ty, val)
+        };
         self.write_reg_val(t, false, ty, val);
         self.apply_writeback(wb);
         Ok(())
     }
 
-    fn handle_str(&mut self, op0: Operand, op1: Operand) -> crate::Result<()> {
+    fn handle_str(&mut self, op0: Operand, op1: Operand, mem_ty: Option<Type>) -> crate::Result<()> {
         let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("str", op0))?;
-        let ty = size_ty(sz);
+        let ty = mem_ty.unwrap_or(size_ty(sz));
         let val = self.read_reg_val(t, false, ty);
         let (addr, wb) = self.mem_address(op1)?;
         self.builder.ins().store(self.guest_flags, val, addr, 0);
@@ -622,23 +884,28 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `LDP Rt, Rt2, [addr]`: load a pair from consecutive slots, original address; writeback applied once after. See [`Self::handle_stp`].
-    fn handle_ldp(&mut self, op0: Operand, op1: Operand, op2: Operand) -> crate::Result<()> {
+    fn handle_ldp(&mut self, op0: Operand, op1: Operand, op2: Operand, signed_words: bool) -> crate::Result<()> {
         let (t1, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldp", op0))?;
         let (t2, _, _) = decode_reg(op1).ok_or_else(|| Self::bad_operand("ldp", op1))?;
         let ty = size_ty(sz);
-        let elem = ty.bytes() as i32;
+        let mem_ty = if signed_words { types::I32 } else { ty };
         let (addr, wb) = self.mem_address(op2)?;
-        let v1 = self.builder.ins().load(ty, self.guest_flags, addr, 0);
-        let v2 = self.builder.ins().load(ty, self.guest_flags, addr, elem);
+        let v1 = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
+        let v2 = self.builder.ins().load(mem_ty, self.guest_flags, addr, mem_ty.bytes() as i32);
+        let (v1, v2) = if signed_words {
+            (self.builder.ins().sextend(ty, v1), self.builder.ins().sextend(ty, v2))
+        } else {
+            (v1, v2)
+        };
         self.write_reg_val(t1, false, ty, v1);
         self.write_reg_val(t2, false, ty, v2);
         self.apply_writeback(wb);
         Ok(())
     }
 
-    fn handle_b(&mut self, instr: &A64Instr) -> crate::Result<()> {
+    fn handle_b(&mut self, instr: &A64Instr, kind: TransferKind) -> crate::Result<()> {
         let target = self.branch_target(instr)?;
-        let block = self.get_block_with_kind(target, TransferKind::DirectJump);
+        let block = self.get_block_with_kind(target, kind);
         self.builder.ins().jump(block, &[]);
         self.block_terminated = true;
         Ok(())
@@ -647,7 +914,7 @@ impl<'a> Lifter64<'a> {
     fn handle_bcc(&mut self, instr: &A64Instr, cond: u8) -> crate::Result<()> {
         let target = self.branch_target(instr)?;
         let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(instr.ip + 4);
+        let next = self.get_block(self.current_ip);
         let cc = self.eval_condition(cond);
         self.builder.ins().brif(cc, taken, &[], next, &[]);
         self.block_terminated = true;
@@ -668,7 +935,7 @@ impl<'a> Lifter64<'a> {
 
         let target = self.branch_target(instr)?;
         let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(instr.ip + 4);
+        let next = self.get_block(self.current_ip);
         if branch_if_zero {
             self.builder.ins().brif(is_zero, taken, &[], next, &[]);
         } else {
@@ -698,7 +965,7 @@ impl<'a> Lifter64<'a> {
 
         let target = self.branch_target(instr)?;
         let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(instr.ip + 4);
+        let next = self.get_block(self.current_ip);
         if branch_if_zero {
             self.builder.ins().brif(is_zero, taken, &[], next, &[]);
         } else {
@@ -708,7 +975,7 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    /// `BL label`: direct call. Analysis mode emits a `call` to an external callee; execution mode is unimplemented.
+    /// Direct guest call. X30 holds the rebased address after BL.
     fn handle_bl(&mut self, instr: &A64Instr) -> crate::Result<()> {
         if self.config.analysis_mode {
             let target = self.branch_target(instr)?;
@@ -717,9 +984,25 @@ impl<'a> Lifter64<'a> {
             self.block_terminated = false;
             return Ok(());
         }
-        Err(MicroliftError::UnsupportedInstruction {
-            mnemonic: "bl".into(),
-        })
+        let target = self.branch_target(instr)?;
+        // Host bridge and fast-import ABIs are implemented by the x86 frontend.
+        if self.is_import(target) {
+            return Err(MicroliftError::UnsupportedInstruction { mnemonic: "bl-import".into() });
+        }
+        self.get_block(self.current_ip);
+        let ret = self.runtime_current_ip();
+        self.write_reg_val(30, false, types::I64, ret);
+        if self.in_region(target) {
+            return self.handle_b(instr, TransferKind::DirectCall);
+        }
+        let callee = self.runtime_addr(target);
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        self.ctx_store(callee, ctx, Aarch64::imported_function_va_offset());
+        self.sync_to_context(Some(callee), ExitReason::UnknownJump)?;
+        self.write_exit_code(TransferKind::DirectCall as u32);
+        self.emit_static_exit(target, Some(callee), crate::core::link::LinkSiteKind::StaticEdge);
+        self.block_terminated = true;
+        Ok(())
     }
 
     /// `BLR Rn`: sets X30 to the return address and exits with [`ExitReason::IndirectCall`].
@@ -766,28 +1049,29 @@ impl<'a> Lifter64<'a> {
             return Ok(());
         }
 
-        // Target is X30 or an explicit register; runtime-only, so exit like x86 RET.
+        // The target is X30 or an explicit register.
         let target_reg = match op0 {
             Operand::Register(_, n) => n,
             _ => 30,
         };
         let target = self.read_reg_val(target_reg, false, types::I64);
-        self.sync_to_context(Some(target), ExitReason::Return)?;
-        self.write_exit_code(TransferKind::Return as u32);
-        self.emit_host_return();
-        self.block_terminated = true;
+        self.emit_region_dispatch(RegionDispatch::Return, target);
         Ok(())
     }
 
     /// `SVC`: calls the host syscall callback inline ([`crate::core::callback`]); resumes at `current_ip`.
-    fn handle_svc(&mut self) -> crate::Result<()> {
+    fn handle_svc(&mut self, op: Operand) -> crate::Result<()> {
+        let Operand::Imm16(imm) = op else {
+            return Err(Self::bad_operand("svc", op));
+        };
+        self.write_exit_code(u32::from(imm));
         self.emit_syscall_callback(None)
     }
 
     /// Hands an unlifted instruction to the host interpreter inline ([`crate::core::callback`]).
     fn interpret_unimplemented(&mut self, instr: &A64Instr) -> crate::Result<()> {
         let pc = self.runtime_addr(instr.ip);
-        let resume = self.runtime_addr(instr.ip + 4);
+        let resume = self.runtime_addr(self.current_ip);
         self.emit_interpreter_callback(Some(pc), Some(resume), 1)
     }
 
@@ -885,10 +1169,14 @@ enum CsVariant {
 /// Single-source bit-manipulation unary ops.
 #[derive(Clone, Copy)]
 enum BitUnary {
+    /// Count redundant leading sign bits.
+    Cls,
     /// Count leading zeros (CLZ).
     Clz,
     /// Reverse bit order (RBIT).
     Rbit,
+    Rev16,
+    Rev32,
     /// Reverse byte order (REV).
     Rev,
 }

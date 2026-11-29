@@ -431,15 +431,12 @@ fn test_register_value_set_join_merges_registers() {
 }
 
 #[test]
-fn test_register_value_set_join_preserves_unmodified_register() {
+fn test_register_value_set_join_drops_one_sided_register() {
     let mut a = RegisterValueSet::new();
     a.set(Register::RCX, ValueSet::Constant(99));
-    // b doesn't touch RCX
     let b = RegisterValueSet::new();
-    let joined = a.join(&b);
-    // RCX in a is Constant(99); b contributes Top -> join = Top.
-    // a has no entry from b, so only a's entries survive unchanged.
-    assert_eq!(joined.get(Register::RCX), ValueSet::Constant(99));
+    assert_eq!(a.join(&b).get(Register::RCX), ValueSet::Top);
+    assert_eq!(b.join(&a).get(Register::RCX), ValueSet::Top);
 }
 
 // ── Analyzer: basic dataflow ──────────────────────────────────────────────────
@@ -625,6 +622,21 @@ fn test_lea_with_no_base_register_is_top() {
 }
 
 // ── Analyzer: control flow ────────────────────────────────────────────────────
+
+#[test]
+fn test_conditional_assignment_leaves_jump_target_unknown() {
+    let bytes = [
+        0x74, 0x03, // je set_eax
+        0x90, // nop
+        0xEB, 0x05, // jmp join
+        0xB8, 42, 0, 0, 0, // set_eax: mov eax, 42
+        0xFF, 0xE0, // join: jmp rax
+    ];
+    let insts = decode_at(&bytes, 0x1000);
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&insts);
+    assert_eq!(vsa.indirect_targets(insts.last().unwrap()), None);
+}
 
 #[test]
 fn test_conditional_branch_propagates_to_both_successors() {
@@ -1129,4 +1141,202 @@ fn test_merge_widens_value_across_join_point() {
         }
         None => panic!("expected both targets to be resolved, got None"),
     }
+}
+
+#[test]
+fn interval_arithmetic_handles_signed_wrap() {
+    use ValueSet::{Constant, Interval, Top};
+    let high = Interval { min: i64::MAX - 1, max: i64::MAX };
+    assert_eq!(high.abstract_add(&Constant(1)), Top);
+    assert_eq!(Constant(-2).abstract_sub(&high), Top);
+    assert_eq!(high.abstract_add(&Constant(2)), Interval { min: i64::MIN, max: i64::MIN + 1 });
+    let all = Interval { min: i64::MIN, max: i64::MAX };
+    assert_eq!(all.abstract_add(&all), Top);
+}
+
+#[test]
+fn data_after_an_invalid_instruction_is_unreachable() {
+    // 0x60 is an invalid opcode in long mode.
+    let instructions = decode_at(&[0x60, 0xb8, 42, 0, 0, 0, 0xff, 0xe0], 0x1000);
+    assert!(instructions[0].is_invalid());
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&instructions);
+    assert!(instructions.len() > 1);
+    assert!(!vsa.value_sets.contains_key(&instructions[1].ip()));
+}
+
+#[test]
+fn resolved_indirect_transfers_reach_the_target_block() {
+    for transfer in [0xe0, 0xd0] { // jmp rax / call rax
+        let bytes = [
+            0xb8, 0x08, 0x10, 0, 0, // mov eax, 0x1008
+            0xff, transfer, 0xc3,    // transfer; ret (call continuation)
+            0xff, 0xe0,              // jmp rax in the target
+        ];
+        let instructions = decode_at(&bytes, 0x1000);
+        let mut vsa = ValueSetAnalyzer::new();
+        vsa.analyze(&instructions);
+        assert_eq!(vsa.indirect_targets(instructions.last().unwrap()), Some(vec![0x1008]));
+    }
+}
+
+#[test]
+fn a_writable_subrange_overrides_an_immutable_jump_slot_in_either_order() {
+    use microlift::context::MemorySegment;
+    let slot = MemorySegment::new(0x2000, 42u64.to_le_bytes().to_vec(), false);
+    let instructions = decode_at(&[0xff, 0x25, 0xfa, 0x0f, 0, 0], 0x1000);
+    for (at, expected) in [
+        (0x1fff, Some(vec![42])),
+        (0x2000, None),
+        (0x2007, None),
+        (0x2008, Some(vec![42])),
+    ] {
+        let writable = MemorySegment::new(at, vec![0], true);
+        for segments in [
+            vec![slot.clone(), writable.clone()],
+            vec![writable.clone(), slot.clone()],
+        ] {
+            let mut vsa = ValueSetAnalyzer::with_segments(segments);
+            vsa.analyze(&instructions);
+            assert_eq!(vsa.indirect_targets(&instructions[0]), expected);
+        }
+    }
+}
+
+#[test]
+fn a_relocation_inside_a_wider_load_invalidates_its_value() {
+    use microlift::context::MemorySegment;
+    let instructions = decode_at(&[0xff, 0x25, 0xfa, 0x0f, 0, 0], 0x1000); // jmp [0x2000]
+    let mut vsa = ValueSetAnalyzer::with_segments(vec![
+        MemorySegment::new(0x2000, 42u64.to_le_bytes().to_vec(), false),
+    ]).with_relocation_addresses([0x2004].into_iter().collect());
+    vsa.analyze(&instructions);
+    assert_eq!(vsa.indirect_targets(&instructions[0]), None);
+}
+
+#[test]
+fn high_half_targets_sort_after_low_addresses() {
+    assert_eq!(make_multiple(&[-1, 0, i64::MIN, 7]).targets(), [0, 7, 1 << 63, u64::MAX]);
+}
+
+#[test]
+fn additional_reanalysis_replaces_register_facts() {
+    let mut vsa = ValueSetAnalyzer::new();
+    for value in [1, 2] {
+        let instructions = decode_at(&[0xb8, value, 0, 0, 0, 0xff, 0xe0], 0x1000);
+        vsa.analyze(&instructions);
+        assert_eq!(vsa.indirect_jump_targets(&instructions[1]), Some(vec![u64::from(value)]));
+    }
+}
+
+#[test]
+fn additional_external_successors_have_no_instruction_state() {
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&decode_at(&[0xeb, 0x10], 0x1000));
+    assert!(!vsa.value_sets.contains_key(&0x1012));
+}
+
+fn dispatch_after(code: &[u8]) -> Option<Vec<u64>> {
+    let mut bytes = code.to_vec();
+    bytes.extend([0xff, 0xe0]); // jmp rax
+    microlift::vsa::resolved_indirect_targets(&bytes, 0x1000, &[])
+        .jumps.remove(&(0x1000 + code.len() as u64))
+}
+
+#[test]
+fn series_dispatch_after_swapping_register_halves() {
+    assert_eq!(dispatch_after(&[0xb8, 0xcd, 0xab, 0, 0, 0x86, 0xc4]), Some(vec![0xcdab]));
+}
+
+#[test]
+fn series_dispatch_after_conditional_pointer_selection() {
+    assert_eq!(dispatch_after(&[0xb8, 1, 0, 0, 0, 0xbb, 2, 0, 0, 0, 0x0f, 0x44, 0xc3]), Some(vec![1, 2]));
+}
+
+#[test]
+fn series_dispatch_after_incrementing_a_low_word() {
+    assert_eq!(dispatch_after(&[0xb8, 0xff, 0xff, 1, 0, 0x66, 0xff, 0xc0]), Some(vec![0x10000]));
+}
+
+#[test]
+fn series_dispatch_after_negating_a_relative_offset() {
+    assert_eq!(dispatch_after(&[0xb8, 0xfc, 0xff, 0xff, 0xff, 0xf7, 0xd8]), Some(vec![4]));
+}
+
+#[test]
+fn series_dispatch_after_arithmetic_shift_of_word() {
+    assert_eq!(dispatch_after(&[0xb8, 0, 0x80, 0x12, 0, 0x66, 0xc1, 0xf8, 3]), Some(vec![0x12f000]));
+}
+
+#[test]
+fn series_dispatch_after_rotating_pointer_bytes() {
+    assert_eq!(dispatch_after(&[0xb8, 0x12, 0x34, 0x56, 0x78, 0xc1, 0xc8, 8]), Some(vec![0x12785634]));
+}
+
+#[test]
+fn series_dispatch_after_converting_big_endian_address() {
+    assert_eq!(dispatch_after(&[0xb8, 0, 0, 0x10, 0, 0x0f, 0xc8]), Some(vec![0x1000]));
+}
+
+#[test]
+fn series_dispatch_after_multiplying_a_table_index() {
+    assert_eq!(dispatch_after(&[0xbb, 0x10, 0, 0, 0, 0x6b, 0xc3, 7]), Some(vec![0x70]));
+}
+
+#[test]
+fn series_dispatch_after_sign_extending_accumulator() {
+    assert_eq!(dispatch_after(&[0xb8, 0xf0, 0xff, 0xff, 0xff, 0x48, 0x98]), Some(vec![u64::MAX - 15]));
+}
+
+#[test]
+fn series_dispatch_after_setting_the_low_offset_bit() {
+    assert_eq!(dispatch_after(&[0xb8, 0, 0x30, 0, 0, 0x0f, 0x95, 0xc0]), Some(vec![0x3000, 0x3001]));
+}
+
+#[test]
+fn series_dispatch_after_adjusting_the_stack() {
+    assert_eq!(dispatch_after(&[0xbc, 0x20, 0x10, 0, 0, 0x53, 0x48, 0x89, 0xe0]), Some(vec![0x1018]));
+}
+
+#[test]
+fn series_indirect_target_uses_decoded_register_width() {
+    let bytes = [0xb8, 0x34, 0x12, 0, 0, 0xff, 0xe0]; // mov eax, 0x1234; jmp eax
+    let instructions: Vec<_> = Decoder::with_ip(32, &bytes, 0x1000, DecoderOptions::NONE)
+        .into_iter().collect();
+    let mut analyzer = ValueSetAnalyzer::new();
+    analyzer.analyze(&instructions);
+    assert_eq!(analyzer.indirect_targets(&instructions[1]), Some(vec![0x1234]));
+}
+
+#[test]
+fn series_resolver_decodes_actual_branch_entries_after_inline_data() {
+    // Jump over the first byte of a MOVABS-looking data word and then dispatch.
+    let code = [0xeb, 1, 0xb8, 0xb8, 0x34, 0x12, 0, 0];
+    assert_eq!(dispatch_after(&code), Some(vec![0x1234]));
+}
+
+#[test]
+fn series_dispatch_from_stack_after_leaving_a_known_frame() {
+    // mov ebp, 0x1230; leave; mov rax, rsp
+    assert_eq!(dispatch_after(&[0xbd, 0x30, 0x12, 0, 0, 0xc9, 0x48, 0x89, 0xe0]),
+               Some(vec![0x1238]));
+}
+
+#[test]
+fn series_lea_preserves_two_scaled_index_destinations() {
+    // Either 1 or 2 reaches ECX; LEA EAX,[RCX*4+0x1000] scales both possibilities.
+    let code = [0xb9, 1, 0, 0, 0, 0x74, 5, 0xb9, 2, 0, 0, 0,
+                0x8d, 0x04, 0x8d, 0, 0x10, 0, 0];
+    assert_eq!(dispatch_after(&code), Some(vec![0x1004, 0x1008]));
+}
+
+#[test]
+fn series_indirect_jump_reads_every_possible_readonly_table_slot() {
+    // mov ecx, 0; je +5; mov ecx, 1; jmp [rcx*8+0x2000]
+    let code = [0xb9, 0, 0, 0, 0, 0x74, 5, 0xb9, 1, 0, 0, 0, 0xff, 0x24, 0xcd, 0, 0x20, 0, 0];
+    let table = [0x3000u64.to_le_bytes(), 0x4000u64.to_le_bytes()].concat();
+    let resolve = |data| microlift::vsa::resolved_indirect_targets(&code, 0x1000,
+        &[MemorySegment::new(0x2000, data, false)]).jumps.remove(&0x100c);
+    assert_eq!(resolve(table.clone()), Some(vec![0x3000, 0x4000]));
+    assert_eq!(resolve(table[..8].to_vec()), None);
 }
