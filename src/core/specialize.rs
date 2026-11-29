@@ -138,10 +138,7 @@ impl Specialization {
     }
 
     pub fn for_target(target: SpecTarget) -> Self {
-        Specialization {
-            target,
-            enabled: u32::MAX,
-        }
+        Specialization { target, enabled: 0 }.only(Spec::ALL)
     }
 
     pub fn for_triple(triple: &Triple) -> Self {

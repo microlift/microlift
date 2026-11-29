@@ -49,7 +49,7 @@ impl Optimizations {
     }
 
     pub fn all() -> Self {
-        Optimizations { enabled: u32::MAX }
+        Self::none().only(Optimization::ALL)
     }
 
     pub fn with(mut self, opt: Optimization) -> Self {

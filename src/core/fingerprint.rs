@@ -208,4 +208,15 @@ mod tests {
         hasher.write(b"a");
         assert_eq!(hasher.finish(), 0xaf63_dc4c_8601_ec8c);
     }
+    #[test]
+    fn extra_equivalent_pass_selections_reuse_the_same_image_fingerprint() {
+        use crate::core::optimize::{Optimization, Optimizations};
+        let all = LifterConfig { optimizations: Optimizations::all(), ..Default::default() };
+        let explicit = LifterConfig {
+            optimizations: Optimizations::none().only(Optimization::ALL),
+            ..Default::default()
+        };
+        assert_eq!(all.codegen_fingerprint(), explicit.codegen_fingerprint());
+    }
+
 }
