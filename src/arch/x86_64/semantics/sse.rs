@@ -2926,15 +2926,43 @@ impl<'a> Lifter<'a> {
         let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0);
         let bits = self.builder.ins().bitcast(types::I32, MemFlagsData::new(), r);
         let bits = self.directed_float_bits(bits, rc, neg, large, small);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 1 << 5);
+
+        // Test tininess after rounding to 24 bits with an unrestricted exponent.
+        // Immediately below 2^-126, that format has a spacing of 2^-150.
+        let min = f64::from(f32::MIN_POSITIVE);
+        let nearest_edge = self.builder.ins().f64const(min - 2f64.powi(-151));
+        let away_edge = self.builder.ins().f64const(min - 2f64.powi(-150));
+        let min = self.builder.ins().f64const(min);
+        let near_tiny = self.builder.ins().fcmp(FloatCC::LessThan, magnitude, nearest_edge);
+        let away_tiny = self.builder.ins().fcmp(FloatCC::LessThanOrEqual, magnitude, away_edge);
+        let toward_tiny = self.builder.ins().fcmp(FloatCC::LessThan, magnitude, min);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let away = self.builder.ins().select(neg, down, up);
+        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let tiny = self.builder.ins().select(away, away_tiny, toward_tiny);
+        let tiny = self.builder.ins().select(nearest, near_tiny, tiny);
+        let zero = self.builder.ins().f64const(0.0);
+        let nonzero = self.builder.ins().fcmp(FloatCC::GreaterThan, magnitude, zero);
+        let tiny = self.builder.ins().band(tiny, nonzero);
+        let underflow = self.builder.ins().band(tiny, inexact);
+        self.mxcsr_raise(underflow, 1 << 4);
+
+        // A directed overflow can return the largest finite number.
+        let limit = self.builder.ins().f64const(2f64.powi(128));
+        let exceeds = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, limit);
         let abs = self.builder.ins().band_imm_u(bits, 0x7fff_ffff);
-        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, abs, 0);
-        let tiny = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, abs, 1 << 23);
-        let subnormal = self.builder.ins().band(tiny, nonzero);
+        let infinite = self.builder.ins().icmp_imm_u(IntCC::Equal, abs, 0x7f80_0000);
+        let overflow = self.builder.ins().bor(exceeds, infinite);
+        let overflow = self.builder.ins().band(inexact, overflow);
+        self.mxcsr_raise(overflow, 1 << 3);
         let mxcsr = self.mxcsr_value();
         let flush_mask = (1 << 15) | (1 << 11);
         let mode = self.builder.ins().band_imm_u(mxcsr, flush_mask);
         let flush = self.builder.ins().icmp_imm_s(IntCC::Equal, mode, flush_mask);
-        let flush = self.builder.ins().band(flush, subnormal);
+        let flush = self.builder.ins().band(flush, tiny);
         self.mxcsr_raise(flush, 0x30); // Underflow and precision, even for an exact subnormal.
         let sign = self.builder.ins().band_imm_u(bits, 1 << 31);
         self.builder.ins().select(flush, sign, bits)

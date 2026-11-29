@@ -726,3 +726,45 @@ fn float_to_integer_accumulates_invalid_and_precision_from_individual_lanes() {
         assert_eq!(out.mxcsr & 63, 0x21);
     }
 }
+
+#[test]
+fn narrowing_reports_inexact_underflow_and_overflow_across_rounding_boundaries() {
+    let min = f64::from(f32::MIN_POSITIVE);
+    for (x, rc, ftz, want, status) in [
+        (1.0 + 2f64.powi(-26), 0, false, 1f32.to_bits(), 0x20),
+        (min - 2f64.powi(-151), 0, true, 1 << 23, 0x20),
+        (min - 3.0 * 2f64.powi(-152), 0, false, 1 << 23, 0x30),
+        (min - 3.0 * 2f64.powi(-152), 0, true, 0, 0x30),
+        (-min + 2f64.powi(-150), 1, true, 1 << 31, 0x30),
+        (min - 2f64.powi(-151), 2, true, 1 << 23, 0x20),
+        (min - 2f64.powi(-151), 3, true, 0, 0x30),
+        (2f64.powi(-151), 0, false, 0, 0x30),
+        (2f64.powi(128), 3, false, f32::MAX.to_bits(), 0x28),
+        (
+            f64::from(f32::MAX) + 2f64.powi(102),
+            2,
+            false,
+            f32::INFINITY.to_bits(),
+            0x28,
+        ),
+        (
+            f64::from(f32::MAX) + 2f64.powi(102),
+            3,
+            false,
+            f32::MAX.to_bits(),
+            0x20,
+        ),
+        (f64::INFINITY, 0, false, f32::INFINITY.to_bits(), 0),
+        (-0.0, 0, true, 1 << 31, 0),
+    ] {
+        let mut ctx = RegisterContext::default();
+        ctx.mxcsr |= rc << 13 | u32::from(ftz) << 15;
+        ctx.xmm.0[1][0] = x.to_bits();
+        let out = sse_result(&[0xf2, 0x0f, 0x5a, 0xc1, 0xc3], ctx, false);
+        assert_eq!(
+            (out.xmm.0[0][0], out.mxcsr & 63),
+            (u64::from(want), status),
+            "x={x:e}, rc={rc}, ftz={ftz}"
+        );
+    }
+}
