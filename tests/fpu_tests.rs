@@ -1383,3 +1383,26 @@ fn unary_operations_cannot_read_old_data_from_an_empty_register() {
         }
     }
 }
+
+#[test]
+fn paired_trigonometric_stack_faults_take_precedence_over_range_reduction() {
+    for op in [0xfb, 0xf2] {
+        for (tag, overflow) in [(0, false), (0x80, false), (0x81, true)] {
+            for masked in [false, true] {
+                let mut ctx = stack_context(tag, masked);
+                ctx.fpr[0] = [1 << 63, 0x4040];
+                let out = run_test(&[0xd9, op, 0xc3], ctx);
+                assert_eq!(out.fpu_sw & 0x641, if overflow { 0x241 } else { 0x41 });
+                if masked {
+                    assert_eq!(out.fpu_top, 7);
+                    assert_eq!(out.fpu_tag, 0x81);
+                    assert_eq!(out.fpr[0], INDEFINITE);
+                    assert_eq!(out.fpr[7], INDEFINITE);
+                } else {
+                    assert_eq!(out.fpu_top, 0);
+                    assert_eq!(out.fpr, ctx.fpr);
+                }
+            }
+        }
+    }
+}

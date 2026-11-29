@@ -1024,7 +1024,6 @@ impl<'a> Lifter<'a> {
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         self.fpu_trig_push_pair(out_of_range, (m, se), (sm, sse), (cm, cse));
-        self.fpu_trig_store_c2(out_of_range);
         Ok(())
     }
 
@@ -1045,7 +1044,6 @@ impl<'a> Lifter<'a> {
         let upper_m = self.builder.ins().select(invalid, sm, one_m);
         let upper_se = self.builder.ins().select(invalid, sse, one_se);
         self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (upper_m, upper_se));
-        self.fpu_trig_store_c2(out_of_range);
         Ok(())
     }
 
@@ -1055,6 +1053,23 @@ impl<'a> Lifter<'a> {
         let top = self.fpu_load_top();
         let dec = self.builder.ins().iadd_imm_s(top, -1);
         let dec = self.builder.ins().band_imm_u(dec, 7);
+        let empty = self.fpu_empty(0);
+        let free = self.fpu_empty(7);
+        let overflow = self.builder.ins().bor(empty, free);
+        let overflow = self.builder.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
+        let fault = self.builder.ins().bor(empty, overflow);
+        let out_of_range = self.builder.ins().band_not(out_of_range, fault);
+        self.fpu_trig_store_c2(out_of_range);
+        let blocked = self.fpu_exception(fault, 0x41);
+        let ctx = self.fpu_ctx_ptr();
+        let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, off);
+        let high = self.builder.ins().bor_imm_u(sw, SW_C1);
+        let sw = self.builder.ins().select(overflow, high, sw);
+        self.ctx_store(sw, ctx, off);
+        let done = self.fpu_begin_result(blocked);
+        let lower = self.fpu_indefinite_if(fault, lower);
+        let upper = self.fpu_indefinite_if(fault, upper);
         let new_top = self.builder.ins().select(out_of_range, top, dec);
 
         let lo_m = self.builder.ins().select(out_of_range, orig.0, lower.0);
@@ -1066,7 +1081,9 @@ impl<'a> Lifter<'a> {
         self.fpu_write_phys_raw(top, lo_m, lo_se);
         self.fpu_write_phys_raw(new_top, up_m, up_se);
         self.fpu_store_top(new_top);
+        self.fpu_set_tag_phys(top, true);
         self.fpu_set_tag_phys(new_top, true);
+        self.fpu_end_result(done);
     }
 
     /// The ordered/equal/unordered predicates for `a <=> b` over raw 80-bit pairs; exact.
