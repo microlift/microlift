@@ -1295,3 +1295,20 @@ fn tiny_inexact_products_raise_underflow_even_if_the_result_rounds_to_zero() {
         }
     }
 }
+
+#[test]
+fn saturated_products_and_quotients_retain_the_overflow_flag() {
+    for v in [false, true] {
+        for (op, b) in [(0x59, 2f64), (0x5e, 0.5)] {
+            let out = numeric_result(
+                &[0xf2, 0x0f, op, 0xc1],
+                [f64::MAX.to_bits(), 0],
+                [b.to_bits(), 0],
+                0x7f80,
+                v,
+            );
+            assert_eq!(out.mxcsr & 63, 0x28);
+            assert_eq!(out.xmm.0[0][0], f64::MAX.to_bits());
+        }
+    }
+}

@@ -41,6 +41,17 @@ pub(super) fn fp_sqrt_x86(nan: GeneratedNan, b: &mut FunctionBuilder, x: Value) 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum FpOp { Add, Sub, Mul, Div }
 
+/// Comparisons of an exact product or quotient with the nearest result and
+/// with the unbounded-exponent overflow and tininess limits.
+struct MulDivBounds {
+    large: Value,
+    small: Value,
+    beyond: Value,
+    near_tiny: Value,
+    away_tiny: Value,
+    toward_tiny: Value,
+}
+
 /// Replace each subnormal with a zero carrying its sign bit.
 pub(super) fn flush_subnormal(b: &mut FunctionBuilder, value: Value) -> Value {
     let ty = b.func.dfg.value_type(value);
@@ -1449,11 +1460,10 @@ impl<'a> Lifter<'a> {
 
     /// Decompose |x| as mantissa * 2^(exponent - bias - fraction bits).
     /// Normalize subnormals so comparisons need at most 106 significand bits.
-    fn fp_parts(&mut self, x: Value, p: i64) -> (Value, Value) {
-        let ty = self.builder.func.dfg.value_type(x).as_int();
+    fn fp_double_parts(&mut self, x: Value) -> (Value, Value) {
+        let p = 52;
         let abs = self.builder.ins().fabs(x);
-        let bits = self.builder.ins().bitcast(ty, MemFlagsData::new(), abs);
-        let bits = if ty == types::I32 { self.builder.ins().uextend(types::I64, bits) } else { bits };
+        let bits = self.builder.ins().bitcast(types::I64, MemFlagsData::new(), abs);
         let raw_exp = self.builder.ins().ushr_imm_u(bits, p);
         let sub = self.builder.ins().icmp_imm_s(IntCC::Equal, raw_exp, 0);
         let frac = self.builder.ins().band_imm_u(bits, (1i64 << p) - 1);
@@ -1482,13 +1492,40 @@ impl<'a> Lifter<'a> {
         packed
     }
 
-    fn fp_muldiv_lane(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
-        let single = self.builder.func.dfg.value_type(r) == types::F32;
-        let (p, bias) = if single { (23, 127) } else { (52, 1023) };
-        let (am, ae) = self.fp_parts(a, p);
-        let (bm, be) = self.fp_parts(b, p);
-        let (rm, re) = self.fp_parts(r, p);
-        let extend = |s: &mut Self, x| if single { x } else { s.builder.ins().uextend(types::I128, x) };
+    // Binary64 represents every product of two binary32 values exactly, including
+    // thresholds times a divisor. Compare num / den without a rounded division.
+    fn fp_muldiv_single_bounds(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> MulDivBounds {
+        let magnitude = |s: &mut Self, x| {
+            let abs = s.builder.ins().fabs(x);
+            s.builder.ins().fpromote(types::F64, abs)
+        };
+        let a = magnitude(self, a);
+        let b = magnitude(self, b);
+        let rounded = magnitude(self, r);
+        let num = if op == FpOp::Mul { self.builder.ins().fmul(a, b) } else { a };
+        let scaled = |s: &mut Self, x| if op == FpOp::Div { s.builder.ins().fmul(x, b) } else { x };
+        let rounded = scaled(self, rounded);
+        let large = self.builder.ins().fcmp(FloatCC::GreaterThan, rounded, num);
+        let small = self.builder.ins().fcmp(FloatCC::LessThan, rounded, num);
+        let compare = |s: &mut Self, cc, limit| {
+            let limit = s.builder.ins().f64const(limit);
+            let bound = scaled(s, limit);
+            s.builder.ins().fcmp(cc, num, bound)
+        };
+        let normal = f64::from(f32::MIN_POSITIVE);
+        let beyond = compare(self, FloatCC::GreaterThanOrEqual, 2f64.powi(128));
+        let near = compare(self, FloatCC::LessThan, normal - 2f64.powi(-151));
+        let away = compare(self, FloatCC::LessThanOrEqual, normal - 2f64.powi(-150));
+        let toward = compare(self, FloatCC::LessThan, normal);
+        MulDivBounds { large, small, beyond, near_tiny: near, away_tiny: away, toward_tiny: toward }
+    }
+
+    fn fp_muldiv_double_bounds(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> MulDivBounds {
+        let (p, bias) = (52, 1023);
+        let (am, ae) = self.fp_double_parts(a);
+        let (bm, be) = self.fp_double_parts(b);
+        let (rm, re) = self.fp_double_parts(r);
+        let extend = |s: &mut Self, x| s.builder.ins().uextend(types::I128, x);
         let am = extend(self, am);
         let bm = extend(self, bm);
         let rm = extend(self, rm);
@@ -1545,18 +1582,7 @@ impl<'a> Lifter<'a> {
         let ordinary = self.builder.ins().band(ordinary_a, ordinary_b);
         let large = self.builder.ins().band(large, ordinary);
         let small = self.builder.ins().band(small, ordinary);
-        let inexact = self.builder.ins().bor(large, small);
-        self.mxcsr_raise(inexact, 0x20);
-        let rc = self.mxcsr_rc();
-        let directed = self.fp_round_magnitude(r, large, small, rc);
-        // At exponent zero the unbounded rounded significand may carry into
-        // the smallest normal binade. Rounding away carries one ulp earlier.
-        let neg = self.builder.ins().bitcast(ft.as_int(), MemFlagsData::new(), r);
-        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, neg, 0);
-        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
-        let away = self.builder.ins().select(neg, down, up);
-        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let beyond = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, exp, 2 * bias);
         let ulps = self.builder.ins().ishl_imm_u(one, p + 1);
         let max = self.builder.ins().isub(ulps, one);
         let cut = self.builder.ins().imul(den, max);
@@ -1565,13 +1591,45 @@ impl<'a> Lifter<'a> {
         let near_cut = self.builder.ins().iadd(near_cut, den);
         let twice = self.builder.ins().ishl_imm_u(num, 1);
         let near_tiny = self.builder.ins().icmp(IntCC::UnsignedLessThan, twice, near_cut);
-        let toward = self.builder.ins().iconst(types::I8, 1);
-        let edge = self.builder.ins().select(away, away_tiny, toward);
-        let edge = self.builder.ins().select(nearest, near_tiny, edge);
-        let at_boundary = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+        let edge = self.builder.ins().icmp_imm_s(IntCC::Equal, exp, 0);
         let below = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 0);
-        let tiny = self.builder.ins().band(at_boundary, edge);
-        let tiny = self.builder.ins().bor(below, tiny);
+        let at_edge = |s: &mut Self, boundary| {
+            let tiny = s.builder.ins().band(edge, boundary);
+            s.builder.ins().bor(below, tiny)
+        };
+        let near = at_edge(self, near_tiny);
+        let away = at_edge(self, away_tiny);
+        let toward = self.builder.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, exp, 0);
+        MulDivBounds { large, small, beyond, near_tiny: near, away_tiny: away, toward_tiny: toward }
+    }
+
+    fn fp_muldiv_lane(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
+        let ft = self.builder.func.dfg.value_type(r);
+        let MulDivBounds { large, small, beyond, near_tiny, away_tiny, toward_tiny } = if ft == types::F32 {
+            self.fp_muldiv_single_bounds(op, a, b, r)
+        } else {
+            self.fp_muldiv_double_bounds(op, a, b, r)
+        };
+        let inf = self.fp_constant(ft, f64::INFINITY);
+        let inexact = self.builder.ins().bor(large, small);
+        self.mxcsr_raise(inexact, 0x20);
+        let rc = self.mxcsr_rc();
+        let directed = self.fp_round_magnitude(r, large, small, rc);
+        let abs_directed = self.builder.ins().fabs(directed);
+        let rounded_inf = self.builder.ins().fcmp(FloatCC::Equal, abs_directed, inf);
+        let overflow = self.builder.ins().bor(beyond, rounded_inf);
+        let overflow = self.builder.ins().band(inexact, overflow);
+        self.mxcsr_raise(overflow, 8);
+        // At exponent zero the unbounded rounded significand may carry into
+        // the smallest normal binade. Rounding away carries one ulp earlier.
+        let neg = self.builder.ins().bitcast(ft.as_int(), MemFlagsData::new(), r);
+        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, neg, 0);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let away = self.builder.ins().select(neg, down, up);
+        let nearest = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+        let directed_tiny = self.builder.ins().select(away, away_tiny, toward_tiny);
+        let tiny = self.builder.ins().select(nearest, near_tiny, directed_tiny);
         let underflow = self.builder.ins().band(inexact, tiny);
         self.mxcsr_raise(underflow, 0x10);
         let mxcsr = self.mxcsr_value();
