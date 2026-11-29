@@ -286,9 +286,24 @@ impl<'a> LiftTest<'a> {
     /// unlike [`compile`](Self::compile), no guest stack is owned.
     #[cfg(feature = "runtime")]
     pub fn translation(self) -> Result<crate::runtime::Translation, TestError> {
-        let image_base = self.image_base;
-        let code =
+        let image_base = if self.init.image_base == 0 {
+            self.image_base
+        } else {
+            self.init.image_base
+        };
+        let slide = match self.config.address_mode {
+            AddressMode::Direct => 0,
+            AddressMode::Relocated => self.config.guest_slide,
+            AddressMode::ImageBaseRelative => image_base.wrapping_sub(self.ip),
+        };
+        let mut code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
+        for pc in &mut code.resume_points {
+            *pc = pc.wrapping_add(slide);
+        }
+        for site in &mut code.link_sites {
+            site.target = site.target.wrapping_add(slide);
+        }
         let flags = self.opt.flags_for(code.entry_thunk.is_some());
         let backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
         crate::runtime::Translation::compile_with(code, image_base, backend)

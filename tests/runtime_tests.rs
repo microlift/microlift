@@ -437,3 +437,28 @@ fn an_owned_translation_accepts_resume_points_in_any_order() {
     assert!(translation.covers(0x1000));
     assert_eq!(translation.resume_points, [0x1000, 0x2000]);
 }
+
+#[test]
+fn harness_translations_publish_points_and_link_sites_in_runtime_coordinates() {
+    for (mode, slide) in [
+        (AddressMode::Direct, 0),
+        (AddressMode::ImageBaseRelative, 0x8000),
+        (AddressMode::Relocated, 0x9000),
+    ] {
+        let t = LiftTest::new(&[0xe9, 0xfb, 0x0f, 0, 0])
+            .address_mode(mode)
+            .image_base(0xdead)
+            .reg(|ctx| ctx.image_base = DEFAULT_LIFT_BASE + 0x8000)
+            .with_config(|cfg| {
+                cfg.guest_slide = 0x9000;
+                cfg.block_link = Some(link_config());
+                cfg.link_cells = true;
+            })
+            .translation()
+            .unwrap();
+        assert_eq!(t.resume_points, [DEFAULT_LIFT_BASE + slide]);
+        assert_eq!(t.link_sites[0].target, CALLEE + slide);
+        assert_eq!(t.covered, [DEFAULT_LIFT_BASE..DEFAULT_LIFT_BASE + 5]);
+        assert_eq!(t.image_base, DEFAULT_LIFT_BASE + 0x8000);
+    }
+}
