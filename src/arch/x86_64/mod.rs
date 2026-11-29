@@ -111,7 +111,8 @@ impl GuestArch for X86_64 {
                 .get(reg.index as usize)
                 .and_then(|r| state.gprs.get(r))
                 .copied(),
-            RegClass::Vector => state.xmms_vec.get(&(reg.index as u8)).copied(),
+            RegClass::Vector if reg.index < 16 => state.xmms_vec.get(&(reg.index as u8)).copied(),
+            RegClass::Vector => None,
         }
     }
 
