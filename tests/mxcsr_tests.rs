@@ -981,3 +981,15 @@ fn width_conversions_raise_invalid_only_for_signaling_nan_operands() {
         }
     }
 }
+
+#[test]
+fn width_conversions_report_denormal_sources_with_daz_disabled() {
+    for v in [false, true] {
+        for prefix in [0xf2, 0xf3] {
+            for (csr, expect) in [(0x1f80, 2), (0x1fc0, 0)] {
+                let out = numeric_result(&[prefix, 0x0f, 0x5a, 0xc1], [0; 2], [1, 0], csr, v);
+                assert_eq!(out.mxcsr & 2, expect);
+            }
+        }
+    }
+}

@@ -3030,8 +3030,9 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), bits);
         let x = self.fp_operand(x);
-        let (signaling, _) = self.fp_classes(x);
+        let (signaling, denormal) = self.fp_classes(x);
         self.mxcsr_raise(signaling, 1);
+        self.mxcsr_raise(denormal, 2);
         let r = self.builder.ins().fdemote(types::F32, x);
         let rounded = self.builder.ins().fpromote(types::F64, r);
         let rounded = self.builder.ins().fabs(rounded);
@@ -3090,8 +3091,9 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), bits);
         let x = self.fp_operand(x);
-        let (signaling, _) = self.fp_classes(x);
+        let (signaling, denormal) = self.fp_classes(x);
         self.mxcsr_raise(signaling, 1);
+        self.mxcsr_raise(denormal, 2);
         let r = self.builder.ins().fpromote(types::F64, x);
         self.builder
             .ins()
@@ -3165,8 +3167,9 @@ impl<'a> Lifter<'a> {
             // Only the low two singles participate, even for a register source.
             for i in 0..2 {
                 let lane = self.builder.ins().extractlane(x, i);
-                let (signaling, _) = self.fp_classes(lane);
+                let (signaling, denormal) = self.fp_classes(lane);
                 self.mxcsr_raise(signaling, 1);
+                self.mxcsr_raise(denormal, 2);
             }
             let f = self.builder.ins().fvpromote_low(x);
             let r = self.vec_bitcast(f, types::I64X2);
