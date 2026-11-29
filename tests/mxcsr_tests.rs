@@ -834,3 +834,38 @@ fn daz_minmax_returns_the_source_signed_zero_after_a_tie() {
         }
     }
 }
+
+#[test]
+fn square_root_of_a_negative_daz_input_is_negative_zero() {
+    let code = [
+        0x66, 0x0f, 0x51, 0xc1, // sqrtpd xmm0,xmm1
+        0xf3, 0x0f, 0x51, 0xd3, // sqrtss xmm2,xmm3
+        0xc3,
+    ];
+    for v in [false, true] {
+        for daz in [false, true] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= u32::from(daz) << 6;
+            ctx.xmm.0[1] = [1, (1u64 << 63) | 1];
+            ctx.xmm.0[2] = [0x1234567800000000, 42];
+            ctx.xmm.0[3][0] = 0x80000001;
+            let out = sse_result(&code, ctx, v);
+            let positive = if daz {
+                0
+            } else {
+                f64::from_bits(1).sqrt().to_bits()
+            };
+            assert_eq!(
+                out.xmm.0[0],
+                [positive, if daz { 1 << 63 } else { 0xfff8000000000000 }]
+            );
+            assert_eq!(
+                out.xmm.0[2],
+                [
+                    0x1234567800000000 | if daz { 0x80000000 } else { 0xffc00000 },
+                    42
+                ]
+            );
+        }
+    }
+}

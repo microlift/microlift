@@ -2577,6 +2577,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
+        let x = self.fp_operand(x);
         let nan = self.generated_nan();
         let r = fp_sqrt_x86(nan, &mut self.builder, x);
         let bits = self
@@ -2596,6 +2597,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
+        let x = self.fp_operand(x);
         let nan = self.generated_nan();
         let r = fp_sqrt_x86(nan, &mut self.builder, x);
         let bits = self
@@ -2616,7 +2618,11 @@ impl<'a> Lifter<'a> {
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
         // Unary op as a binary one ignoring its second argument.
         let nan = self.generated_nan();
-        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| fp_sqrt_x86(nan, b, x);
+        let daz = self.mxcsr_daz();
+        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| {
+            let x = fp_input(b, daz, x);
+            fp_sqrt_x86(nan, b, x)
+        };
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &sqrt);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &sqrt);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2633,7 +2639,11 @@ impl<'a> Lifter<'a> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
         let nan = self.generated_nan();
-        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| fp_sqrt_x86(nan, b, x);
+        let daz = self.mxcsr_daz();
+        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| {
+            let x = fp_input(b, daz, x);
+            fp_sqrt_x86(nan, b, x)
+        };
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &sqrt);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &sqrt);
         self.set_xmm_lo(dst_idx, res_lo);
