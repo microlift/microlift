@@ -1,0 +1,21 @@
+use cranelift_codegen::ir::{Endianness, Function};
+use microlift::arch::aarch64::Aarch64;
+use microlift::core::{LifterConfig, alias::GUEST_MEMORY_ID, lift_to_function};
+
+fn access_endianness(function: &Function, region_id: u32) -> Vec<Endianness> {
+    function.layout.blocks().flat_map(|block| function.layout.block_insts(block))
+        .filter_map(|inst| {
+            let flags = function.dfg.insts[inst].memflags_data(&function.dfg)?;
+            let region = &function.dfg.alias_regions[flags.alias_region()?];
+            (region.user_id == region_id).then(|| flags.endianness(Endianness::Big))
+        })
+        .collect()
+}
+
+#[test]
+fn guest_loads_and_stores_keep_guest_byte_order_on_a_big_endian_target() {
+    let bytes: Vec<_> = [0xf940_0020u32, 0xf900_0420, 0xd65f_03c0]
+        .into_iter().flat_map(u32::to_le_bytes).collect();
+    let func = lift_to_function::<Aarch64>(&bytes, 0x1000, LifterConfig::default()).unwrap();
+    assert_eq!(access_endianness(&func, GUEST_MEMORY_ID), [Endianness::Little; 2]);
+}

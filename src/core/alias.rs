@@ -33,7 +33,9 @@ pub fn guest_memory_flags(func: &mut Function) -> MemFlagsData {
         user_id: GUEST_MEMORY_ID,
         description: "guest memory".into(),
     });
-    MemFlagsData::new().with_alias_region(Some(region))
+    MemFlagsData::new()
+        .with_endianness(cranelift_codegen::ir::Endianness::Little)
+        .with_alias_region(Some(region))
 }
 
 /// Read-only data ([`crate::core::DataObject`]); loads may float past any store.
