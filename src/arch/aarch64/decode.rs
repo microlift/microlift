@@ -57,6 +57,8 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::SQRDMLSH, [Operand::SIMDRegister(..), _, Operand::SIMDRegisterElementsLane(..), _])
+            if word & (1 << 29) == 0 => false,
         (Opcode::REV32, [Operand::SIMDRegisterElements(_, _, SIMDSizeCode::S | SIMDSizeCode::D), ..]) |
         (Opcode::REV64, [Operand::SIMDRegisterElements(_, _, SIMDSizeCode::D), ..]) |
         (Opcode::REV16, [Operand::SIMDRegisterElements(_, _, SIMDSizeCode::H | SIMDSizeCode::S | SIMDSizeCode::D), ..]) => false,

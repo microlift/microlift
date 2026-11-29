@@ -470,3 +470,13 @@ fn lane_inserts_require_a_full_destination_register() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn indexed_scalar_sqrdmlsh_requires_the_unsigned_encoding_selector() {
+    for (bad, good) in [
+        (0x5f40_f205, 0x7f40_f205), // sqrdmlsh h5, h16, v0.h[0]
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
