@@ -790,3 +790,12 @@ fn extr_uses_both_inputs_at_the_encoded_register_width() {
     assert_eq!(out.x[3], 7);
     assert_eq!(out.x[4], ctx.x[2]);
 }
+
+#[test]
+fn high_multiplication_distinguishes_signed_from_unsigned_products() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = u64::MAX - 1;
+    ctx.x[2] = 3;
+    let out = run(&[0x9b42_7c20, 0x9bc2_7c23, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[3]), (u64::MAX, 2));
+}

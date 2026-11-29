@@ -65,6 +65,18 @@ impl<'a> Lifter64<'a> {
             Opcode::CSINC => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inc),
             Opcode::CSINV => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Inv),
             Opcode::CSNEG => self.handle_cs_variant(op0, op1, op2, op3, CsVariant::Neg),
+            Opcode::SMULH | Opcode::UMULH => {
+                let (rd, _, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("mulh", op0))?;
+                let n = self.read_source(op1, types::I64)?;
+                let m = self.read_source(op2, types::I64)?;
+                let high = if instr.inst.opcode == Opcode::SMULH {
+                    self.builder.ins().smulhi(n, m)
+                } else {
+                    self.builder.ins().umulhi(n, m)
+                };
+                self.write_reg_val(rd, false, types::I64, high);
+                Ok(())
+            }
             Opcode::MADD => self.handle_madd(op0, op1, op2, op3, false),
             Opcode::MSUB => self.handle_madd(op0, op1, op2, op3, true),
             Opcode::UDIV => self.handle_div(op0, op1, op2, false),
