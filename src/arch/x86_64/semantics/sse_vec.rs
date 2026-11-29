@@ -278,7 +278,15 @@ impl<'a> Lifter<'a> {
             PackedFpOp::Div => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fdiv(a, b)),
             PackedFpOp::Sqrt => {
                 let b = self.fp_operand(b);
-                self.vec_fp_sqrt_x86(b)
+                let nearest = self.vec_fp_sqrt_x86(b);
+                let mut result = nearest;
+                for i in 0..fty.lane_count() as u8 {
+                    let x = self.builder.ins().extractlane(b, i);
+                    let r = self.builder.ins().extractlane(nearest, i);
+                    let rounded = self.round_sqrt(x, r);
+                    result = self.builder.ins().insertlane(result, rounded, i);
+                }
+                result
             }
             PackedFpOp::Min | PackedFpOp::Max => {
                 let daz = self.mxcsr_daz();
@@ -328,7 +336,7 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         who: &str,
         single: bool,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<bool> {
         if !self.vec_mode() {
             return Ok(false);
@@ -340,7 +348,7 @@ impl<'a> Lifter<'a> {
         let a = self.xmm_lane(dst, fty, 0);
         let b = self.read_scalar_fp_vec_src(instruction, 1, fty, who)?;
 
-        let r = op(&mut self.builder, a, b);
+        let r = op(self, a, b);
 
         // Lanes 1.. are untouched: the destination merge scalar forms specify.
         let merged = self.xmm_with_lane(dst, fty, 0, r);

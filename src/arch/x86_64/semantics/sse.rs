@@ -65,29 +65,29 @@ pub(super) fn fp_arith_x86(
 /// [`fp_arith_x86`] over `FADD` as the lane closure the plumbing expects, with `nan` bound in (curried: `op` gets only the builder).
 pub(super) fn fadd_x86<'a>(
     nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fadd(x, y))
+) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
+    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fadd(x, y))
 }
 
 /// [`fadd_x86`] over `FSUB`.
 pub(super) fn fsub_x86<'a>(
     nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fsub(x, y))
+) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
+    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fsub(x, y))
 }
 
 /// [`fadd_x86`] over `FMUL`.
 pub(super) fn fmul_x86<'a>(
     nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fmul(x, y))
+) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
+    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fmul(x, y))
 }
 
 /// [`fadd_x86`] over `FDIV`.
 pub(super) fn fdiv_x86<'a>(
     nan: GeneratedNan,
-) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value + Copy {
-    move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fdiv(x, y))
+) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value + Copy {
+    move |s, x, y| fp_arith_x86(nan, &mut s.builder, x, y, |b, x, y| b.ins().fdiv(x, y))
 }
 
 /// Replace each subnormal with a zero carrying its sign bit.
@@ -1410,7 +1410,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         a_bits: Value,
         b_bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let a = self
             .builder
@@ -1420,7 +1420,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), b_bits);
-        let r = op(&mut self.builder, a, b);
+        let r = op(self, a, b);
         self.builder
             .ins()
             .bitcast(types::I64, MemFlagsData::new(), r)
@@ -1431,7 +1431,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         a_bits: Value,
         b_bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let a0 = self.builder.ins().ireduce(types::I32, a_bits);
         let b0 = self.builder.ins().ireduce(types::I32, b_bits);
@@ -1454,7 +1454,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         a_bits: Value,
         b_bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let a = self
             .builder
@@ -1464,7 +1464,7 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), b_bits);
-        let r = op(&mut self.builder, a, b);
+        let r = op(self, a, b);
         self.builder
             .ins()
             .bitcast(types::I32, MemFlagsData::new(), r)
@@ -1475,7 +1475,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         if self.try_scalar_fp_vec(instruction, who, false, &op)? {
             return Ok(());
@@ -1495,7 +1495,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1515,7 +1515,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1539,7 +1539,7 @@ impl<'a> Lifter<'a> {
     fn f32_pair_horizontal(
         &mut self,
         bits: Value,
-        op: &impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: &impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> Value {
         let lane0 = self.builder.ins().ireduce(types::I32, bits);
         let lane1_64 = self.builder.ins().ushr_imm_u(bits, 32);
@@ -1718,7 +1718,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -1738,7 +1738,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         if self.try_scalar_fp_vec(instruction, who, true, &op)? {
             return Ok(());
@@ -1758,7 +1758,7 @@ impl<'a> Lifter<'a> {
         &mut self,
         instruction: &Instruction,
         who: &str,
-        op: impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value,
+        op: impl Fn(&mut Lifter<'a>, Value, Value) -> Value,
     ) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let dst_lo = self.get_xmm_lo(dst_idx);
@@ -2493,8 +2493,9 @@ impl<'a> Lifter<'a> {
     /// MINSS / MINSD / MINPS / MINPD, MAXSS / MAXSD / MAXPS / MAXPD.
     /// Not IEEE `minNum`/`maxNum` and not commutative: the result is the destination only when the strict compare holds, else the
     /// *source* (covers NaN operands and `min(+0.0, -0.0)`), so `select(dst < src, dst, src)` is exact; Cranelift's `fmin`/`fmax` cannot be used.
-    fn fp_min_max(min: bool, daz: Value) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, x, y| {
+    fn fp_min_max(min: bool, daz: Value) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value {
+        move |s, x, y| {
+            let b = &mut s.builder;
             let x = fp_input(b, daz, x);
             let y = fp_input(b, daz, y);
             let cc = if min {
@@ -2569,6 +2570,57 @@ impl<'a> Lifter<'a> {
         self.packed_single_arith(instruction, who, Self::fp_min_max(min, daz))
     }
 
+    /// Compare the nearest root squared with the input exactly, including for
+    /// subnormal inputs. Every nonzero binary64 square root is normal.
+    pub(super) fn round_sqrt(&mut self, x: Value, nearest: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(x);
+        let int = if ty == types::F32 { types::I32 } else { types::I64 };
+        let b = &mut self.builder;
+        let rbits = b.ins().bitcast(int, MemFlagsData::new(), nearest);
+        let (above, below) = if ty == types::F32 {
+            let r = b.ins().fpromote(types::F64, nearest);
+            let square = b.ins().fmul(r, r);
+            let exact = b.ins().fpromote(types::F64, x);
+            (b.ins().fcmp(FloatCC::GreaterThan, square, exact),
+             b.ins().fcmp(FloatCC::LessThan, square, exact))
+        } else {
+            // Compare rm² to xm * 2^(xe - 2*re + bias + fraction_bits).
+            // Both significands fit in 53 bits. Subnormals use biased exponent 1.
+            let bits = b.ins().bitcast(int, MemFlagsData::new(), x);
+            let xe = b.ins().ushr_imm_u(bits, 52);
+            let sub = b.ins().icmp_imm_s(IntCC::Equal, xe, 0);
+            let one = b.ins().iconst(int, 1);
+            let xe = b.ins().select(sub, one, xe);
+            let mask = (1_i64 << 52) - 1;
+            let frac = b.ins().band_imm_u(bits, mask);
+            let xm = b.ins().bor_imm_u(frac, 1 << 52);
+            let xm = b.ins().select(sub, frac, xm);
+            let re = b.ins().ushr_imm_u(rbits, 52);
+            let twice = b.ins().iadd(re, re);
+            let delta = b.ins().isub(xe, twice);
+            let shift = b.ins().iadd_imm_s(delta, 1023 + 52);
+            let rm = b.ins().band_imm_u(rbits, mask);
+            let rm = b.ins().bor_imm_u(rm, 1 << 52);
+            let rm = b.ins().uextend(types::I128, rm);
+            let square = b.ins().imul(rm, rm);
+            let xm = b.ins().uextend(types::I128, xm);
+            let exact = b.ins().ishl(xm, shift);
+            (b.ins().icmp(IntCC::UnsignedGreaterThan, square, exact),
+             b.ins().icmp(IntCC::UnsignedLessThan, square, exact))
+        };
+        let zero = if ty == types::F32 { b.ins().f32const(0.0) } else { b.ins().f64const(0.0) };
+        let pos = b.ins().fcmp(FloatCC::GreaterThan, x, zero);
+        let inf = if ty == types::F32 { b.ins().f32const(f32::INFINITY) } else { b.ins().f64const(f64::INFINITY) };
+        let finite = b.ins().fcmp(FloatCC::LessThan, x, inf);
+        let real = b.ins().band(pos, finite);
+        let above = b.ins().band(real, above);
+        let below = b.ins().band(real, below);
+        let positive = self.builder.ins().iconst(types::I8, 0);
+        let rc = self.mxcsr_rc();
+        let corrected = self.directed_float_bits(rbits, rc, positive, above, below);
+        self.builder.ins().bitcast(ty, MemFlagsData::new(), corrected)
+    }
+
     /// SQRTSD - scalar double-precision square root of the *source*; only the destination's low lane is written (bits[127:64] preserved).
     pub(super) fn handle_sqrtsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtsd")?;
@@ -2579,7 +2631,8 @@ impl<'a> Lifter<'a> {
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
         let x = self.fp_operand(x);
         let nan = self.generated_nan();
-        let r = fp_sqrt_x86(nan, &mut self.builder, x);
+        let nearest = fp_sqrt_x86(nan, &mut self.builder, x);
+        let r = self.round_sqrt(x, nearest);
         let bits = self
             .builder
             .ins()
@@ -2599,7 +2652,8 @@ impl<'a> Lifter<'a> {
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
         let x = self.fp_operand(x);
         let nan = self.generated_nan();
-        let r = fp_sqrt_x86(nan, &mut self.builder, x);
+        let nearest = fp_sqrt_x86(nan, &mut self.builder, x);
+        let r = self.round_sqrt(x, nearest);
         let bits = self
             .builder
             .ins()
@@ -2619,9 +2673,10 @@ impl<'a> Lifter<'a> {
         // Unary op as a binary one ignoring its second argument.
         let nan = self.generated_nan();
         let daz = self.mxcsr_daz();
-        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| {
-            let x = fp_input(b, daz, x);
-            fp_sqrt_x86(nan, b, x)
+        let sqrt = move |s: &mut Lifter<'a>, x: Value, _y: Value| {
+            let x = fp_input(&mut s.builder, daz, x);
+            let nearest = fp_sqrt_x86(nan, &mut s.builder, x);
+            s.round_sqrt(x, nearest)
         };
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &sqrt);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &sqrt);
@@ -2640,9 +2695,10 @@ impl<'a> Lifter<'a> {
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
         let nan = self.generated_nan();
         let daz = self.mxcsr_daz();
-        let sqrt = move |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| {
-            let x = fp_input(b, daz, x);
-            fp_sqrt_x86(nan, b, x)
+        let sqrt = move |s: &mut Lifter<'a>, x: Value, _y: Value| {
+            let x = fp_input(&mut s.builder, daz, x);
+            let nearest = fp_sqrt_x86(nan, &mut s.builder, x);
+            s.round_sqrt(x, nearest)
         };
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &sqrt);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &sqrt);
@@ -2699,7 +2755,7 @@ impl<'a> Lifter<'a> {
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundpd")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| round_input(b, mode, daz, x);
+        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| round_input(&mut s.builder, mode, daz, x);
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &round);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2716,7 +2772,7 @@ impl<'a> Lifter<'a> {
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| round_input(b, mode, daz, x);
+        let round = |s: &mut Lifter<'a>, x: Value, _y: Value| round_input(&mut s.builder, mode, daz, x);
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &round);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -3237,8 +3293,9 @@ impl<'a> Lifter<'a> {
     }
 
     /// The `CMP*` lane op: all-ones when the predicate holds, else zero; the mask is bitcast to a float to reuse the shared lane plumbing.
-    fn fp_cmp_mask(cc: FloatCC, daz: Value) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, x, y| {
+    fn fp_cmp_mask(cc: FloatCC, daz: Value) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value {
+        move |s, x, y| {
+            let b = &mut s.builder;
             let x = fp_input(b, daz, x);
             let y = fp_input(b, daz, y);
             let fty = b.func.dfg.value_type(x);
@@ -3431,8 +3488,9 @@ impl<'a> Lifter<'a> {
     fn fp_reciprocal(
         nan: GeneratedNan,
         sqrt: bool,
-    ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, _x, y| {
+    ) -> impl Fn(&mut Lifter<'a>, Value, Value) -> Value {
+        move |s, _x, y| {
+            let b = &mut s.builder;
             let y = flush_subnormal(b, y);
             let y = if sqrt { fp_sqrt_x86(nan, b, y) } else { y };
             let one = b.ins().f32const(1.0);

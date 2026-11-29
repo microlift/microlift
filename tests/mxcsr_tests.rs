@@ -25,6 +25,17 @@ fn rd16(buf: &[u8; 64], off: usize) -> u16 {
 
 // ---------------------------------------------------------------- STMXCSR --
 
+// Run a source-only or binary register instruction and expose its guest MXCSR.
+fn numeric_result(prefix: &[u8], a: [u64; 2], b: [u64; 2], mxcsr: u32, vector: bool) -> RegisterContext {
+    let mut bytes = prefix.to_vec();
+    bytes.push(0xc3);
+    let mut ctx = RegisterContext::default();
+    ctx.xmm.0[0] = a;
+    ctx.xmm.0[1] = b;
+    ctx.mxcsr = mxcsr;
+    sse_result(&bytes, ctx, vector)
+}
+
 /// Reset `MXCSR` is 0x1F80, not zero.
 #[test]
 fn test_stmxcsr_stores_reset_value() {
@@ -865,6 +876,41 @@ fn square_root_of_a_negative_daz_input_is_negative_zero() {
                     0x1234567800000000 | if daz { 0x80000000 } else { 0xffc00000 },
                     42
                 ]
+            );
+        }
+    }
+}
+
+#[test]
+fn directed_sqrt_compares_the_exact_square_on_both_sides_of_nearest() {
+    for v in [false, true] {
+        for rc in 0..4 {
+            let mx = 0x1f80 | rc << 13;
+            let out = numeric_result(
+                &[0x66, 0x0f, 0x51, 0xc1],
+                [0; 2],
+                [2.0f64.to_bits(), 1],
+                mx,
+                v,
+            );
+            let r = 2.0f64.sqrt().to_bits();
+            assert_eq!(
+                out.xmm.0[0],
+                [
+                    r - u64::from(rc == 1 || rc == 3),
+                    f64::from_bits(1).sqrt().to_bits()
+                ]
+            );
+            let out = numeric_result(
+                &[0xf3, 0x0f, 0x51, 0xc1],
+                [0, 42],
+                [2.0f32.to_bits() as u64, 0],
+                mx,
+                v,
+            );
+            assert_eq!(
+                out.xmm.0[0],
+                [u64::from(2.0f32.sqrt().to_bits()) + u64::from(rc == 2), 42]
             );
         }
     }
