@@ -1214,3 +1214,23 @@ fn inexact_additions_set_precision_without_marking_exact_subtractions() {
         }
     }
 }
+
+#[test]
+fn sum_overflow_observes_the_rounded_unbounded_exponent() {
+    for v in [false, true] {
+        for (term, csr, flags) in [
+            (f64::MAX, 0x7f80, 0x28),
+            (2f64.powi(969), 0x7f80, 0x20),
+            (2f64.powi(969), 0x5f80, 0x28),
+        ] {
+            let out = numeric_result(
+                &[0xf2, 0x0f, 0x58, 0xc1],
+                [f64::MAX.to_bits(), 0],
+                [term.to_bits(), 0],
+                csr,
+                v,
+            );
+            assert_eq!(out.mxcsr & 0x28, flags);
+        }
+    }
+}

@@ -1413,7 +1413,28 @@ impl<'a> Lifter<'a> {
         let large = self.fp_choose(negative, below, above);
         let small = self.fp_choose(negative, above, below);
         let rc = self.mxcsr_rc();
+        let nearest = r;
         let r = self.fp_round_magnitude(r, large, small, rc);
+        let inf = self.fp_constant(ty, f64::INFINITY);
+        let abs = self.builder.ins().fabs(r);
+        let grew_to_inf = self.builder.ins().fcmp(FloatCC::Equal, abs, inf);
+        let nearest_abs = self.builder.ins().fabs(nearest);
+        let nearest_inf = self.builder.ins().fcmp(FloatCC::Equal, nearest_abs, inf);
+        // With a saturated finite result, overflow begins at the next exponent.
+        // Near this boundary both halving the larger addend and subtracting it
+        // from the limit are exact (Sterbenz's lemma).
+        let limit = self.fp_constant(ty, if ty.lane_type() == types::F32 { 2f64.powi(127) } else { 2f64.powi(1023) });
+        let half = self.fp_constant(ty, 0.5);
+        let hi = self.builder.ins().fabs(hi);
+        let lo = self.builder.ins().fabs(lo);
+        let hi = self.builder.ins().fmul(hi, half);
+        let lo = self.builder.ins().fmul(lo, half);
+        let gap = self.builder.ins().fsub(limit, hi);
+        let beyond = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lo, gap);
+        let beyond = self.builder.ins().band(nearest_inf, beyond);
+        let overflow = self.builder.ins().bor(grew_to_inf, beyond);
+        let overflow = self.builder.ins().band(overflow, inexact);
+        self.mxcsr_raise(overflow, 8);
         let is_zero = self.builder.ins().fcmp(FloatCC::Equal, r, zero);
         let xor = self.builder.ins().bxor(a, term);
         let opposite = self.builder.ins().bitcast(ty.as_int(), MemFlagsData::new(), xor);
