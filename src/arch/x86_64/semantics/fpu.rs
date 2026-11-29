@@ -160,6 +160,24 @@ impl<'a> Lifter<'a> {
         self.builder.ins().icmp_imm_s(IntCC::Equal, live, 0)
     }
 
+    /// ST(0) is implicit in arithmetic and comparisons; other stack operands
+    /// come from the decoded instruction (or ST(1) in the implicit pair form).
+    fn fpu_operands_empty(&mut self, inst: &Instruction) -> Value {
+        let mut empty = self.fpu_empty(0);
+        if inst.op_count() == 0 {
+            let other = self.fpu_empty(1);
+            return self.builder.ins().bor(empty, other);
+        }
+        for n in 0..inst.op_count() {
+            let reg = inst.op_register(n);
+            if inst.op_kind(n) == OpKind::Register && reg.is_st() && reg.number() != 0 {
+                let other = self.fpu_empty(reg.number() as u32);
+                empty = self.builder.ins().bor(empty, other);
+            }
+        }
+        empty
+    }
+
     fn fpu_indefinite_if(&mut self, fault: Value, (mant, se): F80) -> F80 {
         let indefinite = self.builder.ins().iconst(types::I64, 0xc000_0000_0000_0000u64 as i64);
         let special = self.builder.ins().iconst(types::I32, 0xffff);
@@ -860,6 +878,9 @@ impl<'a> Lifter<'a> {
         pop: bool,
     ) -> crate::Result<()> {
         let (dst_idx, (dm, dse), (sm, sse)) = self.fpu_binop_operands_raw(instruction)?;
+        let empty = self.fpu_operands_empty(instruction);
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
         // Reverse forms swap operands and share one helper.
         let (kernel, args) = match op {
             FpuOp::Add => (F80Kernel::Add, [dm, dse, sm, sse]),
@@ -890,10 +911,14 @@ impl<'a> Lifter<'a> {
         } else {
             rse
         };
+        let (rm, rse) = self.fpu_indefinite_if(empty, (rm, rse));
         self.fpu_write_st_raw(dst_idx, rm, rse);
+        let phys = self.fpu_phys_index(dst_idx);
+        self.fpu_set_tag_phys(phys, true);
         if pop {
             self.fpu_pop();
         }
+        self.fpu_end_result(done);
         Ok(())
     }
 

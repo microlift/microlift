@@ -1348,3 +1348,24 @@ fn fcmov_checks_both_stack_operands_even_when_the_condition_is_false() {
         }
     }
 }
+
+#[test]
+fn popping_arithmetic_installs_the_masked_fault_in_its_destination() {
+    for op in [0xc1, 0xc9, 0xe9, 0xf9] {
+        for tag in [0, 1, 2] {
+            for masked in [false, true] {
+                let ctx = stack_context(tag, masked);
+                let out = run_test(&[0xde, op, 0xc3], ctx);
+                assert_eq!(out.fpu_sw & 0x41, 0x41);
+                assert_eq!(out.fpu_top, u16::from(masked));
+                if masked {
+                    assert_eq!(out.fpr[1], INDEFINITE);
+                    assert_eq!(out.fpu_tag, 2);
+                } else {
+                    assert_eq!(out.fpr, ctx.fpr);
+                    assert_eq!(out.fpu_tag, tag);
+                }
+            }
+        }
+    }
+}
