@@ -1164,3 +1164,18 @@ fn data_after_an_invalid_instruction_is_unreachable() {
     assert!(instructions.len() > 1);
     assert!(!vsa.value_sets.contains_key(&instructions[1].ip()));
 }
+
+#[test]
+fn resolved_indirect_transfers_reach_the_target_block() {
+    for transfer in [0xe0, 0xd0] { // jmp rax / call rax
+        let bytes = [
+            0xb8, 0x08, 0x10, 0, 0, // mov eax, 0x1008
+            0xff, transfer, 0xc3,    // transfer; ret (call continuation)
+            0xff, 0xe0,              // jmp rax in the target
+        ];
+        let instructions = decode_at(&bytes, 0x1000);
+        let mut vsa = ValueSetAnalyzer::new();
+        vsa.analyze(&instructions);
+        assert_eq!(vsa.indirect_targets(instructions.last().unwrap()), Some(vec![0x1008]));
+    }
+}

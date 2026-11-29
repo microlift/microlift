@@ -455,14 +455,18 @@ impl ValueSetAnalyzer {
             let cf = crate::arch::x86_64::decode::control_flow(instruction);
             // The callee sees the caller's registers and its pushed return address.
             // The clobbered state applies only to the continuation after the call.
-            if let ControlFlowKind::Call { static_target: Some(target) } = cf.kind
-                && let Some(&callee) = indices.get(&target)
-            {
+            if let ControlFlowKind::Call { static_target } = cf.kind {
+                let targets = match static_target {
+                    Some(target) => vec![target],
+                    None => self.indirect_targets(instruction).unwrap_or_default(),
+                };
                 let mut entry = pre_state;
                 let step = ValueSet::Constant(i64::from(instruction.stack_pointer_increment()));
                 entry.set(Register::RSP, entry.get(Register::RSP).abstract_add(&step));
-                if self.merge(target, &entry) {
-                    self.worklist.push_back(callee);
+                for target in targets {
+                    if indices.contains_key(&target) {
+                        self.propagate(target, &entry, &indices);
+                    }
                 }
             }
 
@@ -479,6 +483,9 @@ impl ValueSetAnalyzer {
                     self.propagate(next_ip, &post_state, &indices);
                 }
                 ControlFlowKind::IndirectBranch => {
+                    for target in self.indirect_targets(instruction).unwrap_or_default() {
+                        self.propagate(target, &post_state, &indices);
+                    }
                 }
                 ControlFlowKind::Ret => {
                 }
