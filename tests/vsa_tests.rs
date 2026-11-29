@@ -1287,3 +1287,8 @@ fn series_dispatch_after_multiplying_a_table_index() {
 fn series_dispatch_after_sign_extending_accumulator() {
     assert_eq!(dispatch_after(&[0xb8, 0xf0, 0xff, 0xff, 0xff, 0x48, 0x98]), Some(vec![u64::MAX - 15]));
 }
+
+#[test]
+fn series_dispatch_after_setting_the_low_offset_bit() {
+    assert_eq!(dispatch_after(&[0xb8, 0, 0x30, 0, 0, 0x0f, 0x95, 0xc0]), Some(vec![0x3000, 0x3001]));
+}

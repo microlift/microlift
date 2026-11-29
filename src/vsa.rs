@@ -690,6 +690,13 @@ impl ValueSetAnalyzer {
                 let shift = 64 - src.size() * 8;
                 write_reg(&mut out, dst, read_reg(state, src).map_finite(|v| (v << shift) >> shift));
             }
+            Mnemonic::Seta | Mnemonic::Setae | Mnemonic::Setb | Mnemonic::Setbe
+            | Mnemonic::Sete | Mnemonic::Setg | Mnemonic::Setge | Mnemonic::Setl
+            | Mnemonic::Setle | Mnemonic::Setne | Mnemonic::Setno | Mnemonic::Setnp
+            | Mnemonic::Setns | Mnemonic::Seto | Mnemonic::Setp | Mnemonic::Sets if inst.op0_kind() == OpKind::Register => {
+                let boolean = ValueSet::Constant(0).join(&ValueSet::Constant(1));
+                write_reg(&mut out, inst.op0_register(), boolean);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
