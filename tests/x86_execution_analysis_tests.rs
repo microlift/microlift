@@ -332,3 +332,17 @@ fn spill_placement_can_use_the_last_offset_without_wrapping_the_next_one() {
             .is_none()
     );
 }
+
+#[test]
+fn a_full_width_guard_bounds_an_index_copied_from_its_low_dword() {
+    let code = [
+        0x48, 0x83, 0xff, 1, 0x77, 0x40, // cmp rdi,1; ja default
+        0x89, 0xfa, // mov edx,edi
+        0xff, 0x24, 0xd5, 0, 0x20, 0, 0, // jmp [rdx*8+0x2000]
+    ];
+    // Both cases lie outside the local block, so an unbounded walk cannot recover them.
+    let entries = [0x3000u64.to_le_bytes(), 0x4000u64.to_le_bytes()].concat();
+    let tables = analyze_jump_tables(&code, 0x1000, &[MemorySegment::new(0x2000, entries, false)]);
+    assert!(tables[&0x1008].bounded);
+    assert_eq!(tables[&0x1008].targets, [0x3000, 0x4000]);
+}

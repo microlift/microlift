@@ -290,10 +290,19 @@ fn find_bound(instrs: &[Instruction], access: &TableAccess, branch_targets: &BTr
             }
             let cmp = instrs.get(i.checked_sub(1)?)?;
             if cmp.mnemonic() != Mnemonic::Cmp
-                || cmp.op0_register() != tracked
                 || !is_immediate(cmp.op1_kind())
             {
                 return None;
+            }
+            let guarded = cmp.op0_register();
+            if guarded != tracked {
+                // A bound on the full register also bounds its low part if no bits are lost.
+                if guarded.full_register() != tracked.full_register() || guarded.size() <= tracked.size()
+                    || matches!(tracked, Register::AH | Register::BH | Register::CH | Register::DH)
+                {
+                    return None;
+                }
+                max_index = max_index.min((1u64 << (tracked.size() * 8)) - 1);
             }
             let limit = cmp.immediate(1);
             let count = if inst.mnemonic() == Mnemonic::Ja { limit.checked_add(1)? } else { limit };
