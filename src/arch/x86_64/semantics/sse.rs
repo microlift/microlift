@@ -2633,6 +2633,8 @@ impl<'a> Lifter<'a> {
         let real = b.ins().band(pos, finite);
         let above = b.ins().band(real, above);
         let below = b.ins().band(real, below);
+        let inexact = self.builder.ins().bor(above, below);
+        self.mxcsr_raise(inexact, 0x20);
         let positive = self.builder.ins().iconst(types::I8, 0);
         let rc = self.mxcsr_rc();
         let corrected = self.directed_float_bits(rbits, rc, positive, above, below);

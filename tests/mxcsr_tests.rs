@@ -944,3 +944,19 @@ fn sqrt_denormal_exception_follows_input_sign_and_daz() {
         }
     }
 }
+
+#[test]
+fn sqrt_precision_is_sticky_only_for_inexact_roots() {
+    for v in [false, true] {
+        for (x, expect) in [(2.0f64, 32), (4.0, 0), (f64::INFINITY, 0), (f64::NAN, 0)] {
+            let out = numeric_result(
+                &[0x66, 0x0f, 0x51, 0xc1],
+                [0; 2],
+                [x.to_bits(), 0],
+                0x1f84,
+                v,
+            );
+            assert_eq!(out.mxcsr & 63, expect | 4);
+        }
+    }
+}
