@@ -393,3 +393,14 @@ fn fixed_width_scalar_rounding_requires_single_or_double_precision() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn doubling_long_multiplies_accept_halfword_or_word_inputs() {
+    for (bad, good) in [
+        (0x0e31_9260, 0x0e71_9260), // sqdmlal v0.4s, v19.4h, v17.4h
+        (0x4e23_d2f9, 0x4ea3_d2f9), // sqdmull2 v25.2d, v23.4s, v3.4s
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
