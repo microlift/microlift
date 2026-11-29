@@ -224,12 +224,16 @@ impl<'a> Lifter<'a> {
     }
 
     fn fpu_begin_result(&mut self, blocked: Value) -> Block {
-        let write = self.builder.create_block();
         let done = self.builder.create_block();
+        self.fpu_skip_result(blocked, done);
+        done
+    }
+
+    fn fpu_skip_result(&mut self, blocked: Value, done: Block) {
+        let write = self.builder.create_block();
         self.builder.ins().brif(blocked, done, &[], write, &[]);
         self.builder.switch_to_block(write);
         self.builder.seal_block(write);
-        done
     }
 
     fn fpu_end_result(&mut self, done: Block) {
@@ -743,6 +747,9 @@ impl<'a> Lifter<'a> {
                 match instruction.memory_size() {
                     MemorySize::Float32 | MemorySize::Float64 => {
                         let ty = size_to_type(instruction.memory_size().size());
+                        let invalid = self.fpu_invalid_operand((mant, se));
+                        let blocked = self.fpu_exception(invalid, 1);
+                        self.fpu_skip_result(blocked, done);
                         let bits = self.f80_store_bits(mant, se, ty);
                         self.builder.ins().store(self.guest_flags, bits, ptr, 0);
                     }

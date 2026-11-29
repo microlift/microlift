@@ -1638,3 +1638,24 @@ fn fld_marks_a_denormal_memory_operand_after_pushing_its_normalized_value() {
         }
     }
 }
+
+#[test]
+fn fstp_handles_signaling_values_before_writing_ieee_memory() {
+    for operand in [[0x8000000000000042, 0x7fff], [42, 0x3fff]] {
+        for masked in [false, true] {
+            let mut mem = u64::MAX;
+            let mut ctx = stack_context(1, masked);
+            ctx.fpr[0] = operand;
+            ctx.rax = (&mut mem as *mut u64) as u64;
+            let out = run_test(&[0xdd, 0x18, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 1, 1);
+            assert_eq!(out.fpu_top, u16::from(masked));
+            if masked {
+                assert!(f64::from_bits(mem).is_nan());
+            } else {
+                assert_eq!(mem, u64::MAX);
+                assert_eq!(out.fpr, ctx.fpr);
+            }
+        }
+    }
+}
