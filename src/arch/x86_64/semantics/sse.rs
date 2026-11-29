@@ -1407,6 +1407,8 @@ impl<'a> Lifter<'a> {
         let residual = self.builder.ins().fadd(difference, lo);
         let below = self.builder.ins().fcmp(FloatCC::GreaterThan, residual, zero);
         let above = self.builder.ins().fcmp(FloatCC::LessThan, residual, zero);
+        let inexact = self.builder.ins().bor(above, below);
+        self.mxcsr_raise(inexact, 0x20);
         let negative = self.builder.ins().fcmp(FloatCC::LessThan, r, zero);
         let large = self.fp_choose(negative, below, above);
         let small = self.fp_choose(negative, above, below);

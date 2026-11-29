@@ -1198,3 +1198,19 @@ fn directed_sums_retain_the_sign_of_a_lost_addend() {
         }
     }
 }
+
+#[test]
+fn inexact_additions_set_precision_without_marking_exact_subtractions() {
+    for v in [false, true] {
+        for (b, pe) in [(0.5f64.to_bits(), 0), (1, 0x20)] {
+            let out = numeric_result(
+                &[0xf2, 0x0f, 0x5c, 0xc1],
+                [2f64.to_bits(), 0],
+                [b, 0],
+                0x1f80,
+                v,
+            );
+            assert_eq!(out.mxcsr & 0x20, pe);
+        }
+    }
+}
