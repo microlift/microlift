@@ -53,6 +53,9 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::FCADD | Opcode::FCMLA, [_, _, Operand::SIMDRegisterElements(..), _]) => {
+            (word >> 22) & 3 != 0
+        }
         (Opcode::SQDMULH | Opcode::SQRDMULH | Opcode::SQRDMLAH | Opcode::SQRDMLSH, _) => {
             matches!((word >> 22) & 3, 1 | 2)
         }

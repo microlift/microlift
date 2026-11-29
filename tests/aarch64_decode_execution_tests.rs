@@ -304,3 +304,14 @@ fn doubling_multiply_high_requires_halfword_or_word_elements() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn complex_vector_arithmetic_rejects_the_reserved_size() {
+    for (bad, good) in [
+        (0x6e15_e526, 0x6e55_e526), // FCADD, half precision
+        (0x6e15_cc20, 0x6ed5_cc20), // FCMLA, double precision
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
