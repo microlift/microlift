@@ -80,8 +80,8 @@ impl<'a> Lifter64<'a> {
             Opcode::ADR => self.handle_adr(instr, op0),
             Opcode::LDR | Opcode::LDUR => self.handle_ldr(instr.ip, op0, op1),
             Opcode::STR | Opcode::STUR => self.handle_str(op0, op1),
-            Opcode::STP => self.handle_stp(op0, op1, op2),
-            Opcode::LDP => self.handle_ldp(op0, op1, op2),
+            Opcode::STP | Opcode::STNP => self.handle_stp(op0, op1, op2),
+            Opcode::LDP | Opcode::LDNP => self.handle_ldp(op0, op1, op2),
             Opcode::B => self.handle_b(instr, TransferKind::DirectJump),
             Opcode::Bcc(14 | 15) | Opcode::BCcc(14 | 15) => {
                 self.handle_b(instr, TransferKind::ConditionalJump)

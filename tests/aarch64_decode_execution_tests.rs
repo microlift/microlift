@@ -686,3 +686,15 @@ fn unscaled_integer_memory_operands_use_signed_byte_offsets() {
     assert_eq!(&bytes[1..9], &ctx.x[0].to_le_bytes());
     assert_eq!(out.x[1], ctx.x[1]);
 }
+
+#[test]
+fn non_temporal_pairs_keep_the_scaled_displacement_and_order() {
+    let mut words = [0u64; 4];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 17;
+    ctx.x[3] = 29;
+    ctx.x[2] = words.as_mut_ptr() as u64;
+    let out = run(&[0xa801_0c41, 0xa841_1444, 0xd65f_03c0], ctx);
+    assert_eq!(words, [0, 0, 17, 29]);
+    assert_eq!((out.x[4], out.x[5], out.x[2]), (17, 29, ctx.x[2]));
+}
