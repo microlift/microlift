@@ -427,6 +427,10 @@ impl<'a> Lifter<'a> {
         // already equals the integer indefinite, for either sign.
         let high_bit = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, mag, 0);
         let overflow = self.builder.ins().bor(too_large, high_bit);
+        let nonzero_exp = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exp80, 0);
+        let no_integer_bit = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
+        let invalid = self.builder.ins().band(nonzero_exp, no_integer_bit);
+        let overflow = self.builder.ins().bor(overflow, invalid);
         self.builder.ins().select(overflow, indef, signed)
     }
 
@@ -780,7 +784,7 @@ impl<'a> Lifter<'a> {
 
     /// The x87 trig range check: only `|ST(0)| < 2^63` is reduced. Outside that (finite arguments only; NaN/inf is invalid)
     /// the instruction does nothing and reports `C2`.
-    fn fpu_trig_out_of_range(&mut self, se: Value) -> Value {
+    fn fpu_trig_out_of_range(&mut self, mant: Value, se: Value) -> Value {
         let exp = self.builder.ins().band_imm_u(se, 0x7FFF);
         let finite = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exp, 0x7FFF);
         // 2^63 has biased exponent 16383 + 63.
@@ -788,7 +792,9 @@ impl<'a> Lifter<'a> {
             self.builder
                 .ins()
                 .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, exp, 16383 + 63);
-        self.builder.ins().band(finite, too_big)
+        let integer_bit = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, mant, 0);
+        let normal = self.builder.ins().band(finite, integer_bit);
+        self.builder.ins().band(normal, too_big)
     }
 
     /// Report the trig range check: `C2` is the result; `C1`, `C0` and `C3` are cleared.
@@ -807,7 +813,7 @@ impl<'a> Lifter<'a> {
     /// FCOS - `ST(0) = cos(ST(0))`.
     pub(super) fn handle_fcos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         let nm = self.builder.ins().select(out_of_range, m, rm);
         let nse = self.builder.ins().select(out_of_range, se, rse);
@@ -819,7 +825,7 @@ impl<'a> Lifter<'a> {
     /// FSIN - `ST(0) = sin(ST(0))`.
     pub(super) fn handle_fsin(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let nm = self.builder.ins().select(out_of_range, m, rm);
         let nse = self.builder.ins().select(out_of_range, se, rse);
@@ -832,7 +838,7 @@ impl<'a> Lifter<'a> {
     /// `ST(0)` and the sine in `ST(1)`.
     pub(super) fn handle_fsincos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         self.fpu_trig_push_pair(out_of_range, (m, se), (sm, sse), (cm, cse));
@@ -844,7 +850,7 @@ impl<'a> Lifter<'a> {
     /// ratio, which is what makes `FPTAN`/`FPATAN` compose).
     pub(super) fn handle_fptan(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
         let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         // tan = sin/cos via the exact divide kernel, so a tiny cosine near pi/2 blows up correctly.

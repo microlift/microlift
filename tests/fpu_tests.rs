@@ -1035,3 +1035,26 @@ fn fnstenv_saves_pending_status_then_clears_the_live_summary() {
     assert_eq!(env[2], 0x8081);
     assert_eq!(out.fpu_sw, 1);
 }
+
+#[test]
+fn fist_returns_integer_indefinite_for_unsupported_extended_encodings() {
+    let mut word = 0i32;
+    let mut ctx = RegisterContext::default();
+    ctx.fpu_tag = 1;
+    ctx.fpr[0] = [1 << 62, 0x4000];
+    ctx.rax = &mut word as *mut i32 as u64;
+    run_test(&[0xdb, 0x10, 0xc3], ctx);
+    assert_eq!(word, i32::MIN);
+}
+
+#[test]
+fn unnormal_extended_operands_compare_unordered_and_produce_indefinite() {
+    let mut ctx = RegisterContext::default();
+    ctx.fpu_tag = 3;
+    ctx.fpr[0] = [1 << 62, 0x4000];
+    ctx.fpr[1] = [1 << 63, 0x3fff];
+    let cmp = run_test(&[0xd8, 0xd1, 0xc3], ctx); // fcom st(1)
+    assert_eq!(cmp.fpu_sw & 0x4500, 0x4500);
+    let mul = run_test(&[0xd8, 0xc9, 0xc3], ctx); // fmul st(1)
+    assert_eq!(mul.fpr[0], [0xc000_0000_0000_0000, 0xffff]);
+}

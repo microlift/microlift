@@ -38,7 +38,13 @@ fn is_nan(b: &mut FunctionBuilder, mant: Value, se: Value) -> Value {
     let em = is_exp_max(b, se);
     let f = frac_of(b, mant);
     let fnz = b.ins().icmp_imm_s(IntCC::NotEqual, f, 0);
-    b.ins().band(em, fnz)
+    let nan = b.ins().band(em, fnz);
+    // Any nonzero exponent without an explicit integer bit is unsupported.
+    let exp = exp_of(b, se);
+    let nonzero = b.ins().icmp_imm_s(IntCC::NotEqual, exp, 0);
+    let no_integer_bit = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, mant, 0);
+    let unsupported = b.ins().band(nonzero, no_integer_bit);
+    b.ins().bor(nan, unsupported)
 }
 
 fn is_inf(b: &mut FunctionBuilder, mant: Value, se: Value) -> Value {
