@@ -698,3 +698,13 @@ fn non_temporal_pairs_keep_the_scaled_displacement_and_order() {
     assert_eq!(words, [0, 0, 17, 29]);
     assert_eq!((out.x[4], out.x[5], out.x[2]), (17, 29, ctx.x[2]));
 }
+
+#[test]
+fn narrow_unsigned_loads_use_memory_width_and_zero_extend() {
+    let bytes = [0x01u8, 0xfe, 0, 0];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = u64::MAX;
+    ctx.x[1] = bytes.as_ptr() as u64;
+    let out = run(&[0x3940_0420, 0x7840_2422, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[2], out.x[1]), (254, 0xfe01, ctx.x[1] + 2));
+}
