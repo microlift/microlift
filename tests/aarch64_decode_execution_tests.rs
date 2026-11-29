@@ -426,3 +426,13 @@ fn integer_reciprocal_estimates_are_word_vectors() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn indexed_complex_multiply_selects_a_complete_pair() {
+    for (bad, good) in [
+        (0x2f6f_1b95, 0x2f6f_1395), // fcmla v21.4h, v28.4h, v15.h[1], #0
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}

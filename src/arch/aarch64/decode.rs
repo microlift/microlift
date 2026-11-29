@@ -57,6 +57,10 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::FCMLA, [_, _, Operand::SIMDRegisterElementsLane(..), _]) => {
+            // A 64-bit vector of halves has only two complex pairs.
+            word & (1 << 30) != 0 || word & (1 << 11) == 0
+        }
         (Opcode::URECPE | Opcode::URSQRTE, _) => word & (1 << 22) == 0,
         (Opcode::FMAXV | Opcode::FMINV | Opcode::FMAXNMV | Opcode::FMINNMV, _) => {
             word & (1 << 22) == 0
