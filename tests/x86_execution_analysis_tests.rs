@@ -202,3 +202,13 @@ fn a_branch_can_bypass_the_register_defining_the_table_base() {
     let data = MemorySegment::new(0x2000, 0x1000u64.to_le_bytes().to_vec(), false);
     assert!(analyze_jump_tables(&code, 0x1000, &[data]).is_empty());
 }
+
+#[test]
+fn the_last_guest_byte_can_belong_to_a_jump_table_dispatch() {
+    let code = [0xff, 0x24, 0xc5, 0, 0x20, 0, 0]; // jmp [rax*8+0x2000]
+    let ip = u64::MAX - 6;
+    let data = MemorySegment::new(0x2000, ip.to_le_bytes().to_vec(), false);
+    let tables = analyze_jump_tables(&code, ip, std::slice::from_ref(&data));
+    assert_eq!(tables[&ip].targets, [ip]);
+    assert!(analyze_jump_tables(&code, ip + 1, &[data]).is_empty());
+}

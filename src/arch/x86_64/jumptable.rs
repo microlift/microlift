@@ -70,6 +70,9 @@ pub fn analyze_jump_tables(
     base: u64,
     segments: &[MemorySegment],
 ) -> HashMap<u64, JumpTable> {
+    let Some(last) = bytes.len().checked_sub(1).and_then(|n| base.checked_add(n as u64)) else {
+        return HashMap::new();
+    };
     let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
     let mut instructions = Vec::new();
     while decoder.can_decode() {
@@ -84,7 +87,7 @@ pub fn analyze_jump_tables(
     all_segments.push(MemorySegment::new(base, bytes.to_vec(), false));
     all_segments.extend(segments.iter().cloned());
 
-    let region = base..base + bytes.len() as u64;
+    let region = base..=last;
 
     let mut out = HashMap::new();
     for idx in 0..instructions.len() {
@@ -115,7 +118,7 @@ fn match_jump_table(
     instrs: &[Instruction],
     jmp_idx: usize,
     segments: &[MemorySegment],
-    region: &std::ops::Range<u64>,
+    region: &std::ops::RangeInclusive<u64>,
     branch_targets: &BTreeSet<u64>,
 ) -> Option<JumpTable> {
     let jmp = &instrs[jmp_idx];
@@ -323,7 +326,7 @@ fn read_targets(
     add32: bool,
     bound: Option<u64>,
     segments: &[MemorySegment],
-    region: &std::ops::Range<u64>,
+    region: &std::ops::RangeInclusive<u64>,
 ) -> Option<(Vec<u64>, u64)> {
     let count = match bound {
         Some(0) => return None,
