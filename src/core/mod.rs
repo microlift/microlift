@@ -2933,7 +2933,12 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
     pub fn lift(&mut self, bytes: &[u8], ip: u64) -> crate::Result<()> {
         self.lift_base = ip;
-        self.lift_end = ip + bytes.len() as u64;
+        self.lift_end = ip.checked_add(bytes.len() as u64).ok_or_else(|| {
+            crate::MicroliftError::DecodeError {
+                offset: ip,
+                reason: "lifted byte range has no representable exclusive end".into(),
+            }
+        })?;
         self.covered = normalize_ranges(&self.config.block_ranges, ip, self.lift_end);
         // Guest addresses encode relative to the region base, so this precedes any IR.
         self.source_map = SourceLocMap::new(ip);

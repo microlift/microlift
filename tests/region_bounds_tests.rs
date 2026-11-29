@@ -366,3 +366,13 @@ fn no_dispatch_does_not_publish_an_uncovered_entry() {
     let code = lift_to_code::<X86_64>(&[0x90, 0xc3], BASE, cfg).unwrap();
     assert!(code.resume_points.is_empty());
 }
+
+#[test]
+fn a_lift_with_an_unrepresentable_extent_returns_a_decode_error() {
+    let result = lift_to_code::<X86_64>(&[0x90, 0xc3], u64::MAX - 1, LifterConfig::default());
+    assert!(matches!(
+        result,
+        Err(microlift::MicroliftError::DecodeError { offset, .. }) if offset == u64::MAX - 1
+    ));
+    assert!(lift_to_code::<X86_64>(&[0xc3], u64::MAX - 1, LifterConfig::default()).is_ok());
+}
