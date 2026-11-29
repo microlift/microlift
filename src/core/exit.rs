@@ -245,16 +245,16 @@ impl MemorySegment {
     }
 
     pub fn contains(&self, addr: u64) -> bool {
-        addr >= self.address && addr < self.address + self.data.len() as u64
+        addr.checked_sub(self.address).is_some_and(|offset| offset < self.data.len() as u64)
     }
 
     pub fn read(&self, addr: u64, size: usize) -> Option<u64> {
-        if !self.contains(addr) || !self.contains(addr + size as u64 - 1) {
+        if !(1..=8).contains(&size) {
             return None;
         }
-
-        let offset = (addr - self.address) as usize;
-        let bytes = &self.data[offset..offset + size];
+        addr.checked_add((size - 1) as u64)?;
+        let offset = usize::try_from(addr.checked_sub(self.address)?).ok()?;
+        let bytes = self.data.get(offset..offset.checked_add(size)?)?;
 
         let mut val = 0u64;
         for (i, &b) in bytes.iter().enumerate() {
@@ -267,6 +267,20 @@ impl MemorySegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_can_end_at_the_last_guest_byte() {
+        let seg = MemorySegment::new(u64::MAX - 1, vec![0x34, 0x12], false);
+        assert!(seg.contains(u64::MAX));
+        assert!(!seg.contains(0));
+        assert_eq!(seg.read(u64::MAX - 1, 2), Some(0x1234));
+        assert_eq!(seg.read(u64::MAX, 2), None);
+        assert_eq!(seg.read(u64::MAX, 0), None);
+
+        let overlong = MemorySegment::new(u64::MAX, vec![0x34, 0x12], false);
+        assert_eq!(overlong.read(u64::MAX, 1), Some(0x34));
+        assert_eq!(overlong.read(u64::MAX, 2), None);
+    }
 
     #[test]
     fn exit_reason_display_and_roundtrip() {

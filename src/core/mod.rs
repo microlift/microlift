@@ -2918,7 +2918,12 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
     pub fn lift(&mut self, bytes: &[u8], ip: u64) -> crate::Result<()> {
         self.lift_base = ip;
-        self.lift_end = ip + bytes.len() as u64;
+        self.lift_end = ip.checked_add(bytes.len() as u64).ok_or_else(|| {
+            crate::MicroliftError::DecodeError {
+                offset: ip,
+                reason: "lifted byte range has no representable exclusive end".into(),
+            }
+        })?;
         self.covered = normalize_ranges(&self.config.block_ranges, ip, self.lift_end);
         // Guest addresses encode relative to the region base, so this precedes any IR.
         self.source_map = SourceLocMap::new(ip);
@@ -3212,7 +3217,6 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let mut switch = Switch::new();
             for offset in arms {
                 if let Some(&block) = self.blocks.get(&offset) {
-                    switch.set_entry(offset.into(), block);
                     // Report only addresses that make progress. Out-of-region targets (exit stubs) and the
                     // instruction cut by [`LifterConfig::region_tail_exit`] leave the PC unchanged, so a
                     // host would spin on them.
@@ -3220,6 +3224,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     let tail = decoded
                         .get(&offset)
                         .is_some_and(|inst| self.runs_off_region(offset, inst));
+                    if !self.config.strict_resume || (in_region && !tail) {
+                        switch.set_entry(offset.into(), block);
+                    }
                     if in_region && !tail {
                         self.emitted_resume_points.push(offset);
                     }
@@ -3242,7 +3249,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 self.emit_host_return();
                 self.visited_blocks.insert(refuse);
             }
-        } else if !self.config.analysis_mode {
+        } else if !self.config.analysis_mode && self.in_region(ip) {
             // [`VmResumptionPoints::None`]: the entry is the only enter point; report it so
             // `resume_points` is always what a host cache consults.
             self.emitted_resume_points.push(ip);
