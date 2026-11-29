@@ -2727,6 +2727,8 @@ impl<'a> Lifter<'a> {
 
     pub(super) fn round_fp(&mut self, mode: RoundMode, daz: Value, x: Value, suppress: bool) -> Value {
         let x = fp_input(&mut self.builder, daz, x);
+        let (signaling, _) = self.fp_classes(x);
+        self.mxcsr_raise(signaling, 1);
         let rounded = apply_round(&mut self.builder, mode, x);
         if !suppress {
             let below = self.builder.ins().fcmp(FloatCC::LessThan, x, rounded);

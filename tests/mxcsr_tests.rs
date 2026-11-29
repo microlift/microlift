@@ -1009,3 +1009,19 @@ fn round_instructions_respect_the_precision_exception_suppress_bit() {
         }
     }
 }
+
+#[test]
+fn round_suppression_does_not_mask_invalid_signaling_nans() {
+    for v in [false, true] {
+        for (x, expect) in [(0x7ff0000000000012, 1), (0x7ff8000000000012, 0)] {
+            let out = numeric_result(
+                &[0x66, 0x0f, 0x3a, 0x09, 0xc1, 8],
+                [0; 2],
+                [x, 0],
+                0x1f80,
+                v,
+            );
+            assert_eq!(out.mxcsr & 63, expect);
+        }
+    }
+}
