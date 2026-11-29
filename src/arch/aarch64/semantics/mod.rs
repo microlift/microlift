@@ -38,6 +38,13 @@ impl<'a> Lifter64<'a> {
         let op2 = instr.inst.operands[2];
         let op3 = instr.inst.operands[3];
 
+        if let Some(taken) = crate::arch::aarch64::decode::zero_register_branch(instr) {
+            return if taken {
+                self.handle_b(instr, TransferKind::ConditionalJump)
+            } else {
+                Ok(())
+            };
+        }
         let result = match instr.inst.opcode {
             Opcode::MOVZ => self.handle_movz(op0, op1),
             Opcode::MOVN => self.handle_movn(op0, op1),

@@ -101,9 +101,28 @@ fn branch_target(i: &A64Instr) -> Option<u64> {
     None
 }
 
+pub(super) fn zero_register_branch(i: &A64Instr) -> Option<bool> {
+    if !matches!(i.inst.operands[0], Operand::Register(_, 31)) {
+        return None;
+    }
+    match i.inst.opcode {
+        Opcode::CBZ | Opcode::TBZ => Some(true),
+        Opcode::CBNZ | Opcode::TBNZ => Some(false),
+        _ => None,
+    }
+}
+
 pub fn control_flow(i: &A64Instr) -> ControlFlow {
     if !i.valid {
         return ControlFlow::invalid();
+    }
+
+    if let Some(taken) = zero_register_branch(i) {
+        return if taken {
+            branch_target(i).map(ControlFlow::direct_branch).unwrap_or_else(ControlFlow::indirect_branch)
+        } else {
+            ControlFlow::fallthrough()
+        };
     }
 
     match i.inst.opcode {

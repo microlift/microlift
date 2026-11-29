@@ -44,3 +44,34 @@ fn exception_and_debug_returns_have_no_fallthrough() {
         assert_eq!(control_flow(&inst).kind, ControlFlowKind::IndirectBranch);
     }
 }
+
+use microlift::arch::aarch64::{Aarch64, context::Aarch64RegisterContext};
+use microlift::backend::CraneliftBackend;
+use microlift::core::{LifterConfig, lift_to_function};
+
+fn run(words: &[u32], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ctx.image_base = 0x1000;
+    ctx.pc = 0x1000;
+    let func = lift_to_function::<Aarch64>(&code, ctx.pc, LifterConfig::default()).unwrap();
+    let mut backend = CraneliftBackend::new().unwrap();
+    let ptr = backend.compile(func).unwrap();
+    let execute: unsafe extern "C" fn(*mut Aarch64RegisterContext) =
+        unsafe { std::mem::transmute(ptr) };
+    unsafe { execute(&mut ctx) };
+    ctx
+}
+
+#[test]
+fn zero_register_branches_do_not_lift_unreachable_instructions() {
+    let ret = 0xd65f_03c0;
+    let unsupported = 0x4e20_8420; // add v0.16b, v1.16b, v0.16b
+    for branch in [0xb400_005f, 0x3600_005f] {
+        // cbz xzr, +8 / tbz wzr, #0, +8
+        assert_eq!(run(&[branch, unsupported, ret], Default::default()).pc, 0);
+    }
+    for branch in [0x3500_005f, 0xb700_005f] {
+        // cbnz wzr, +8 / tbnz xzr, #32, +8
+        assert_eq!(run(&[branch, ret, unsupported], Default::default()).pc, 0);
+    }
+}
