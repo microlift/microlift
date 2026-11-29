@@ -537,3 +537,28 @@ fn a_void_import_with_an_empty_signature_lifts() {
     microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(&bytes, LIFT_BASE, config)
         .unwrap();
 }
+
+#[test]
+fn custom_fast_import_can_use_subregisters_for_arguments_and_results() {
+    unsafe extern "C" fn increment(v: u32) -> u32 {
+        v + 1
+    }
+    let mut abi = CallAbi::sysv_amd64();
+    abi.int_arg_regs[0] = iced_x86::Register::EDI.into();
+    abi.int_ret_reg = iced_x86::Register::EAX.into();
+    let mut config = LifterConfig::default();
+    config.register_fast_import(
+        IMPORT_VA,
+        DynamicSymbol::new("increment", trampoline_func!(increment, _)),
+        abi,
+    );
+    let mut code = call_bytes(IMPORT_VA, LIFT_BASE + 5).to_vec();
+    code.push(0xc3);
+    let (_backend, entry) = lift_and_compile(&code, config);
+    let (mut ctx, _stack) = make_ctx_and_stack();
+    ctx.rdi = (1u64 << 32) | 41;
+    ctx.rax = u64::MAX;
+    let run: fn(*mut RegisterContext) = unsafe { std::mem::transmute(entry) };
+    run(&mut ctx);
+    assert_eq!(ctx.rax, 42);
+}

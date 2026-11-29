@@ -470,12 +470,12 @@ impl<'a> Lifter<'a> {
 
         let val = match loc {
             ArgLocation::IntReg(reg) => {
-                let val = self.get_reg_val(x86_reg(reg)?)?;
-                if cl_ty == types::I64 {
-                    val
-                } else {
-                    self.builder.ins().ireduce(cl_ty, val)
+                let reg = x86_reg(reg)?;
+                if !reg.is_gpr() || reg.size() < cl_ty.bytes() as usize {
+                    return Err(MicroliftError::UnsupportedRegister(format!("{reg:?} for {ty:?}")));
                 }
+                let val = self.get_reg_val(reg)?;
+                self.narrow_to(cl_ty, val)
             }
             ArgLocation::FpReg(idx) => {
                 // XMM lo (I64) -> narrow for F32 -> bitcast to the float type.
@@ -537,7 +537,12 @@ impl<'a> Lifter<'a> {
                     }
                     _ => ret_val, // Already I64 / Pointer
                 };
-                self.set_reg_val(x86_reg(reg)?, i64_val)?;
+                let reg = x86_reg(reg)?;
+                if !reg.is_gpr() || reg.size() < self.builder.func.dfg.value_type(ret_val).bytes() as usize {
+                    return Err(MicroliftError::UnsupportedRegister(format!("{reg:?} for {ty:?}")));
+                }
+                let val = self.narrow_to(size_to_type(reg.size()), i64_val);
+                self.set_reg_val(reg, val)?;
             }
             // `CallAbi::return_location` never yields a stack location.
             ArgLocation::Stack(_) => {
