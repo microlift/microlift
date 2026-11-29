@@ -1927,6 +1927,20 @@ impl<'a> Lifter<'a> {
         if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
     }
 
+    /// CMP predicates select signaling comparisons with LT, LE, NLT or NLE.
+    pub(super) fn compare_exceptions(&mut self, a: Value, b: Value, signaling: bool) {
+        let unordered = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
+        let (snan_a, _) = self.fp_classes(a);
+        let (snan_b, _) = self.fp_classes(b);
+        let invalid = if signaling { unordered } else { self.builder.ins().bor(snan_a, snan_b) };
+        self.mxcsr_raise(invalid, 1);
+    }
+
+    pub(super) fn signaling_predicate(cc: FloatCC) -> bool {
+        matches!(cc, FloatCC::LessThan | FloatCC::LessThanOrEqual |
+            FloatCC::UnorderedOrGreaterThanOrEqual | FloatCC::UnorderedOrGreaterThan)
+    }
+
     fn sse_compare_flags(&mut self, op: Mnemonic, a: Value, b: Value) -> crate::Result<()> {
         let daz = self.mxcsr_daz();
         let a = fp_input(&mut self.builder, daz, a);
@@ -3347,6 +3361,8 @@ impl<'a> Lifter<'a> {
             let b = &mut s.builder;
             let x = fp_input(b, daz, x);
             let y = fp_input(b, daz, y);
+            s.compare_exceptions(x, y, Self::signaling_predicate(cc));
+            let b = &mut s.builder;
             let fty = b.func.dfg.value_type(x);
             let ity = if fty == types::F32 {
                 types::I32

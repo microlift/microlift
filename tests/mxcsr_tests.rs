@@ -1025,3 +1025,24 @@ fn round_suppression_does_not_mask_invalid_signaling_nans() {
         }
     }
 }
+
+#[test]
+fn cmp_masks_use_the_immediate_to_distinguish_quiet_and_signaling_predicates() {
+    for v in [false, true] {
+        for imm in 0..8 {
+            for (value, snan) in [(0x7ff8000000000001, false), (0x7ff0000000000001, true)] {
+                let out = numeric_result(
+                    &[0x66, 0x0f, 0xc2, 0xc1, imm],
+                    [0; 2],
+                    [value, 0],
+                    0x1f80,
+                    v,
+                );
+                assert_eq!(
+                    out.mxcsr & 1,
+                    u32::from(snan || matches!(imm, 1 | 2 | 5 | 6))
+                );
+            }
+        }
+    }
+}
