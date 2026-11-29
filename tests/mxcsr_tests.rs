@@ -960,3 +960,24 @@ fn sqrt_precision_is_sticky_only_for_inexact_roots() {
         }
     }
 }
+
+#[test]
+fn width_conversions_raise_invalid_only_for_signaling_nan_operands() {
+    for v in [false, true] {
+        for (code, sn, qn) in [
+            (&[0xf3, 0x0f, 0x5a, 0xc1][..], 0x7f800001u64, 0x7fc00001),
+            (
+                &[0xf2, 0x0f, 0x5a, 0xc1][..],
+                0x7ff0000000000001,
+                0x7ff8000000000001,
+            ),
+        ] {
+            for (x, expected) in [(sn, 1), (qn, 0)] {
+                assert_eq!(
+                    numeric_result(code, [0; 2], [x, 0], 0x1f80, v).mxcsr & 1,
+                    expected
+                );
+            }
+        }
+    }
+}

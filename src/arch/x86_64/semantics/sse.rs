@@ -3030,6 +3030,8 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), bits);
         let x = self.fp_operand(x);
+        let (signaling, _) = self.fp_classes(x);
+        self.mxcsr_raise(signaling, 1);
         let r = self.builder.ins().fdemote(types::F32, x);
         let rounded = self.builder.ins().fpromote(types::F64, r);
         let rounded = self.builder.ins().fabs(rounded);
@@ -3088,6 +3090,8 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), bits);
         let x = self.fp_operand(x);
+        let (signaling, _) = self.fp_classes(x);
+        self.mxcsr_raise(signaling, 1);
         let r = self.builder.ins().fpromote(types::F64, x);
         self.builder
             .ins()
@@ -3158,6 +3162,12 @@ impl<'a> Lifter<'a> {
             let src = self.read_low_qword_src_vec(instruction, "cvtps2pd")?;
             let x = self.vec_bitcast(src, types::F32X4);
             let x = self.fp_operand(x);
+            // Only the low two singles participate, even for a register source.
+            for i in 0..2 {
+                let lane = self.builder.ins().extractlane(x, i);
+                let (signaling, _) = self.fp_classes(lane);
+                self.mxcsr_raise(signaling, 1);
+            }
             let f = self.builder.ins().fvpromote_low(x);
             let r = self.vec_bitcast(f, types::I64X2);
             self.set_xmm_vec(dst_idx, r);
