@@ -194,3 +194,11 @@ fn address_overridden_movsd_uses_the_string_counter() {
         .run();
     assert_eq!(out.exit, ExitReason::Ud2);
 }
+
+#[test]
+fn a_branch_can_bypass_the_register_defining_the_table_base() {
+    // JNE dispatch; MOV ECX,0x2000; dispatch: JMP [RCX+RAX*8]
+    let code = [0x75, 5, 0xb9, 0, 0x20, 0, 0, 0xff, 0x24, 0xc1];
+    let data = MemorySegment::new(0x2000, 0x1000u64.to_le_bytes().to_vec(), false);
+    assert!(analyze_jump_tables(&code, 0x1000, &[data]).is_empty());
+}

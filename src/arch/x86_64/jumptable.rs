@@ -119,6 +119,12 @@ fn match_jump_table(
     branch_targets: &BTreeSet<u64>,
 ) -> Option<JumpTable> {
     let jmp = &instrs[jmp_idx];
+    // An incoming branch can skip an earlier register definition.
+    let leader = branch_targets.range(..=jmp.ip()).next_back().map_or(0, |&target| {
+        instrs[..=jmp_idx].partition_point(|inst| inst.ip() < target)
+    });
+    let instrs = &instrs[leader..];
+    let jmp_idx = jmp_idx - leader;
 
     let (access, kind, add32) = match jmp.op0_kind() {
         // `jmp qword ptr [table + idx*8]`: the load is the dispatch.
