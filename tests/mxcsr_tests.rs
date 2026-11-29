@@ -915,3 +915,18 @@ fn directed_sqrt_compares_the_exact_square_on_both_sides_of_nearest() {
         }
     }
 }
+
+#[test]
+fn sqrt_signals_invalid_for_negative_inputs_and_signaling_nans() {
+    for v in [false, true] {
+        for (x, flag) in [
+            (0xbff0000000000000, 1),
+            (0x7ff0000000000042, 1),
+            (0x7ff8000000000042, 0),
+            (1u64 << 63, 0),
+        ] {
+            let out = numeric_result(&[0xf2, 0x0f, 0x51, 0xc1], [0; 2], [x, 0], 0x1f80, v);
+            assert_eq!(out.mxcsr & 0x3f, flag);
+        }
+    }
+}

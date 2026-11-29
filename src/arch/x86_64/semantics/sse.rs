@@ -1901,28 +1901,40 @@ impl<'a> Lifter<'a> {
     }
 
     /// Classify an operand before the comparison quiets any signaling NaN.
-    fn sse_compare_operand(&mut self, x: Value, daz: Value) -> (Value, Value, Value) {
-        let x = fp_input(&mut self.builder, daz, x);
-        let (ty, exp, quiet, normal) = if self.builder.func.dfg.value_type(x) == types::F32 {
-            (types::I32, 0x7f80_0000, 1 << 22, 1 << 23)
+    fn fp_classes(&mut self, x: Value) -> (Value, Value) {
+        let fty = self.builder.func.dfg.value_type(x);
+        let ty = fty.as_int();
+        let (exp, quiet, normal) = if fty.lane_type() == types::F32 {
+            (0x7f80_0000, 1 << 22, 1 << 23)
         } else {
-            (types::I64, 0x7ff0_0000_0000_0000, 1 << 51, 1 << 52)
+            (0x7ff0_0000_0000_0000, 1 << 51, 1 << 52)
         };
         let abs = self.builder.ins().fabs(x);
         let bits = self.builder.ins().bitcast(ty, MemFlagsData::new(), abs);
-        let nan = self.builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, bits, exp);
-        let low = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, bits, exp | quiet);
+        let inf = self.lane_iconst(ty, exp);
+        let quiet = self.lane_iconst(ty, exp | quiet);
+        let smallest = self.lane_iconst(ty, normal);
+        let zero = self.lane_iconst(ty, 0);
+        let nan = self.builder.ins().icmp(IntCC::SignedGreaterThan, bits, inf);
+        let low = self.builder.ins().icmp(IntCC::SignedLessThan, bits, quiet);
         let signaling = self.builder.ins().band(nan, low);
-        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
-        let tiny = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, bits, normal);
+        let nonzero = self.builder.ins().icmp(IntCC::NotEqual, bits, zero);
+        let tiny = self.builder.ins().icmp(IntCC::SignedLessThan, bits, smallest);
         let denormal = self.builder.ins().band(nonzero, tiny);
-        (x, signaling, denormal)
+        (signaling, denormal)
+    }
+
+    fn lane_iconst(&mut self, ty: Type, value: i64) -> Value {
+        let scalar = self.builder.ins().iconst(ty.lane_type(), value);
+        if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
     }
 
     fn sse_compare_flags(&mut self, op: Mnemonic, a: Value, b: Value) -> crate::Result<()> {
         let daz = self.mxcsr_daz();
-        let (a, snan_a, denorm_a) = self.sse_compare_operand(a, daz);
-        let (b, snan_b, denorm_b) = self.sse_compare_operand(b, daz);
+        let a = fp_input(&mut self.builder, daz, a);
+        let b = fp_input(&mut self.builder, daz, b);
+        let (snan_a, denorm_a) = self.fp_classes(a);
+        let (snan_b, denorm_b) = self.fp_classes(b);
         let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
         let invalid = if matches!(op, Mnemonic::Comiss | Mnemonic::Comisd) {
             unord
@@ -2575,6 +2587,11 @@ impl<'a> Lifter<'a> {
     pub(super) fn round_sqrt(&mut self, x: Value, nearest: Value) -> Value {
         let ty = self.builder.func.dfg.value_type(x);
         let int = if ty == types::F32 { types::I32 } else { types::I64 };
+        let (signaling, _) = self.fp_classes(x);
+        let zero = if ty == types::F32 { self.builder.ins().f32const(0.0) } else { self.builder.ins().f64const(0.0) };
+        let negative = self.builder.ins().fcmp(FloatCC::LessThan, x, zero);
+        let invalid = self.builder.ins().bor(negative, signaling);
+        self.mxcsr_raise(invalid, 1);
         let b = &mut self.builder;
         let rbits = b.ins().bitcast(int, MemFlagsData::new(), nearest);
         let (above, below) = if ty == types::F32 {
@@ -2608,7 +2625,6 @@ impl<'a> Lifter<'a> {
             (b.ins().icmp(IntCC::UnsignedGreaterThan, square, exact),
              b.ins().icmp(IntCC::UnsignedLessThan, square, exact))
         };
-        let zero = if ty == types::F32 { b.ins().f32const(0.0) } else { b.ins().f64const(0.0) };
         let pos = b.ins().fcmp(FloatCC::GreaterThan, x, zero);
         let inf = if ty == types::F32 { b.ins().f32const(f32::INFINITY) } else { b.ins().f64const(f64::INFINITY) };
         let finite = b.ins().fcmp(FloatCC::LessThan, x, inf);
