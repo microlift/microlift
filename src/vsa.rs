@@ -780,7 +780,7 @@ impl ValueSetAnalyzer {
         state: &RegisterValueSet,
         indices: &HashMap<u64, usize>,
     ) {
-        if self.merge(target_ip, state) && let Some(&idx) = indices.get(&target_ip) {
+        if let Some(&idx) = indices.get(&target_ip) && self.merge(target_ip, state) {
             self.worklist.push_back(idx);
         }
     }

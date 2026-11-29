@@ -1228,3 +1228,10 @@ fn additional_reanalysis_replaces_register_facts() {
         assert_eq!(vsa.indirect_jump_targets(&instructions[1]), Some(vec![u64::from(value)]));
     }
 }
+
+#[test]
+fn additional_external_successors_have_no_instruction_state() {
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&decode_at(&[0xeb, 0x10], 0x1000));
+    assert!(!vsa.value_sets.contains_key(&0x1012));
+}
