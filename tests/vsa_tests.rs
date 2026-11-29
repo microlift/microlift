@@ -1272,3 +1272,8 @@ fn series_dispatch_after_arithmetic_shift_of_word() {
 fn series_dispatch_after_rotating_pointer_bytes() {
     assert_eq!(dispatch_after(&[0xb8, 0x12, 0x34, 0x56, 0x78, 0xc1, 0xc8, 8]), Some(vec![0x12785634]));
 }
+
+#[test]
+fn series_dispatch_after_converting_big_endian_address() {
+    assert_eq!(dispatch_after(&[0xb8, 0, 0, 0x10, 0, 0x0f, 0xc8]), Some(vec![0x1000]));
+}

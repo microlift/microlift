@@ -662,6 +662,14 @@ impl ValueSetAnalyzer {
                 };
                 write_reg(&mut out, dst, value);
             }
+            Mnemonic::Bswap if matches!(inst.op0_register().size(), 4 | 8) => {
+                let dst = inst.op0_register();
+                let value = read_reg(state, dst).map_finite(|v| match dst.size() {
+                    4 => i64::from((v as u32).swap_bytes()),
+                    _ => v.swap_bytes(),
+                });
+                write_reg(&mut out, dst, value);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
