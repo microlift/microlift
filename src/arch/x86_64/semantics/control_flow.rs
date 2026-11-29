@@ -20,7 +20,7 @@ impl<'a> Lifter<'a> {
                 // Tail `JMP` to a known import: jump straight into it; its `RET` returns to our caller.
                 if !self.config.analysis_mode
                     && self.is_import(target)
-                    && self.emit_import_tail_jump(target)?
+                    && self.emit_import_tail_jump(target, false)?
                 {
                     return Ok(());
                 }
@@ -33,6 +33,12 @@ impl<'a> Lifter<'a> {
                 self.emit_runtime_indirect_jump(target_val)?;
             }
             OpKind::Memory => {
+                if !self.config.analysis_mode
+                    && let Some(slot) = self.import_pointer_slot(instruction)
+                    && self.emit_import_tail_jump(slot, true)?
+                {
+                    return Ok(());
+                }
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 let target_val = self
                     .builder
@@ -239,16 +245,8 @@ impl<'a> Lifter<'a> {
                 self.emit_indirect_call_exit(target_val)
             }
             OpKind::Memory => {
-                if (instruction.memory_base() == Register::RIP
-                    || (instruction.memory_base() == Register::EIP
-                        && self.config.address_mode == crate::core::AddressMode::Direct))
-                    && instruction.memory_index() == Register::None
-                    && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
-                {
-                    let slot_va = instruction.memory_displacement64();
-                    if self.is_import(slot_va) {
-                        return self.emit_import_call(slot_va);
-                    }
+                if let Some(slot) = self.import_pointer_slot(instruction) {
+                    return self.emit_import_call(slot);
                 }
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 let target_val = self
@@ -296,6 +294,20 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    fn import_pointer_slot(&mut self, instruction: &Instruction) -> Option<u64> {
+        if (instruction.memory_base() == Register::RIP
+            || (instruction.memory_base() == Register::EIP
+                && self.config.address_mode == crate::core::AddressMode::Direct))
+            && instruction.memory_index() == Register::None
+            && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
+        {
+            let slot = instruction.ip_rel_memory_address();
+            self.is_import(slot).then_some(slot)
+        } else {
+            None
+        }
+    }
+
     /// Dispatch a call to a registered import: bridge, fast inline call or slow `ImportedFunctionCall` exit, in that order.
     fn emit_import_call(&mut self, import_va: u64) -> crate::Result<()> {
         if let Some(ImportKind::Bridge(bridge)) = self.lookup_import(import_va) {
@@ -306,14 +318,18 @@ impl<'a> Lifter<'a> {
         }
         match self.fast_call_for(import_va) {
             Some(fast_call) => self.emit_fast_import_call(fast_call),
-            None => self.emit_import_slow_exit(import_va),
+            None => {
+                self.get_block(self.current_ip);
+                self.emit_import_slow_exit(import_va, None)
+            }
         }
     }
 
     /// Emit an import reached by tail `JMP`: the call inline, then the return its `RET` would perform.
-    /// Returns `false` for a slow import or a fast one whose ABI cannot place its arguments; the caller emits the ordinary exit.
+    /// Slow direct targets keep the ordinary jump exit. A registered pointer slot instead
+    /// names the import itself. Service that import with the caller's return address as its resume PC.
     /// The return address is popped before the call so stack arguments sit at `RSP+0`.
-    fn emit_import_tail_jump(&mut self, import_va: u64) -> crate::Result<bool> {
+    fn emit_import_tail_jump(&mut self, import_va: u64, pointer_slot: bool) -> crate::Result<bool> {
         let bridge = match self.lookup_import(import_va) {
             Some(ImportKind::Bridge(b)) => Some(b),
             _ => None,
@@ -322,7 +338,7 @@ impl<'a> Lifter<'a> {
             Some(_) => None,
             None => self.fast_call_for(import_va),
         };
-        if bridge.is_none() && fast.is_none() {
+        if !pointer_slot && bridge.is_none() && fast.is_none() {
             return Ok(false);
         }
 
@@ -346,24 +362,24 @@ impl<'a> Lifter<'a> {
                 )?;
             }
             (None, Some(fast_call)) => self.emit_fast_import_call(fast_call)?,
-            (None, None) => unreachable!("checked above"),
+            (None, None) => {
+                self.emit_import_slow_exit(import_va, Some(ret_ip))?;
+                return Ok(true);
+            }
         }
 
         self.emit_return_dispatch(ret_ip)?;
         Ok(true)
     }
 
-    /// `ImportedFunctionCall` VM exit for a direct import call; `current_ip` (the next instruction) is stored as RIP.
-    fn emit_import_slow_exit(&mut self, import_va: u64) -> crate::Result<()> {
-        // Ensure the resume block exists even without VmResumptionPoints::All.
-        self.get_block(self.current_ip);
-
+    /// Park a slow import at its resume PC (the instruction after CALL by default).
+    fn emit_import_slow_exit(&mut self, import_va: u64, resume: Option<Value>) -> crate::Result<()> {
         let ctx_ptr = self.builder.use_var(self.state.context_ptr);
         let va_val = self.runtime_addr(import_va);
         let va_offset = <X86_64 as GuestArch>::imported_function_va_offset();
         self.ctx_store(va_val, ctx_ptr, va_offset);
 
-        self.sync_to_context(None, ExitReason::ImportedFunctionCall)?;
+        self.sync_to_context(resume, ExitReason::ImportedFunctionCall)?;
         self.emit_host_return();
         self.block_terminated = true;
         Ok(())
