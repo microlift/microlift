@@ -779,3 +779,14 @@ fn rev16_and_rev32_preserve_the_order_of_reversal_groups() {
     assert_eq!(out.x[2], 0x6745_2301_efcd_ab89);
     assert_eq!(out.x[3], 0xab89_efcd);
 }
+
+#[test]
+fn extr_uses_both_inputs_at_the_encoded_register_width() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 3;
+    ctx.x[2] = 0xabcd_0000_8000_0018;
+    let out = run(&[0x93c2_0c20, 0x1382_7c23, 0x93c2_0024, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], (3u64 << 61) | (ctx.x[2] >> 3));
+    assert_eq!(out.x[3], 7);
+    assert_eq!(out.x[4], ctx.x[2]);
+}

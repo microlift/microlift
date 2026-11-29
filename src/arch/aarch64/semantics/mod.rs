@@ -69,6 +69,7 @@ impl<'a> Lifter64<'a> {
             Opcode::MSUB => self.handle_madd(op0, op1, op2, op3, true),
             Opcode::UDIV => self.handle_div(op0, op1, op2, false),
             Opcode::SDIV => self.handle_div(op0, op1, op2, true),
+            Opcode::EXTR => self.handle_extr(op0, op1, op2, op3),
             Opcode::LSLV => self.handle_shift_var(op0, op1, op2, ShiftStyle::LSL),
             Opcode::LSRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::LSR),
             Opcode::ASRV => self.handle_shift_var(op0, op1, op2, ShiftStyle::ASR),
@@ -519,6 +520,23 @@ impl<'a> Lifter64<'a> {
             self.builder.ins().iadd(a, prod)
         };
         self.write_reg_val(d, false, ty, result);
+        Ok(())
+    }
+
+    fn handle_extr(&mut self, dst: Operand, hi: Operand, lo: Operand, shift: Operand) -> crate::Result<()> {
+        let (rd, size, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("extr", dst))?;
+        let Operand::Immediate(amount) = shift else { return Err(Self::bad_operand("extr", shift)); };
+        let ty = size_ty(size);
+        let low = self.read_source(lo, ty)?;
+        let result = if amount == 0 {
+            low
+        } else {
+            let high = self.read_source(hi, ty)?;
+            let lower = self.builder.ins().ushr_imm_u(low, i64::from(amount));
+            let upper = self.builder.ins().ishl_imm_u(high, i64::from(ty.bits() - amount));
+            self.builder.ins().bor(upper, lower)
+        };
+        self.write_reg_val(rd, false, ty, result);
         Ok(())
     }
 
