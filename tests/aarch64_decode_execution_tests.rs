@@ -640,3 +640,15 @@ fn single_exclusive_loads_require_fixed_status_and_pair_registers() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn rcpc_loads_require_the_fixed_source_field() {
+    for (bad, good) in [
+        (0xf8be_c020, 0xf8bf_c020), // ldapr x0, [x1]
+        (0x38be_c020, 0x38bf_c020), // ldaprb w0, [x1]
+        (0x78be_c020, 0x78bf_c020), // ldaprh w0, [x1]
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
