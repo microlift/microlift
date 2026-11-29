@@ -1249,3 +1249,18 @@ fn directed_products_compare_full_precision_significands() {
         assert_eq!(out.xmm.0[0], [one + 3, (one + 2) | (1 << 63)]);
     }
 }
+
+#[test]
+fn directed_quotients_use_an_exact_remainder() {
+    for v in [false, true] {
+        let third = (1f64 / 3.).to_bits();
+        let out = numeric_result(
+            &[0x66, 0x0f, 0x5e, 0xc1],
+            [1f64.to_bits(), (-1f64).to_bits()],
+            [3f64.to_bits(); 2],
+            0x5f80,
+            v,
+        );
+        assert_eq!(out.xmm.0[0], [third + 1, third | (1 << 63)]);
+    }
+}

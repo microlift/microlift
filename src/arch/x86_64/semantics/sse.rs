@@ -1482,7 +1482,7 @@ impl<'a> Lifter<'a> {
         packed
     }
 
-    fn fp_muldiv_lane(&mut self, _op: FpOp, a: Value, b: Value, r: Value) -> Value {
+    fn fp_muldiv_lane(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
         let single = self.builder.func.dfg.value_type(r) == types::F32;
         let (p, bias) = if single { (23, 127) } else { (52, 1023) };
         let (am, ae) = self.fp_parts(a, p);
@@ -1495,15 +1495,27 @@ impl<'a> Lifter<'a> {
         let one = self.builder.ins().iconst(types::I64, 1);
         let one = extend(self, one);
         // The normalized exact significand is the ratio num / den.
-        let num = self.builder.ins().imul(am, bm);
-        let top = self.builder.ins().ishl_imm_u(one, 2 * p + 1);
-        let high = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, num, top);
-        let carry = self.builder.ins().uextend(types::I64, high);
-        let shift = self.builder.ins().iadd_imm_s(carry, p);
-        let den = self.builder.ins().ishl(one, shift);
-        let exp = self.builder.ins().iadd(ae, be);
-        let exp = self.builder.ins().iadd_imm_s(exp, -bias);
-        let exp = self.builder.ins().iadd(exp, carry);
+        let (num, den, exp) = if op == FpOp::Mul {
+            let num = self.builder.ins().imul(am, bm);
+            let top = self.builder.ins().ishl_imm_u(one, 2 * p + 1);
+            let high = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, num, top);
+            let carry = self.builder.ins().uextend(types::I64, high);
+            let shift = self.builder.ins().iadd_imm_s(carry, p);
+            let den = self.builder.ins().ishl(one, shift);
+            let exp = self.builder.ins().iadd(ae, be);
+            let exp = self.builder.ins().iadd_imm_s(exp, -bias);
+            let exp = self.builder.ins().iadd(exp, carry);
+            (num, den, exp)
+        } else {
+            let low = self.builder.ins().icmp(IntCC::UnsignedLessThan, am, bm);
+            let borrow = self.builder.ins().uextend(types::I64, low);
+            let shift = self.builder.ins().iadd_imm_s(borrow, p);
+            let num = self.builder.ins().ishl(am, shift);
+            let exp = self.builder.ins().isub(ae, be);
+            let exp = self.builder.ins().iadd_imm_s(exp, bias);
+            let exp = self.builder.ins().isub(exp, borrow);
+            (num, bm, exp)
+        };
         let rounded = self.builder.ins().imul(rm, den);
         let equal_exp = self.builder.ins().icmp(IntCC::Equal, re, exp);
         let larger_mant = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, rounded, num);
@@ -1574,7 +1586,7 @@ impl<'a> Lifter<'a> {
         self.mxcsr_raise(denormal, 2);
         let r = if matches!(op, FpOp::Add | FpOp::Sub) {
             self.fp_sum(op, a, b, r)
-        } else if op == FpOp::Mul { self.fp_muldiv(op, a, b, r) } else { r };
+        } else { self.fp_muldiv(op, a, b, r) };
         let (_, subnormal) = self.fp_classes(r);
         let mxcsr = self.mxcsr_value();
         let mask = (1 << 15) | (1 << 11);
