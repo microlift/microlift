@@ -63,7 +63,11 @@ impl LinkTable {
             return;
         }
         // Older rows move back one way; whatever was last falls out.
-        self.rows[set.clone()].rotate_right(1);
+        let last = self.rows[set.clone()]
+            .iter()
+            .position(|row| row.guest_pc == 0)
+            .map_or(set.end - 1, |way| set.start + way);
+        self.rows[set.start..=last].rotate_right(1);
         self.rows[set.start] = entry;
     }
 
@@ -190,4 +194,19 @@ mod tests {
         assert!(table.get(0x1000).is_none());
         assert!(table.get(0x1000 + span).is_some());
     }
+    #[test]
+    fn a_new_row_uses_the_vacancy_left_by_a_retraction() {
+        let config = BlockLinkConfig::new(16).with_ways(2);
+        let mut table = LinkTable::new(config);
+        let a = 0x1000;
+        let b = a + config.span();
+        let c = b + config.span();
+        table.publish(row(a));
+        table.publish(row(b));
+        assert!(table.retract(b));
+        table.publish(row(c));
+        assert_eq!(table.get(a), Some(&row(a)));
+        assert_eq!(table.get(c), Some(&row(c)));
+    }
+
 }
