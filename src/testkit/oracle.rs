@@ -43,6 +43,7 @@ const ZF: u64 = 1 << 6;
 const SF: u64 = 1 << 7;
 const DF: u64 = 1 << 10;
 const OF: u64 = 1 << 11;
+const MODELED_RFLAGS: u64 = CF | PF | AF | ZF | SF | DF | OF;
 
 impl CpuState {
     pub fn zeroed() -> Self {
@@ -289,8 +290,9 @@ pub fn diff_states(a: &CpuState, b: &CpuState, opts: DiffOptions) -> StateDiff {
             d.gpr.push((i, a.gpr[i], b.gpr[i]));
         }
     }
-    if a.rflags != b.rflags {
-        d.rflags = Some((a.rflags, b.rflags));
+    let flags = (a.rflags & MODELED_RFLAGS, b.rflags & MODELED_RFLAGS);
+    if flags.0 != flags.1 {
+        d.rflags = Some(flags);
     }
     if opts.compare_rip && a.rip != b.rip {
         d.rip = Some((a.rip, b.rip));
@@ -477,16 +479,6 @@ pub mod unicorn {
         RegisterX86::XMM15,
     ];
 
-    const RFLAGS_MASK: u64 = {
-        const CF: u64 = 1 << 0;
-        const PF: u64 = 1 << 2;
-        const AF: u64 = 1 << 4;
-        const ZF: u64 = 1 << 6;
-        const SF: u64 = 1 << 7;
-        const DF: u64 = 1 << 10;
-        const OF: u64 = 1 << 11;
-        CF | PF | AF | ZF | SF | DF | OF
-    };
     // Bit 1 of EFLAGS is reserved and reads 1.
     const RFLAGS_RESERVED: u64 = 1 << 1;
 
@@ -521,7 +513,7 @@ pub mod unicorn {
             uc.reg_write(RegisterX86::RIP, st.rip)?;
             uc.reg_write(
                 RegisterX86::EFLAGS,
-                (st.rflags & RFLAGS_MASK) | RFLAGS_RESERVED,
+                (st.rflags & super::MODELED_RFLAGS) | RFLAGS_RESERVED,
             )?;
             // Segment bases, so `fs:`/`gs:` accesses hit the same TLS buffer as Microlift.
             uc.reg_write(RegisterX86::FS_BASE, st.fs_base)?;
@@ -545,7 +537,7 @@ pub mod unicorn {
             st.fs_base = uc.reg_read(RegisterX86::FS_BASE).unwrap_or(0);
             st.gs_base = uc.reg_read(RegisterX86::GS_BASE).unwrap_or(0);
             st.rip = uc.reg_read(RegisterX86::RIP).unwrap_or(0);
-            st.rflags = uc.reg_read(RegisterX86::EFLAGS).unwrap_or(0) & RFLAGS_MASK;
+            st.rflags = uc.reg_read(RegisterX86::EFLAGS).unwrap_or(0) & super::MODELED_RFLAGS;
             for (i, &reg) in XMM_REG.iter().enumerate() {
                 if let Ok(bytes) = uc.reg_read_long(reg) {
                     if bytes.len() >= 16 {

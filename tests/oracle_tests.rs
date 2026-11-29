@@ -117,3 +117,13 @@ fn additional_mxcsr_rounding_mode_survives_oracle_state_conversion() {
     CpuState::from_ctx(&seed).apply_to_ctx(&mut recovered);
     assert_eq!(recovered.mxcsr, seed.mxcsr);
 }
+
+#[test]
+fn additional_reserved_eflags_bits_do_not_cause_an_oracle_difference() {
+    let a = CpuState::zeroed();
+    let mut b = a;
+    b.rflags = 2; // EFLAGS bit one reads as one on hardware.
+    assert!(diff_states(&a, &b, DiffOptions::default()).is_empty());
+    b.rflags |= 1; // CF is modeled and must still differ.
+    assert!(!diff_states(&a, &b, DiffOptions::default()).is_empty());
+}
