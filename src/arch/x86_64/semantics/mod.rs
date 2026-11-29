@@ -869,6 +869,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Emms => |this, i| this.handle_emms(i),
         // `FNOP`/`WAIT` do nothing (`9B` is the prefix iced splits off `FSTENV`/`FCLEX`/`FINIT`).
         Mnemonic::Fnop | Mnemonic::Wait => |this, i| this.handle_fpu_nop(i),
+        Mnemonic::Fnsave => |this, i| this.handle_fnsave(i),
         Mnemonic::Fnstenv => |this, i| this.handle_fnstenv(i),
         Mnemonic::Fldenv => |this, i| this.handle_fldenv(i),
         Mnemonic::Fxsave | Mnemonic::Fxsave64 => |this, i| this.handle_fxsave(i),

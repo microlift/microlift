@@ -1983,3 +1983,36 @@ fn frndint_retains_negative_zero_and_can_round_up_to_positive_two_to_63() {
         assert_eq!(out.fpu_sw & 0x221, status);
     }
 }
+
+#[test]
+fn fnsave_writes_logical_slots_at_both_widths_then_resets_the_fpu() {
+    for narrow in [false, true] {
+        let mut image = [0xa5; 112];
+        let mut c = stack_context(0xff, true);
+        c.fpu_top = 5;
+        c.rax = image.as_mut_ptr() as u64;
+        for i in 0..8 {
+            c.fpr[i] = [(1 << 63) + i as u64, 0x4000 + i as u64];
+        }
+        let op = if narrow {
+            &[0x66, 0xdd, 0x30, 0xc3][..]
+        } else {
+            &[0xdd, 0x30, 0xc3][..]
+        };
+        let out = run_test(op, c);
+        let start = if narrow { 14 } else { 28 };
+        for i in 0..8 {
+            let j = start + i * 10;
+            assert_eq!(&image[j..j + 8], &c.fpr[(5 + i) % 8][0].to_le_bytes());
+            assert_eq!(
+                &image[j + 8..j + 10],
+                &(c.fpr[(5 + i) % 8][1] as u16).to_le_bytes()
+            );
+        }
+        assert_eq!(image[start + 80], 0xa5);
+        assert_eq!(
+            (out.fpu_top, out.fpu_tag, out.fpu_sw, out.fpu_cw),
+            (0, 0, 0, 0x37f)
+        );
+    }
+}

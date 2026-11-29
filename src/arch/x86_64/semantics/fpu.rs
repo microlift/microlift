@@ -1844,8 +1844,8 @@ impl<'a> Lifter<'a> {
     /// The x87 environment operand width: `m14byte` (16-bit operand size) or `m28byte` (the 64-bit-mode default).
     fn fpu_env_is_32bit(instruction: &Instruction, who: &str) -> crate::Result<bool> {
         match instruction.memory_size() {
-            MemorySize::FpuEnv28 => Ok(true),
-            MemorySize::FpuEnv14 => Ok(false),
+            MemorySize::FpuEnv28 | MemorySize::FpuState108 => Ok(true),
+            MemorySize::FpuEnv14 | MemorySize::FpuState94 => Ok(false),
             other => Err(MicroliftError::UnsupportedInstruction {
                 mnemonic: format!("{}-{:?}", who, other),
             }),
@@ -1859,6 +1859,22 @@ impl<'a> Lifter<'a> {
         let wide = Self::fpu_env_is_32bit(instruction, "fnstenv")?;
         let ptr = self.get_mem_ptr(instruction, 0)?;
 
+        self.fpu_store_environment(ptr, wide);
+        let ctx = self.fpu_ctx_ptr();
+        let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
+        let cw = self.ctx_load(types::I16, ctx, cw_off);
+
+        // FNSTENV masks all six floating-point exceptions.
+        let masked = self.builder.ins().bor_imm_u(cw, 0x3F);
+        self.ctx_store(masked, ctx, cw_off);
+        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, sw_off);
+        let sw = self.builder.ins().band_imm_u(sw, !0x8080);
+        self.ctx_store(sw, ctx, sw_off);
+        Ok(())
+    }
+
+    fn fpu_store_environment(&mut self, ptr: Value, wide: bool) {
         let ctx = self.fpu_ctx_ptr();
         let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
         let cw = self.ctx_load(types::I16, ctx, cw_off);
@@ -1886,15 +1902,20 @@ impl<'a> Lifter<'a> {
         self.builder
             .ins()
             .store(self.guest_flags, tw, ptr, stride * 2);
+    }
 
-        // FNSTENV masks all six floating-point exceptions.
-        let masked = self.builder.ins().bor_imm_u(cw, 0x3F);
-        self.ctx_store(masked, ctx, cw_off);
-        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
-        let sw = self.ctx_load(types::I16, ctx, sw_off);
-        let sw = self.builder.ins().band_imm_u(sw, !0x8080);
-        self.ctx_store(sw, ctx, sw_off);
-        Ok(())
+    pub(super) fn handle_fnsave(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let wide = Self::fpu_env_is_32bit(instruction, "fnsave")?;
+        let ptr = self.get_mem_ptr(instruction, 0)?;
+        self.fpu_store_environment(ptr, wide);
+        for i in 0..8 {
+            let off = (if wide { 28 } else { 14 }) + 10 * i as i32;
+            let (mant, se) = self.fpu_read_st_raw(i);
+            let se = self.builder.ins().ireduce(types::I16, se);
+            self.builder.ins().store(self.guest_flags, mant, ptr, off);
+            self.builder.ins().store(self.guest_flags, se, ptr, off + 8);
+        }
+        self.handle_fninit(instruction)
     }
 
     /// FXSAVE m512byte - save the legacy x87 and SSE state image.
