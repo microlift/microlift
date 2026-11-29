@@ -621,6 +621,13 @@ impl ValueSetAnalyzer {
                 let step = if inst.mnemonic() == Mnemonic::Inc { 1 } else { -1 };
                 write_reg(&mut out, dst, read_reg(state, dst).abstract_add(&ValueSet::Constant(step)));
             }
+            Mnemonic::Not | Mnemonic::Neg if inst.op0_kind() == OpKind::Register => {
+                let dst = inst.op0_register();
+                let value = read_reg(state, dst).map_finite(|v| {
+                    if inst.mnemonic() == Mnemonic::Neg { v.wrapping_neg() } else { !v }
+                });
+                write_reg(&mut out, dst, value);
+            }
             Mnemonic::Lea => {
                 if inst.op0_kind() == OpKind::Register {
                     let base = inst.memory_base();
