@@ -922,11 +922,22 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    fn fpu_write_unary(&mut self, result: F80) {
+        let empty = self.fpu_empty(0);
+        let blocked = self.fpu_exception(empty, 0x41);
+        let done = self.fpu_begin_result(blocked);
+        let (mant, se) = self.fpu_indefinite_if(empty, result);
+        let top = self.fpu_load_top();
+        self.fpu_write_phys_raw(top, mant, se);
+        self.fpu_set_tag_phys(top, true);
+        self.fpu_end_result(done);
+    }
+
     /// FABS - clear the sign bit of `ST(0)` (exact).
     pub(super) fn handle_fabs(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (mant, se) = self.fpu_read_st_raw(0);
         let se = self.builder.ins().band_imm_u(se, 0x7FFF);
-        self.fpu_write_st_raw(0, mant, se);
+        self.fpu_write_unary((mant, se));
         self.fpu_clear_c1();
         Ok(())
     }
@@ -935,7 +946,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fchs(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (mant, se) = self.fpu_read_st_raw(0);
         let se = self.builder.ins().bxor_imm_u(se, 0x8000);
-        self.fpu_write_st_raw(0, mant, se);
+        self.fpu_write_unary((mant, se));
         self.fpu_clear_c1();
         Ok(())
     }
@@ -944,7 +955,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fsqrt(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         let (m, se) = self.fpu_read_st_raw(0);
         let (rm, rse) = self.f80_value_kernel(F80Kernel::Sqrt, &[m, se]);
-        self.fpu_write_st_raw(0, rm, rse);
+        self.fpu_write_unary((rm, rse));
         Ok(())
     }
     // `FSIN`/`FCOS`/`FSINCOS`/`FPTAN` share one out-of-range protocol and kernel.
@@ -984,8 +995,10 @@ impl<'a> Lifter<'a> {
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
         let nm = self.builder.ins().select(out_of_range, m, rm);
         let nse = self.builder.ins().select(out_of_range, se, rse);
-        self.fpu_write_st_raw(0, nm, nse);
-        self.fpu_trig_store_c2(out_of_range);
+        let empty = self.fpu_empty(0);
+        self.fpu_write_unary((nm, nse));
+        let range_error = self.builder.ins().band_not(out_of_range, empty);
+        self.fpu_trig_store_c2(range_error);
         Ok(())
     }
 
@@ -996,8 +1009,10 @@ impl<'a> Lifter<'a> {
         let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
         let nm = self.builder.ins().select(out_of_range, m, rm);
         let nse = self.builder.ins().select(out_of_range, se, rse);
-        self.fpu_write_st_raw(0, nm, nse);
-        self.fpu_trig_store_c2(out_of_range);
+        let empty = self.fpu_empty(0);
+        self.fpu_write_unary((nm, nse));
+        let range_error = self.builder.ins().band_not(out_of_range, empty);
+        self.fpu_trig_store_c2(range_error);
         Ok(())
     }
 

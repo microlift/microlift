@@ -1369,3 +1369,17 @@ fn popping_arithmetic_installs_the_masked_fault_in_its_destination() {
         }
     }
 }
+
+#[test]
+fn unary_operations_cannot_read_old_data_from_an_empty_register() {
+    for op in [0xe0, 0xe1, 0xfa, 0xfe, 0xff] {
+        for masked in [false, true] {
+            let mut ctx = stack_context(0, masked);
+            ctx.fpr[0] = [1 << 63, 0x4041];
+            let out = run_test(&[0xd9, op, 0xc3], ctx);
+            assert_eq!(out.fpu_sw & 0x441, 0x41);
+            assert_eq!(out.fpu_tag, u16::from(masked));
+            assert_eq!(out.fpr[0], if masked { INDEFINITE } else { ctx.fpr[0] });
+        }
+    }
+}
