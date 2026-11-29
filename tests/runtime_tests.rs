@@ -396,3 +396,17 @@ fn empty_dependency_ranges_cover_no_pages_or_bytes() {
     assert!(cache.invalidate_range(0x20ff, 2).is_empty());
     assert!(cache.peek(DEFAULT_LIFT_BASE).is_some());
 }
+
+#[test]
+fn invalidating_an_old_region_keeps_replacement_entries_indexed() {
+    let mut cache = CodeCache::new();
+    let mut old = caller();
+    old.resume_points = vec![DEFAULT_LIFT_BASE, DEFAULT_LIFT_BASE + 1];
+    cache.insert(old);
+    let mut replacement = callee();
+    replacement.resume_points = vec![DEFAULT_LIFT_BASE + 1];
+    replacement.covered = vec![DEFAULT_LIFT_BASE + 0x40..DEFAULT_LIFT_BASE + 0x48];
+    cache.insert(replacement);
+    assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE, 1), [DEFAULT_LIFT_BASE]);
+    assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE + 0x40, 1), [DEFAULT_LIFT_BASE + 1]);
+}

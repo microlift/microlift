@@ -324,8 +324,16 @@ impl CodeCache {
     /// Records `translation` and makes it findable at every resume point (none: never found by address).
     pub fn insert(&mut self, translation: Translation) -> Arc<Translation> {
         let translation = Arc::new(translation);
+        let mut displaced = HashMap::new();
         for &pc in &translation.resume_points {
-            self.by_resume_point.insert(pc, Arc::clone(&translation));
+            if let Some(old) = self.by_resume_point.insert(pc, Arc::clone(&translation)) {
+                displaced.entry(Arc::as_ptr(&old)).or_insert(old);
+            }
+        }
+        for old in displaced.values() {
+            if old.covered != translation.covered || old.data_dependencies != translation.data_dependencies {
+                self.prune_pages(old);
+            }
         }
         // Every resume point, so the sweep finds this after earlier invalidations removed some.
         // A replacement lists the same addresses again; keep each once, or every tier-up
@@ -467,14 +475,7 @@ impl CodeCache {
         }
 
         for translation in &doomed {
-            for page in translation.pages() {
-                if let Some(entries) = self.pages.get_mut(&page) {
-                    entries.retain(|pc| translation.resume_points.binary_search(pc).is_err());
-                    if entries.is_empty() {
-                        self.pages.remove(&page);
-                    }
-                }
-            }
+            self.prune_pages(translation);
         }
 
         // Clear cells pointing at the dying translation and forget cells belonging to it.
@@ -490,6 +491,19 @@ impl CodeCache {
         // Held, not dropped: another thread may be executing it until `reclaim`.
         self.retired.extend(doomed);
         unpublished
+    }
+
+    /// A displaced resume point may still belong to a replacement on the same page.
+    fn prune_pages(&mut self, old: &Translation) {
+        for page in old.pages() {
+            if let Some(entries) = self.pages.get_mut(&page) {
+                entries.retain(|pc| self.by_resume_point.get(pc)
+                    .is_some_and(|active| active.depends_on(page << PAGE_SHIFT, 1 << PAGE_SHIFT)));
+                if entries.is_empty() {
+                    self.pages.remove(&page);
+                }
+            }
+        }
     }
 
     /// Drops every cell reference owned by `translation` (else its `Arc` lives forever and installs write into it).
@@ -530,5 +544,35 @@ impl CodeCache {
 
     pub fn retired_count(&self) -> usize {
         self.retired.len()
+    }
+}
+
+#[cfg(test)]
+mod page_index_tests {
+    use super::*;
+
+    fn region(points: &[u64], code: Range<u64>) -> Translation {
+        struct Owner;
+        impl CodeOwner for Owner {}
+        let compiled = CompiledRegion {
+            entry: std::ptr::null(),
+            link_target: std::ptr::null(),
+            link_cells: std::ptr::null_mut(),
+        };
+        Translation::from_owned(compiled, 0, points.to_vec(), vec![code], vec![], vec![], Arc::new(Owner))
+    }
+
+    #[test]
+    fn replaced_addresses_only_occupy_pages_the_current_region_covers() {
+        let mut cache = CodeCache::new();
+        cache.insert(region(&[10, 20], 0x1000..0x1008));
+        cache.insert(region(&[20], 0x2000..0x2008));
+        assert_eq!(cache.invalidate_range(0x1000, 1), [10]);
+        assert!(!cache.pages.contains_key(&1));
+        assert_eq!(cache.pages[&2], [20]);
+
+        cache.insert(region(&[20], 0x3000..0x3008));
+        assert!(!cache.pages.contains_key(&2));
+        assert_eq!(cache.pages[&3], [20]);
     }
 }
