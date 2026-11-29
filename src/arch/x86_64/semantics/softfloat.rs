@@ -144,6 +144,45 @@ fn round_significand(b: &mut FunctionBuilder, sig: Value, inc: Value) -> (Value,
     (sig_final, exp_carry)
 }
 
+/// Round directly from an extended significand and its discarded tail at the guest precision.
+fn round_controlled(b: &mut FunctionBuilder, cw: Value, negative: Value, q: Value,
+                    nearest: Value, inexact: Value) -> (Value, Value, Value, Value) {
+    let pc = b.ins().band_imm_u(cw, 0x300);
+    let single = b.ins().icmp_imm_s(IntCC::Equal, pc, 0);
+    let double = b.ins().icmp_imm_s(IntCC::Equal, pc, 0x200);
+    let single_unit = b.ins().iconst(types::I64, 1i64 << 40);
+    let double_unit = b.ins().iconst(types::I64, 1 << 11);
+    let one = b.ins().iconst(types::I64, 1);
+    let unit = b.ins().select(double, double_unit, one);
+    let unit = b.ins().select(single, single_unit, unit);
+    let mask = b.ins().iadd_imm_s(unit, -1);
+    let tail = b.ins().band(q, mask);
+    let kept = b.ins().band_not(q, mask);
+    let half = b.ins().ushr_imm_u(unit, 1);
+    let above = b.ins().icmp(IntCC::UnsignedGreaterThan, tail, half);
+    let halfway = b.ins().icmp(IntCC::Equal, tail, half);
+    let odd = b.ins().band(kept, unit);
+    let odd = b.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
+    let sticky_or_odd = b.ins().bor(inexact, odd);
+    let tie_up = b.ins().band(halfway, sticky_or_odd);
+    let reduced_nearest = b.ins().bor(above, tie_up);
+    let reduced = b.ins().bor(single, double);
+    let nearest = b.ins().select(reduced, reduced_nearest, nearest);
+    let discarded = b.ins().icmp_imm_s(IntCC::NotEqual, tail, 0);
+    let inexact = b.ins().bor(inexact, discarded);
+    let rc = b.ins().band_imm_u(cw, 0xc00);
+    let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
+    let down = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
+    let up = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
+    let away = b.ins().select(negative, down, up);
+    let directed = b.ins().band(away, inexact);
+    let round_up = b.ins().select(use_nearest, nearest, directed);
+    let zero = b.ins().iconst(types::I64, 0);
+    let inc = b.ins().select(round_up, unit, zero);
+    let (sig, carry) = round_significand(b, kept, inc);
+    (sig, carry, inexact, round_up)
+}
+
 /// Select the special-case result for `a op b` from the normal-path `(nm, nse)` and operand classes; `mode` picks multiply vs divide combinations.
 #[allow(clippy::too_many_arguments)]
 fn apply_specials_mul(
@@ -669,16 +708,8 @@ pub(super) fn emit_f80_sum_cw(
     let tie = b.ins().band(eq, odd);
     let nearest = b.ins().bor(gt, tie);
     let inexact = b.ins().icmp_imm_s(IntCC::NotEqual, round_bits, 0);
-    let rc = b.ins().band_imm_u(cw, 0xc00);
-    let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
-    let down = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x400);
-    let up = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
     let negative = b.ins().icmp_imm_s(IntCC::NotEqual, res_sign, 0);
-    let away = b.ins().select(negative, down, up);
-    let directed = b.ins().band(away, inexact);
-    let round_up = b.ins().select(use_nearest, nearest, directed);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let (sig_r, exp_carry) = round_significand(b, keep, inc);
+    let (sig_r, exp_carry, _, _) = round_controlled(b, cw, negative, keep, nearest, inexact);
     let final_exp = b.ins().iadd(res_exp, exp_carry);
 
     // At the minimum exponent, an absent integer bit encodes a subnormal or zero.
@@ -835,38 +866,8 @@ pub(super) fn emit_f80_sqrt_cw(b: &mut FunctionBuilder, am: Value, ase: Value, c
     let nearest = b.ins().icmp(IntCC::UnsignedGreaterThan, rem, q128);
     let zero = zero128(b);
     let inexact = b.ins().icmp(IntCC::NotEqual, rem, zero);
-    // Round straight from the unrounded root to 24, 53 or 64 bits.
-    let pc = b.ins().band_imm_u(cw, 0x300);
-    let single = b.ins().icmp_imm_s(IntCC::Equal, pc, 0);
-    let double = b.ins().icmp_imm_s(IntCC::Equal, pc, 0x200);
-    let single_unit = b.ins().iconst(types::I64, 1i64 << 40);
-    let double_unit = b.ins().iconst(types::I64, 1 << 11);
-    let one = b.ins().iconst(types::I64, 1);
-    let unit = b.ins().select(double, double_unit, one);
-    let unit = b.ins().select(single, single_unit, unit);
-    let mask = b.ins().iadd_imm_s(unit, -1);
-    let tail = b.ins().band(q, mask);
-    let kept = b.ins().band_not(q, mask);
-    let half = b.ins().ushr_imm_u(unit, 1);
-    let above = b.ins().icmp(IntCC::UnsignedGreaterThan, tail, half);
-    let halfway = b.ins().icmp(IntCC::Equal, tail, half);
-    let odd = b.ins().band(kept, unit);
-    let odd = b.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
-    let sticky_or_odd = b.ins().bor(inexact, odd);
-    let tie_up = b.ins().band(halfway, sticky_or_odd);
-    let reduced_nearest = b.ins().bor(above, tie_up);
-    let reduced = b.ins().bor(single, double);
-    let nearest = b.ins().select(reduced, reduced_nearest, nearest);
-    let discarded = b.ins().icmp_imm_s(IntCC::NotEqual, tail, 0);
-    let inexact = b.ins().bor(inexact, discarded);
-    let rc = b.ins().band_imm_u(cw, 0xc00);
-    let use_nearest = b.ins().icmp_imm_s(IntCC::Equal, rc, 0);
-    let upward = b.ins().icmp_imm_s(IntCC::Equal, rc, 0x800);
-    let directed = b.ins().band(upward, inexact);
-    let round_up = b.ins().select(use_nearest, nearest, directed);
-    let inc = b.ins().uextend(types::I64, round_up);
-    let inc = b.ins().imul(inc, unit);
-    let (sig_r, exp_carry) = round_significand(b, kept, inc);
+    let positive = b.ins().iconst(types::I8, 0);
+    let (sig_r, exp_carry, inexact, round_up) = round_controlled(b, cw, positive, q, nearest, inexact);
 
     // Biased exponent: (ebiased - 16384)/2 + 16383 (even) or (ebiased - 16383)/2 + 16383 (odd).
     let base = {

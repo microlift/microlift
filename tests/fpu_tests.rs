@@ -2106,3 +2106,25 @@ fn extended_sums_and_differences_respect_directed_rounding() {
         }
     }
 }
+
+#[test]
+fn reduced_precision_add_rounds_once_from_the_unrounded_sum() {
+    for (pc, drop) in [(0, 40), (2, 11)] {
+        for offset in [-1, 0, 1] {
+            let mut c = stack_context(3, true);
+            c.fpu_cw = (c.fpu_cw & !0x300) | pc << 8;
+            c.fpr[0] = [1 << 63, 0x3fff];
+            let half_exp = 0x3fff + drop - 64;
+            c.fpr[1] = match offset {
+                -1 => [u64::MAX, half_exp - 1],
+                0 => [1 << 63, half_exp],
+                _ => [(1 << 63) + 1, half_exp],
+            };
+            let out = run_test(&[0xd8, 0xc1, 0xc3], c);
+            assert_eq!(
+                out.fpr[0],
+                [(1 << 63) + (u64::from(offset == 1) << drop), 0x3fff]
+            );
+        }
+    }
+}
