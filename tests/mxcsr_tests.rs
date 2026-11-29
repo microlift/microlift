@@ -1177,3 +1177,24 @@ fn downward_exact_cancellation_has_a_negative_zero_result() {
         assert_eq!(out.xmm.0[0], [1 << 63, 0]);
     }
 }
+
+#[test]
+fn directed_sums_retain_the_sign_of_a_lost_addend() {
+    for v in [false, true] {
+        let one = 1f64.to_bits();
+        for (csr, expected) in [
+            (0x1f80, [one, one]),
+            (0x5f80, [one + 1, one]),
+            (0x3f80, [one, one - 1]),
+        ] {
+            let out = numeric_result(
+                &[0x66, 0x0f, 0x58, 0xc1],
+                [one; 2],
+                [1, (1 << 63) | 1],
+                csr,
+                v,
+            );
+            assert_eq!(out.xmm.0[0], expected);
+        }
+    }
+}

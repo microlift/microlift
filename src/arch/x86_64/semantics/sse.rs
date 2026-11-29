@@ -1370,10 +1370,48 @@ impl<'a> Lifter<'a> {
         if ty.is_vector() { self.builder.ins().splat(ty, scalar) } else { scalar }
     }
 
+    /// Select one adjacent floating-point magnitude for directed rounding.
+    fn fp_round_magnitude(&mut self, r: Value, large: Value, small: Value, rc: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(r);
+        let it = ty.as_int();
+        let bits = self.builder.ins().bitcast(it, MemFlagsData::new(), r);
+        let zero = self.lane_iconst(it, 0);
+        let neg = self.builder.ins().icmp(IntCC::SignedLessThan, bits, zero);
+        let one = self.lane_iconst(it, 1);
+        let inc = self.builder.ins().iadd(bits, one);
+        let dec = self.builder.ins().isub(bits, one);
+        let larger = self.fp_choose(small, inc, bits);
+        let smaller = self.fp_choose(large, dec, bits);
+        let floor = self.fp_choose(neg, larger, smaller);
+        let ceil = self.fp_choose(neg, smaller, larger);
+        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let up = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 2);
+        let trunc = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 3);
+        let bits = self.builder.ins().select(down, floor, bits);
+        let bits = self.builder.ins().select(up, ceil, bits);
+        let bits = self.builder.ins().select(trunc, smaller, bits);
+        self.builder.ins().bitcast(ty, MemFlagsData::new(), bits)
+    }
+
     fn fp_sum(&mut self, op: FpOp, a: Value, b: Value, r: Value) -> Value {
         let ty = self.builder.func.dfg.value_type(r);
         let term = if op == FpOp::Sub { self.builder.ins().fneg(b) } else { b };
         let zero = self.fp_constant(ty, 0.0);
+        // FastTwoSum recovers even a one-subnormal addend lost next to a large value.
+        let abs_a = self.builder.ins().fabs(a);
+        let abs_b = self.builder.ins().fabs(term);
+        let order = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_a, abs_b);
+        let hi = self.fp_choose(order, a, term);
+        let lo = self.fp_choose(order, term, a);
+        let difference = self.builder.ins().fsub(hi, r);
+        let residual = self.builder.ins().fadd(difference, lo);
+        let below = self.builder.ins().fcmp(FloatCC::GreaterThan, residual, zero);
+        let above = self.builder.ins().fcmp(FloatCC::LessThan, residual, zero);
+        let negative = self.builder.ins().fcmp(FloatCC::LessThan, r, zero);
+        let large = self.fp_choose(negative, below, above);
+        let small = self.fp_choose(negative, above, below);
+        let rc = self.mxcsr_rc();
+        let r = self.fp_round_magnitude(r, large, small, rc);
         let is_zero = self.builder.ins().fcmp(FloatCC::Equal, r, zero);
         let xor = self.builder.ins().bxor(a, term);
         let opposite = self.builder.ins().bitcast(ty.as_int(), MemFlagsData::new(), xor);
@@ -1382,7 +1420,6 @@ impl<'a> Lifter<'a> {
         let cancel = self.builder.ins().band(is_zero, opposite);
         let minus_zero = self.fp_constant(ty, -0.0);
         let floor = self.fp_choose(cancel, minus_zero, r);
-        let rc = self.mxcsr_rc();
         let down = self.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
         self.builder.ins().select(down, floor, r)
     }
