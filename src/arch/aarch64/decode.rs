@@ -63,6 +63,7 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
     }
     match (inst.opcode, inst.operands) {
         (Opcode::Invalid | Opcode::UDF, _) => false,
+        (Opcode::MSR, [Operand::PstateField(1 | 2), Operand::Imm16(immediate), ..]) => immediate == 0,
         (Opcode::LDAPR | Opcode::LDAPRB | Opcode::LDAPRH, _) => (word >> 16) & 31 == 31,
         (Opcode::LDXR | Opcode::LDXRB | Opcode::LDXRH |
          Opcode::LDAXR | Opcode::LDAXRB | Opcode::LDAXRH, _) => {

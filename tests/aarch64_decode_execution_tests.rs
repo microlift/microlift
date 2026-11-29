@@ -663,3 +663,14 @@ fn indexed_single_precision_fcmla_reserves_the_low_selector() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn flag_conversion_aliases_have_no_immediate_operand() {
+    for (bad, good) in [
+        (0xd500_413f, 0xd500_403f), // xaflag
+        (0xd500_415f, 0xd500_405f), // axflag
+    ] {
+        assert!(valid(good), "{good:#010x}");
+        assert!(!valid(bad), "{bad:#010x}");
+    }
+}
