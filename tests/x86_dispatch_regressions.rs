@@ -1,0 +1,17 @@
+use iced_x86::{Decoder, DecoderOptions, Register};
+use microlift::vsa::{RegisterValueSet, ValueSet, ValueSetAnalyzer, resolved_indirect_targets};
+
+fn jump_targets(prefix: &[u8]) -> Option<Vec<u64>> {
+    let mut bytes = prefix.to_vec();
+    bytes.extend([0xff, 0xe0]); // jmp rax
+    resolved_indirect_targets(&bytes, 0x1000, &[]).jumps.remove(&(0x1000 + prefix.len() as u64))
+}
+
+#[test]
+fn system_entry_continuations_discard_stale_targets() {
+    for system in [&[0x0f, 0x34][..], &[0x0f, 1, 0xc1]] {
+        let mut code = vec![0xb8, 0x34, 0x12, 0, 0];
+        code.extend(system);
+        assert_eq!(jump_targets(&code), None);
+    }
+}

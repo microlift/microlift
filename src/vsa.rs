@@ -574,6 +574,15 @@ impl ValueSetAnalyzer {
                     write_reg(&mut out, inst.op0_register(), addr_vs);
                 }
             }
+            _ if inst.flow_control() == iced_x86::FlowControl::Call
+                && !matches!(inst.mnemonic(), Mnemonic::Call | Mnemonic::Syscall) =>
+            {
+                // System entries (e.g. SYSENTER / VMCALL) use neither the function ABI
+                // nor the configured SYSCALL ABI. Their continuation has unknown GPRs.
+                for &reg in ALL_GPRS {
+                    out.set(reg, ValueSet::Top);
+                }
+            }
             Mnemonic::Call => {
                 // A call clobbers every GPR in conservative mode, else only the configured
                 // caller-saved set (others assumed callee-preserved).
