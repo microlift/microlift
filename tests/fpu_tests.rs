@@ -1012,3 +1012,26 @@ fn fldcw_forces_architectural_reserved_bits() {
         assert_eq!(out.fpu_cw, expected);
     }
 }
+
+#[test]
+fn fldcw_recomputes_exception_summary_from_sticky_flags() {
+    for (cw, expected) in [(0x37eu16, 0x8081), (0x37f, 1)] {
+        let mut ctx = RegisterContext::default();
+        ctx.rax = &cw as *const u16 as u64;
+        ctx.fpu_sw = 1;
+        let out = run_test(&[0xd9, 0x28, 0xc3], ctx);
+        assert_eq!(out.fpu_sw, expected);
+    }
+}
+
+#[test]
+fn fnstenv_saves_pending_status_then_clears_the_live_summary() {
+    let mut env = [0u16; 14];
+    let mut ctx = RegisterContext::default();
+    ctx.rax = env.as_mut_ptr() as u64;
+    ctx.fpu_sw = 0x8081;
+    ctx.fpu_cw = 0x37e;
+    let out = run_test(&[0xd9, 0x30, 0xc3], ctx);
+    assert_eq!(env[2], 0x8081);
+    assert_eq!(out.fpu_sw, 1);
+}

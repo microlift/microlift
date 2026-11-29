@@ -1100,6 +1100,15 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    fn fpu_pending_status(&mut self, sw: Value, cw: Value) -> Value {
+        let unmasked = self.builder.ins().band_not(sw, cw);
+        let exceptions = self.builder.ins().band_imm_u(unmasked, 0x3f);
+        let pending = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exceptions, 0);
+        let clear = self.builder.ins().band_imm_u(sw, !0x8080);
+        let set = self.builder.ins().bor_imm_u(clear, 0x8080);
+        self.builder.ins().select(pending, set, clear)
+    }
+
     fn fpu_decode_cw(&mut self, cw: Value) -> Value {
         let writable = self.builder.ins().band_imm_u(cw, 0x1f3f);
         self.builder.ins().bor_imm_u(writable, 0x40)
@@ -1116,6 +1125,10 @@ impl<'a> Lifter<'a> {
         let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
         let cw = self.fpu_decode_cw(cw);
         self.ctx_store(cw, ctx, cw_off);
+        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, sw_off);
+        let sw = self.fpu_pending_status(sw, cw);
+        self.ctx_store(sw, ctx, sw_off);
         Ok(())
     }
 
@@ -1289,6 +1302,10 @@ impl<'a> Lifter<'a> {
         // FNSTENV masks all six floating-point exceptions.
         let masked = self.builder.ins().bor_imm_u(cw, 0x3F);
         self.ctx_store(masked, ctx, cw_off);
+        let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, sw_off);
+        let sw = self.builder.ins().band_imm_u(sw, !0x8080);
+        self.ctx_store(sw, ctx, sw_off);
         Ok(())
     }
 
@@ -1371,6 +1388,7 @@ impl<'a> Lifter<'a> {
         let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
         let cw = self.fpu_decode_cw(cw);
         self.ctx_store(cw, ctx, cw_off);
+        let sw = self.fpu_pending_status(sw, cw);
         self.ctx_store(sw, ctx, sw_off);
 
         let sw32 = self.builder.ins().uextend(types::I32, sw);
