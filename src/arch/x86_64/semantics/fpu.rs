@@ -58,6 +58,14 @@ impl<'a> Lifter<'a> {
         self.ctx_store(t16, ctx, off);
     }
 
+    fn fpu_clear_c1(&mut self) {
+        let ctx = self.fpu_ctx_ptr();
+        let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
+        let sw = self.ctx_load(types::I16, ctx, off);
+        let cleared = self.builder.ins().band_imm_u(sw, !SW_C1);
+        self.ctx_store(cleared, ctx, off);
+    }
+
     fn fpu_st_ptr(&mut self, i: u32) -> Value {
         let phys = self.fpu_phys_index(i);
         self.fpu_phys_ptr(phys)
@@ -649,6 +657,7 @@ impl<'a> Lifter<'a> {
         let (b_mant, b_se) = self.fpu_read_st_raw(i);
         self.fpu_write_st_raw(0, b_mant, b_se);
         self.fpu_write_st_raw(i, a_mant, a_se);
+        self.fpu_clear_c1();
         Ok(())
     }
 
@@ -766,6 +775,7 @@ impl<'a> Lifter<'a> {
         let (mant, se) = self.fpu_read_st_raw(0);
         let se = self.builder.ins().band_imm_u(se, 0x7FFF);
         self.fpu_write_st_raw(0, mant, se);
+        self.fpu_clear_c1();
         Ok(())
     }
 
@@ -774,6 +784,7 @@ impl<'a> Lifter<'a> {
         let (mant, se) = self.fpu_read_st_raw(0);
         let se = self.builder.ins().bxor_imm_u(se, 0x8000);
         self.fpu_write_st_raw(0, mant, se);
+        self.fpu_clear_c1();
         Ok(())
     }
 
@@ -1148,6 +1159,7 @@ impl<'a> Lifter<'a> {
         let inc = self.builder.ins().iadd_imm_s(top, 1);
         let new_top = self.builder.ins().band_imm_u(inc, 7);
         self.fpu_store_top(new_top);
+        self.fpu_clear_c1();
         Ok(())
     }
 
@@ -1157,6 +1169,7 @@ impl<'a> Lifter<'a> {
         let dec = self.builder.ins().iadd_imm_s(top, -1);
         let new_top = self.builder.ins().band_imm_u(dec, 7);
         self.fpu_store_top(new_top);
+        self.fpu_clear_c1();
         Ok(())
     }
 

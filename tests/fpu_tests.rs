@@ -1067,3 +1067,22 @@ fn fld_binary64_quiets_signaling_nan_and_preserves_its_payload() {
     let out = run_test(&[0xdd, 0x00, 0xc3], ctx);
     assert_eq!(out.fpr[7], [0xc000_0000_0000_0000 | (0x123 << 11), 0xffff]);
 }
+
+#[test]
+fn exact_sign_exchange_and_stack_rotation_clear_c1() {
+    for opcode in [
+        [0xd9, 0xe0],
+        [0xd9, 0xe1],
+        [0xd9, 0xc9],
+        [0xd9, 0xf6],
+        [0xd9, 0xf7],
+    ] {
+        let mut ctx = RegisterContext::default();
+        ctx.fpu_sw = 0x0201;
+        ctx.fpu_tag = 3;
+        ctx.fpr[0] = [1 << 63, 0x3fff];
+        ctx.fpr[1] = ctx.fpr[0];
+        let out = run_test(&[opcode[0], opcode[1], 0xc3], ctx);
+        assert_eq!(out.fpu_sw & 0x0201, 1, "{opcode:x?}");
+    }
+}
