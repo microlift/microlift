@@ -1086,3 +1086,29 @@ fn exact_sign_exchange_and_stack_rotation_clear_c1() {
         assert_eq!(out.fpu_sw & 0x0201, 1, "{opcode:x?}");
     }
 }
+
+#[test]
+fn arithmetic_normalizes_subnormal_inputs_even_when_the_result_is_normal() {
+    let mut ctx = RegisterContext::default();
+    ctx.fpu_tag = 3;
+    ctx.fpr[0] = [1 << 62, 0]; // 2^-16383
+    ctx.fpr[1] = [1 << 63, 0x4001]; // 4
+    let mul = run_test(&[0xd8, 0xc9, 0xc3], ctx);
+    assert_eq!(mul.fpr[0], [1 << 63, 2]);
+    ctx.fpr[1] = ctx.fpr[0];
+    let div = run_test(&[0xd8, 0xf1, 0xc3], ctx);
+    assert_eq!(div.fpr[0], [1 << 63, 0x3fff]);
+    ctx.fpr[0] = [1 << 61, 0]; // sqrt(2^-16384) = 2^-8192
+    let sqrt = run_test(&[0xd9, 0xfa, 0xc3], ctx);
+    assert_eq!(sqrt.fpr[0], [1 << 63, 8191]);
+}
+
+#[test]
+fn pseudo_denormal_compares_equal_to_its_normal_encoding() {
+    let mut ctx = RegisterContext::default();
+    ctx.fpu_tag = 3;
+    ctx.fpr[0] = [0x8000_0000_0000_0001, 0x8000];
+    ctx.fpr[1] = [0x8000_0000_0000_0001, 0x8001];
+    let out = run_test(&[0xd8, 0xd1, 0xc3], ctx);
+    assert_eq!(out.fpu_sw & 0x4500, 0x4000);
+}

@@ -25,6 +25,19 @@ fn exp_of(b: &mut FunctionBuilder, se: Value) -> Value {
     b.ins().band_imm_u(se, EXP_MAX)
 }
 
+/// Expand a finite subnormal into the normalized significand and signed exponent
+/// expected by the multiply, divide and square-root kernels. A pseudo-denormal
+/// already has its integer bit set and denotes exponent one.
+fn normalized_operand(b: &mut FunctionBuilder, mant: Value, exp: Value) -> (Value, Value) {
+    let tiny = b.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+    let zeros = b.ins().clz(mant);
+    let shifted = b.ins().ishl(mant, zeros);
+    let shift = b.ins().ireduce(types::I32, zeros);
+    let one = b.ins().iconst(types::I32, 1);
+    let adjusted = b.ins().isub(one, shift);
+    (b.ins().select(tiny, shifted, mant), b.ins().select(tiny, adjusted, exp))
+}
+
 fn frac_of(b: &mut FunctionBuilder, mant: Value) -> Value {
     b.ins().band_imm_u(mant, FRAC_MASK)
 }
@@ -186,6 +199,9 @@ pub fn emit_f80_mul(
     let a_zero = is_zero(b, am, ase);
     let b_zero = is_zero(b, bm, bse);
 
+    let (am, exp_a) = normalized_operand(b, am, exp_a);
+    let (bm, exp_b) = normalized_operand(b, bm, exp_b);
+
     // 128-bit product of significands in [2^63, 2^64): MSB at bit 126 or 127.
     let pa = b.ins().uextend(types::I128, am);
     let pb = b.ins().uextend(types::I128, bm);
@@ -324,6 +340,9 @@ pub fn emit_f80_div(
     let b_inf = is_inf(b, bm, bse);
     let a_zero = is_zero(b, am, ase);
     let b_zero = is_zero(b, bm, bse);
+
+    let (am, exp_a) = normalized_operand(b, am, exp_a);
+    let (bm, exp_b) = normalized_operand(b, bm, exp_b);
 
     // Q = floor(am * 2^64 / bm), R = remainder.  am,bm in [2^63,2^64) ->
     // Q in (2^63, 2^65).
@@ -684,6 +703,8 @@ pub fn emit_f80_sqrt(b: &mut FunctionBuilder, am: Value, ase: Value) -> (Value, 
     let a_zero = is_zero(b, am, ase);
     let is_neg = b.ins().icmp_imm_s(IntCC::Equal, sign, 1);
 
+    let (am, ebiased) = normalized_operand(b, am, ebiased);
+
     // Radicand scaled so the effective exponent is even: shift 64 for even biased exponent, 63 for odd.
     let even = {
         let lsb = b.ins().band_imm_u(ebiased, 1);
@@ -768,6 +789,10 @@ pub fn emit_f80_cmp(
     let exp_a = exp_of(b, ase);
     let exp_b = exp_of(b, bse);
     let mag = |b: &mut FunctionBuilder, exp: Value, mant: Value| -> Value {
+        // Pseudo-denormals (e=0, j=1) compare equal to the same significand at e=1.
+        let integer = b.ins().ushr_imm_u(mant, 63);
+        let integer = b.ins().ireduce(types::I32, integer);
+        let exp = b.ins().umax(exp, integer);
         let e128 = b.ins().uextend(types::I128, exp);
         let e_hi = b.ins().ishl_imm_u(e128, 64);
         let m128 = b.ins().uextend(types::I128, mant);
