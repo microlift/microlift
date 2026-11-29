@@ -725,15 +725,7 @@ impl ValueSetAnalyzer {
                         }
                     } else {
                         // LEA ignores segment bases. iced applies scale, displacement and address size.
-                        inst.virtual_address(1, 0, |reg, _, _| {
-                            if reg.is_segment_register() {
-                                Some(0)
-                            } else if let ValueSet::Constant(v) = read_reg(state, reg) {
-                                Some(v as u64)
-                            } else {
-                                None
-                            }
-                        }).map_or(ValueSet::Top, |addr| ValueSet::Constant(addr as i64))
+                        self.effective_addresses(state, inst, 1)
                     };
                     write_reg(&mut out, inst.op0_register(), addr_vs);
                 }
@@ -804,6 +796,41 @@ impl ValueSetAnalyzer {
         }
 
         out
+    }
+
+    fn effective_addresses(&self, state: &RegisterValueSet, inst: &Instruction, op: u32) -> ValueSet {
+        let base = inst.memory_base();
+        let index = inst.memory_index();
+        let candidates = |reg| {
+            if reg == Register::None || matches!(reg, Register::RIP | Register::EIP) {
+                vec![0]
+            } else {
+                read_reg(state, reg).targets()
+            }
+        };
+        let bases = candidates(base);
+        let indices = candidates(index);
+        if bases.is_empty() || indices.is_empty() {
+            return ValueSet::Top;
+        }
+        let mut addresses = ValueSet::Empty;
+        for &b in &bases {
+            for &i in &indices {
+                if base == index && b != i {
+                    continue;
+                }
+                let address = inst.virtual_address(op, 0, |reg, _, _| {
+                    if reg == base { Some(b) } else if reg == index { Some(i) }
+                    else if reg.is_segment_register() && (inst.mnemonic() == Mnemonic::Lea
+                        || !matches!(reg, Register::FS | Register::GS)) { Some(0) }
+                    else { None }
+                });
+                let Some(address) = address else { return ValueSet::Top; };
+                addresses = addresses.join(&ValueSet::Constant(address as i64));
+                if addresses == ValueSet::Top { return addresses; }
+            }
+        }
+        addresses
     }
 
     /// Abstract value of operand `op_index`.

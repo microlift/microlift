@@ -1321,3 +1321,11 @@ fn series_dispatch_from_stack_after_leaving_a_known_frame() {
     assert_eq!(dispatch_after(&[0xbd, 0x30, 0x12, 0, 0, 0xc9, 0x48, 0x89, 0xe0]),
                Some(vec![0x1238]));
 }
+
+#[test]
+fn series_lea_preserves_two_scaled_index_destinations() {
+    // Either 1 or 2 reaches ECX; LEA EAX,[RCX*4+0x1000] scales both possibilities.
+    let code = [0xb9, 1, 0, 0, 0, 0x74, 5, 0xb9, 2, 0, 0, 0,
+                0x8d, 0x04, 0x8d, 0, 0x10, 0, 0];
+    assert_eq!(dispatch_after(&code), Some(vec![0x1004, 0x1008]));
+}
