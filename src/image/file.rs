@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -130,7 +130,7 @@ impl Header {
             return Err(malformed("not a microlift image"));
         }
         let version = u32::from_le_bytes(header[8..12].try_into().expect("four bytes"));
-        if version != FORMAT_VERSION {
+        if !(2..=FORMAT_VERSION).contains(&version) {
             return Err(malformed(&format!(
                 "format version {version}, this build reads {FORMAT_VERSION}"
             )));
@@ -279,10 +279,11 @@ impl Writer {
     /// [`finish`](Self::finish).
     pub fn new(
         mut out: std::fs::File,
-        meta: std::fs::File,
+        mut meta: std::fs::File,
         isa_fingerprint: u64,
         config_fingerprint: u64,
     ) -> std::io::Result<Self> {
+        meta.seek(SeekFrom::Start(0))?;
         out.seek(SeekFrom::Start(0))?;
         out.write_all(&vec![0u8; PAGE as usize])?;
         Ok(Writer {
@@ -318,6 +319,15 @@ impl Writer {
     /// Appends `object`, with whatever helpers and tables it needs that are not
     /// written yet.
     pub fn add(&mut self, object: &RegionObject) -> crate::Result<()> {
+        for table in &object.tables {
+            let key = GotTarget::Table(table.name);
+            if self.placed.contains_key(&key) {
+                continue;
+            }
+            let at = self.pad_to(table.align.max(1))?;
+            self.write_text(&table.bytes)?;
+            self.placed.insert(key, at);
+        }
         for (name, helper) in &object.helpers {
             let key = GotTarget::Helper(name);
             if self.placed.contains_key(&key) {
@@ -334,15 +344,6 @@ impl Writer {
                 slots[i as usize]
             })?;
             self.write_text(&text)?;
-            self.placed.insert(key, at);
-        }
-        for table in &object.tables {
-            let key = GotTarget::Table(table.name);
-            if self.placed.contains_key(&key) {
-                continue;
-            }
-            let at = self.pad_to(table.align.max(1))?;
-            self.write_text(&table.bytes)?;
             self.placed.insert(key, at);
         }
 
@@ -363,7 +364,17 @@ impl Writer {
                 shared => self.shared_slot(shared),
             })
             .collect::<crate::Result<Vec<_>>>()?;
-        let shared: Vec<u64> = slots.iter().copied().filter(|&s| s < own).collect();
+        let mut shared: Vec<u64> = slots.iter().copied().filter(|&s| s < own).collect();
+        for (name, helper) in &object.helpers {
+            if object.code.targets.contains(&GotTarget::Helper(name)) {
+                for target in &helper.targets {
+                    let slot = self.shared_slot(target)?;
+                    if !shared.contains(&slot) {
+                        shared.push(slot);
+                    }
+                }
+            }
+        }
         link(&mut text, &object.code.refs, GOT_SPAN + code, |i| {
             slots[i as usize]
         })?;
@@ -470,6 +481,7 @@ impl Writer {
         let mut out = self.out.into_inner().map_err(|e| io(e.into_error()))?;
         out.seek(SeekFrom::Start(0)).map_err(io)?;
         out.write_all(&header.encode()).map_err(io)?;
+        out.set_len(at).map_err(io)?;
         out.seek(SeekFrom::End(0)).map_err(io)?;
         Ok(out)
     }
@@ -612,6 +624,11 @@ fn encode_decision(decision: &ImportDecision, out: &mut Vec<u8>) {
                 varint::put_bytes(out, s.as_bytes());
             }
         }
+        ImportDecision::ConfiguredBridge { name, layout } => {
+            out.push(4);
+            varint::put_bytes(out, name.as_bytes());
+            varint::put_bytes(out, layout.as_bytes());
+        }
         ImportDecision::Bridge { name } => {
             out.push(3);
             varint::put_bytes(out, name.as_bytes());
@@ -701,6 +718,10 @@ impl<'a> View<'a> {
                     provider: r.str()?.into(),
                     name: r.str()?.into(),
                     abi: r.str()?.into(),
+                },
+                4 => ImportDecision::ConfiguredBridge {
+                    name: r.str()?.into(),
+                    layout: r.str()?.into(),
                 },
                 3 => ImportDecision::Bridge {
                     name: r.str()?.into(),

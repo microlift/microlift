@@ -32,6 +32,9 @@ impl<'a> Reader<'a> {
                 .get(self.at)
                 .ok_or_else(|| super::malformed("truncated integer"))?;
             self.at += 1;
+            if shift == 63 && byte > 1 {
+                return Err(super::malformed("integer too large"));
+            }
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -108,4 +111,11 @@ mod tests {
         assert!(r.is_empty());
         assert!(r.get().is_err());
     }
+    #[test]
+    fn additional_unsigned_value_above_u64_is_rejected() {
+        let mut value = vec![0x80; 9];
+        value.push(2); // 1 << 64
+        assert!(Reader::new(&value).get().is_err());
+    }
+
 }

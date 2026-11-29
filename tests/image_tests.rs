@@ -503,3 +503,131 @@ fn one_symbol_bound_to_two_addresses_demotes_the_second_site() {
         "the second site must not reuse the first's callee"
     );
 }
+
+#[test]
+fn image_metadata_scratch_may_start_at_a_nonzero_cursor() {
+    use std::io::{Read, Seek, Write};
+    use microlift::image::file::View;
+
+    let mut meta = scratch();
+    meta.write_all(b"old scratch contents").unwrap();
+    let mut writer = Writer::new(scratch(), meta, 0, 0).unwrap();
+    let code = lift_to_code::<X86_64>(&[0xc3], DEFAULT_LIFT_BASE, LifterConfig::default()).unwrap();
+    let region = PicCompiler::new(pic_isa()).unwrap().compile(code).unwrap();
+    writer.add(&region).unwrap();
+    let mut image = writer.finish(&[]).unwrap();
+    image.rewind().unwrap();
+    let mut bytes = Vec::new();
+    image.read_to_end(&mut bytes).unwrap();
+    let view = View::parse(&bytes).unwrap();
+    assert_eq!(view.meta(&view.record(0).unwrap(), &[]).unwrap().0, region.meta);
+}
+
+#[test]
+fn replacing_a_longer_image_discards_its_old_tail() {
+    let original = scratch();
+    original.set_len(1 << 20).unwrap();
+    let rewritten = Writer::new(original, scratch(), 0, 0).unwrap().finish(b"ok").unwrap();
+    let fresh = Writer::new(scratch(), scratch(), 0, 0).unwrap().finish(b"ok").unwrap();
+    assert_eq!(rewritten.metadata().unwrap().len(), fresh.metadata().unwrap().len());
+}
+
+#[test]
+fn a_region_records_the_symbols_its_outlined_helper_loads() {
+    use std::io::{Read, Seek};
+    use microlift::image::{CodeObject, RegionMeta, RegionObject};
+    use microlift::image::file::{SharedEntry, View};
+
+    let symbol = HostSymbol::libcall("example_helper_libcall");
+    let helper = CodeObject {
+        text: vec![0xc3],
+        targets: vec![GotTarget::Host(symbol.clone())],
+        ..Default::default()
+    };
+    let object = RegionObject {
+        code: CodeObject {
+            text: vec![0xc3], targets: vec![GotTarget::Helper("helper")], ..Default::default()
+        },
+        entry: 0, link_target: 0, tables: vec![],
+        helpers: vec![("helper", Arc::new(helper))], meta: RegionMeta::default(),
+    };
+    let mut writer = Writer::new(scratch(), scratch(), 0, 0).unwrap();
+    writer.add(&object).unwrap();
+    let mut image = writer.finish(&[]).unwrap();
+    image.rewind().unwrap();
+    let mut bytes = Vec::new();
+    image.read_to_end(&mut bytes).unwrap();
+    let view = View::parse(&bytes).unwrap();
+    let slots = view.meta(&view.record(0).unwrap(), &[]).unwrap().1;
+    let symbols = view.shared().unwrap();
+    assert!(slots.iter().any(|&i| symbols[i as usize] == SharedEntry::Host(symbol.clone())));
+}
+
+#[test]
+fn a_slid_image_invalidates_at_its_lift_time_bytes() {
+    let file = image_file(LifterConfig::default(), &[0x90, 0xc3], &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide: 0x5000 });
+    let entry = DEFAULT_LIFT_BASE + 0x5000;
+    let mut cache = microlift::runtime::CodeCache::new();
+    cache.insert(region_at(&image, entry).unwrap().translation);
+    assert_eq!(cache.invalidate_range(DEFAULT_LIFT_BASE, 1), [entry]);
+}
+
+#[test]
+fn cached_import_answers_distinguish_argument_placement_and_variadic_calls() {
+    use microlift::core::{FastImport, bridge::ImportKind, symbol::ImportDecision};
+    let original = FastImport::new("host", fake_symbol("f", 1), CallAbi::sysv_amd64());
+    let answer = |import| ImportDecision::of(Some(&ImportKind::Fast(import)));
+    let mut swapped = original.clone();
+    swapped.abi.int_arg_regs.swap(0, 1);
+    assert_ne!(answer(original.clone()), answer(swapped));
+    let mut variadic = original.clone();
+    variadic.symbol.is_ellipsis_function = true;
+    assert_ne!(answer(original), answer(variadic));
+}
+
+#[test]
+fn a_jit_body_stays_aligned_after_an_odd_number_of_got_slots() {
+    let jit = JitCompiler::new(pic_isa()).unwrap();
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        ..Default::default()
+    };
+    let bytes = [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]; // lea rax,[rip]; ret
+    let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config.clone()).unwrap();
+    let object = jit.compiler().compile(code).unwrap();
+    assert_eq!(object.code.targets, [GotTarget::GuestSlide]);
+    let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config).unwrap();
+    let region = jit.compile(code).unwrap().region;
+    assert!((region.link_target as u64).is_multiple_of(microlift::image::TEXT_ALIGN));
+}
+
+#[test]
+fn series_fast_import_diagnostic_name_does_not_invalidate_saved_code() {
+    use microlift::core::{FastImport, bridge::ImportKind, symbol::ImportDecision};
+    let decision = |name| {
+        let mut abi = CallAbi::sysv_amd64();
+        abi.name = name;
+        let import = FastImport::new("lib", fake_symbol("lookup", 0), abi);
+        ImportDecision::of(Some(&ImportKind::Fast(import)))
+    };
+    assert_eq!(decision("system-default"), decision("named-by-embedder"));
+}
+
+#[test]
+fn series_helper_can_reference_a_table_in_its_own_region() {
+    use microlift::core::DataObject;
+    use microlift::image::{CodeObject, RegionMeta, RegionObject};
+    let code = |target| CodeObject {
+        text: vec![0xc3], targets: vec![target], ..Default::default()
+    };
+    let object = RegionObject {
+        code: code(GotTarget::Helper("lookup")), entry: 0, link_target: 0,
+        helpers: vec![("lookup", Arc::new(code(GotTarget::Table("coefficients"))))],
+        tables: vec![DataObject { name: "coefficients", bytes: vec![1, 3, 5], align: 1 }],
+        meta: RegionMeta::default(),
+    };
+    let mut writer = Writer::new(scratch(), scratch(), 0, 0).unwrap();
+    writer.add(&object).unwrap();
+    assert_eq!(writer.region_count(), 1);
+}

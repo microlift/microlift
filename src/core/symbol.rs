@@ -114,8 +114,13 @@ pub enum ImportDecision {
         name: String,
         abi: String,
     },
+    /// Legacy image decision, whose bridge effects were not recorded.
     Bridge {
         name: String,
+    },
+    ConfiguredBridge {
+        name: String,
+        layout: String,
     },
 }
 
@@ -129,10 +134,15 @@ impl ImportDecision {
             Some(ImportKind::Fast(import)) => Self::Fast {
                 provider: import.provider.to_string(),
                 name: import.symbol.name.to_string(),
-                abi: format!("{:?} {}", import.symbol.arg_types, import.abi.name),
+                abi: format!(
+                    "{:?} {:?} variadic={}",
+                    import.symbol.arg_types, import.abi.cache_layout(), import.symbol.is_ellipsis_function
+                ),
             },
-            Some(ImportKind::Bridge(bridge)) => Self::Bridge {
+            Some(ImportKind::Bridge(bridge)) => Self::ConfiguredBridge {
                 name: bridge.name.to_string(),
+                layout: format!("{:?} slot={}", bridge.effects,
+                    matches!(bridge.target, crate::core::bridge::BridgeTarget::Slot(_))),
             },
         }
     }
@@ -164,4 +174,15 @@ mod tests {
             HostSymbol::function("libc", "_foo", &wide)
         );
     }
+    #[test]
+    fn additional_bridge_decisions_cover_dispatch_and_register_effects() {
+        use crate::core::bridge::{BridgeEffects, BridgeImport, ImportKind, RegMask};
+        let direct = BridgeImport::direct("dispatch", std::ptr::null());
+        let slot = BridgeImport::slot("dispatch", std::ptr::null());
+        let masked = direct.clone().with_effects(BridgeEffects::new(RegMask::NONE, RegMask::NONE));
+        let decision = |bridge| ImportDecision::of(Some(&ImportKind::Bridge(bridge)));
+        assert_ne!(decision(direct.clone()), decision(slot));
+        assert_ne!(decision(direct), decision(masked));
+    }
+
 }

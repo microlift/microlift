@@ -110,7 +110,7 @@ impl JitCompiler {
                 .map_err(arena_error)?
                 .cast::<BlockLinkEntry>(),
         };
-        let got = object.code.targets.len() * 8;
+        let got = (object.code.targets.len() * 8).next_multiple_of(TEXT_ALIGN as usize);
         let span = self.span(got + object.code.text.len(), TEXT_ALIGN as usize)?;
         let text_va = span.exec as u64 + got as u64;
         let mut values = Vec::with_capacity(object.code.targets.len());
@@ -182,7 +182,7 @@ impl JitCompiler {
     }
 
     fn place_helper(&self, helper: &CodeObject) -> crate::Result<u64> {
-        let got = helper.targets.len() * 8;
+        let got = (helper.targets.len() * 8).next_multiple_of(TEXT_ALIGN as usize);
         let span = self.span(got + helper.text.len(), TEXT_ALIGN as usize)?;
         let values = helper
             .targets

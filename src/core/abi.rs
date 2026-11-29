@@ -129,6 +129,19 @@ impl CallAbi {
         self.place_args(arg_types).is_some()
     }
 
+    pub(crate) fn cache_layout(&self) -> Self {
+        let mut layout = self.clone();
+        // Keep existing preset keys while ignoring caller-chosen diagnostic labels.
+        for preset in [Self::sysv_amd64(), Self::win64()] {
+            layout.name = preset.name;
+            if layout == preset {
+                return layout;
+            }
+        }
+        layout.name = "";
+        layout
+    }
+
     pub fn with_stack_args(mut self, stack_args: StackArgs) -> Self {
         self.stack_args = Some(stack_args);
         self
