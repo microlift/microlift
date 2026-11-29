@@ -540,3 +540,13 @@ fn speculation_barrier_uses_the_zero_crm_selector() {
         assert!(!valid(bad), "{bad:#010x}");
     }
 }
+
+#[test]
+fn synchronous_debug_traps_terminate_static_control_flow() {
+    use microlift::arch::{ControlFlowKind, aarch64::decode::control_flow};
+    for word in [0xd420_0020u32, 0xd440_0040] { // brk #1, hlt #2
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(inst.valid);
+        assert_eq!(control_flow(&inst).kind, ControlFlowKind::Invalid);
+    }
+}
