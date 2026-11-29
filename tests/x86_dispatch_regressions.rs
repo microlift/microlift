@@ -59,3 +59,10 @@ fn a_high_byte_source_keeps_its_own_address_bits() {
     // mov ebx,0x1234; mov al,bh via MOVZX (full destination)
     assert_eq!(jump_targets(&[0xbb, 0x34, 0x12, 0, 0, 0x0f, 0xb6, 0xc7]), Some(vec![0x12]));
 }
+
+#[test]
+fn narrow_pointer_writes_keep_the_untouched_bits() {
+    // mov eax,0x12345678; mov ah,0xab
+    assert_eq!(jump_targets(&[0xb8, 0x78, 0x56, 0x34, 0x12, 0xb4, 0xab]), Some(vec![0x1234_ab78]));
+    assert_eq!(jump_targets(&[0xb4, 0xab]), None);
+}

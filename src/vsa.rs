@@ -329,12 +329,25 @@ fn read_reg(state: &RegisterValueSet, reg: Register) -> ValueSet {
 }
 
 /// Writes a possibly sub-width register into its container: 64-bit replaces, 32-bit zero-extends,
-/// 8/16-bit leaves untracked upper bits so the result is `Top`.
+/// 8/16-bit merges the written bits with the old container.
 fn write_reg(out: &mut RegisterValueSet, reg: Register, vs: ValueSet) {
     let full = reg.full_register();
     match reg.size() {
         8 => out.set(full, vs),
         4 => out.set(full, vs.low_bits(32)),
+        1 | 2 if reg.is_gpr() => {
+            let shift = if matches!(reg, Register::AH | Register::BH | Register::CH | Register::DH) { 8 } else { 0 };
+            let mask = ((1i64 << (reg.size() * 8)) - 1) << shift;
+            let old = out.get(full);
+            let result = match (&old, &vs) {
+                (ValueSet::Constant(base), value) =>
+                    value.map_finite(|v| (base & !mask) | ((v << shift) & mask)),
+                (value, ValueSet::Constant(v)) =>
+                    value.map_finite(|base| (base & !mask) | ((v << shift) & mask)),
+                _ => ValueSet::Top,
+            };
+            out.set(full, result);
+        }
         _ => out.set(full, ValueSet::Top),
     }
 }
