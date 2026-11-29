@@ -165,3 +165,23 @@ fn a_table_pointer_can_be_formed_by_eip_relative_lea() {
     let tables = analyze_jump_tables(&code, 0x1000, &[data]);
     assert_eq!(tables[&0x1008].table, 0x2000);
 }
+
+#[test]
+fn multiply_effects_kill_the_previous_zero_and_sign_flags() {
+    use microlift::arch::x86_64::decode::{decode_one, instruction_effects};
+    let effects = instruction_effects(&decode_one(&[0x48, 0xf7, 0xe3], 0).unwrap()); // mul rbx
+    for flag in ["cf", "of", "zf", "sf", "af", "pf"] {
+        assert!(effects.writes.iter().any(|name| name == flag), "{flag}");
+    }
+}
+
+#[test]
+fn fcom_and_stac_report_their_status_register_outputs() {
+    use microlift::arch::x86_64::decode::{decode_one, instruction_effects};
+    let cmp = instruction_effects(&decode_one(&[0xd8, 0xd1], 0).unwrap()); // fcom st(1)
+    for flag in ["c0", "c1", "c2", "c3"] {
+        assert!(cmp.writes.iter().any(|name| name == flag), "{flag}");
+    }
+    let stac = instruction_effects(&decode_one(&[0x0f, 0x01, 0xcb], 0).unwrap());
+    assert!(stac.writes.iter().any(|name| name == "ac"));
+}

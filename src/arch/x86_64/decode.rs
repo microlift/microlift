@@ -133,7 +133,7 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
         if i.rflags_read() & bit != 0 {
             push_unique(&mut reads, name);
         }
-        if (i.rflags_written() | i.rflags_cleared() | i.rflags_set()) & bit != 0 {
+        if i.rflags_modified() & bit != 0 {
             push_unique(&mut writes, name);
         }
     }
@@ -167,7 +167,7 @@ fn push_unique(v: &mut Vec<String>, name: &str) {
 }
 
 /// Status-flag bit -> lower-case name, for [`InstructionEffects`].
-const RFLAG_NAMES: [(u32, &str); 8] = [
+const RFLAG_NAMES: [(u32, &str); 14] = [
     (RflagsBits::CF, "cf"),
     (RflagsBits::PF, "pf"),
     (RflagsBits::AF, "af"),
@@ -176,4 +176,10 @@ const RFLAG_NAMES: [(u32, &str); 8] = [
     (RflagsBits::OF, "of"),
     (RflagsBits::DF, "df"),
     (RflagsBits::IF, "if"),
+    (RflagsBits::AC, "ac"),
+    (RflagsBits::UIF, "uif"),
+    (RflagsBits::C0, "c0"),
+    (RflagsBits::C1, "c1"),
+    (RflagsBits::C2, "c2"),
+    (RflagsBits::C3, "c3"),
 ];
