@@ -110,6 +110,28 @@ impl<'a> Lifter64<'a> {
                 self.block_terminated = true;
                 Ok(())
             }
+            Opcode::MRS if op1 == Operand::SystemReg(0x5a10) => {
+                let mut value = self.builder.ins().iconst(types::I64, 0);
+                for (shift, flag) in (28..=31).rev().zip(FLAG_ORDER) {
+                    let bit = self.get_flag(flag);
+                    let bit = self.builder.ins().uextend(types::I64, bit);
+                    let positioned = self.builder.ins().ishl_imm_u(bit, shift);
+                    value = self.builder.ins().bor(value, positioned);
+                }
+                if let Operand::Register(SizeCode::X, rd) = op0 {
+                    self.write_reg_val(rd, false, types::I64, value);
+                }
+                Ok(())
+            }
+            Opcode::MSR if op0 == Operand::SystemReg(0x5a10) => {
+                let value = self.read_source(op1, types::I64)?;
+                for (shift, flag) in (28..=31).rev().zip(FLAG_ORDER) {
+                    let shifted = self.builder.ins().ushr_imm_u(value, shift);
+                    let bit = self.builder.ins().band_imm_u(shifted, 1);
+                    self.set_flag(flag, bit);
+                }
+                Ok(())
+            }
             Opcode::MRS if op1 == Operand::SystemReg(0x5e82) => {
                 let value = self.builder.use_var(self.state.tpidr_el0);
                 if let Operand::Register(SizeCode::X, rd) = op0 {

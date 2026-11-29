@@ -594,3 +594,14 @@ fn direct_branch_with_link_calls_locally_and_exits_to_an_external_callee() {
     assert_eq!((out.x[30], out.pc, out.imported_function_va), (0x1004, 0x2000, 0x2000));
     assert_eq!((out.exit_reason, out.exit_code), (ExitReason::UnknownJump as u32, TransferKind::DirectCall as u32));
 }
+
+#[test]
+fn nzcv_system_register_only_transfers_the_four_architectural_flag_bits() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.n = 1;
+    ctx.c = 1;
+    ctx.x[1] = 0xffff_ffff_5fff_ffff;
+    let out = run(&[0xd53b_4200, 0xd51b_4201, 0xd53b_4202, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[2]), (0xa000_0000, 0x5000_0000));
+    assert_eq!((out.n, out.z, out.c, out.vf), (0, 1, 0, 1));
+}
