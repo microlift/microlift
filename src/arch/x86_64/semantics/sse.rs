@@ -355,6 +355,15 @@ impl<'a> Lifter<'a> {
         fp_input(&mut self.builder, daz, x)
     }
 
+    fn mxcsr_raise(&mut self, event: Value, bits: u32) {
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
+        let old = self.ctx_load(types::I32, ctx, off);
+        let raised = self.builder.ins().bor_imm_u(old, i64::from(bits));
+        let value = self.builder.ins().select(event, raised, old);
+        self.ctx_store(value, ctx, off);
+    }
+
     fn mxcsr_rc(&mut self) -> Value {
         let mxcsr = self.mxcsr_value();
         let bits = self.builder.ins().ushr_imm_u(mxcsr, 13);
@@ -2906,7 +2915,19 @@ impl<'a> Lifter<'a> {
         let small = self.builder.ins().fcmp(FloatCC::LessThan, rounded, magnitude);
         let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0);
         let bits = self.builder.ins().bitcast(types::I32, MemFlagsData::new(), r);
-        self.directed_float_bits(bits, rc, neg, large, small)
+        let bits = self.directed_float_bits(bits, rc, neg, large, small);
+        let abs = self.builder.ins().band_imm_u(bits, 0x7fff_ffff);
+        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, abs, 0);
+        let tiny = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, abs, 1 << 23);
+        let subnormal = self.builder.ins().band(tiny, nonzero);
+        let mxcsr = self.mxcsr_value();
+        let flush_mask = (1 << 15) | (1 << 11);
+        let mode = self.builder.ins().band_imm_u(mxcsr, flush_mask);
+        let flush = self.builder.ins().icmp_imm_s(IntCC::Equal, mode, flush_mask);
+        let flush = self.builder.ins().band(flush, subnormal);
+        self.mxcsr_raise(flush, 0x30); // Underflow and precision, even for an exact subnormal.
+        let sign = self.builder.ins().band_imm_u(bits, 1 << 31);
+        self.builder.ins().select(flush, sign, bits)
     }
 
     /// Convert the `f32` in `bits` (`I32`) to an `f64`'s `I64` bit pattern.

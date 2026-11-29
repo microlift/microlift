@@ -672,3 +672,23 @@ fn width_conversions_consume_signed_zero_for_daz_inputs() {
         assert_eq!(out.xmm.0[2], [1 << 63, 0]);
     }
 }
+
+#[test]
+fn flush_to_zero_discards_exact_subnormal_narrowing_results() {
+    for v in [false, true] {
+        for ftz in [false, true] {
+            let mut ctx = RegisterContext::default();
+            ctx.mxcsr |= u32::from(ftz) << 15;
+            ctx.xmm.0[1] = [
+                (2.0f64.powi(-149)).to_bits(),
+                (-2.0f64.powi(-148)).to_bits(),
+            ];
+            let out = sse_result(&[0x66, 0x0f, 0x5a, 0xc1, 0xc3], ctx, v);
+            assert_eq!(
+                out.xmm.0[0],
+                [if ftz { 1 << 63 } else { 0x8000000200000001 }, 0]
+            );
+            assert_eq!(out.mxcsr & 63, if ftz { 0x30 } else { 0 });
+        }
+    }
+}
