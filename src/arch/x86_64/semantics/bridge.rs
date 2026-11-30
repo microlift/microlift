@@ -80,7 +80,7 @@ impl<'a> Lifter<'a> {
                 ctx_ptr,
                 <crate::arch::x86_64::X86_64 as crate::core::GuestArch>::pc_offset(),
             );
-            self.emit_exit(Some(pc));
+            self.emit_recorded_exit(pc);
 
             self.builder.switch_to_block(plain_block);
             self.builder.seal_block(plain_block);

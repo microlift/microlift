@@ -28,6 +28,8 @@ pub struct Translation {
     /// [`ImageBaseRelative`](crate::core::AddressMode::ImageBaseRelative) the host must relocate them
     /// (unchecked; wrong values publish rows that never match).
     pub resume_points: Vec<u64>,
+    /// What a row for each of `resume_points` names, in order; empty for `link_target`.
+    direct_entries: Vec<*const u8>,
     /// Guest bytes derived from: the invalidation key, in **lift-time** VAs (unlike `resume_points`).
     pub covered: Vec<Range<u64>>,
     /// Bytes outside `covered` read at lift time and baked in.
@@ -102,6 +104,11 @@ impl Translation {
     }
 
     /// [`from_compiled`](Self::from_compiled) for code `owner` keeps mapped.
+    ///
+    /// # Panics
+    ///
+    /// If `region` has direct entries, but not one for each of `resume_points`. They pair up
+    /// in order, so a host relocates the lift's resume points without reordering them.
     #[allow(clippy::too_many_arguments)]
     pub fn from_owned(
         region: CompiledRegion,
@@ -112,13 +119,23 @@ impl Translation {
         link_sites: Vec<LinkSite>,
         owner: Arc<dyn CodeOwner>,
     ) -> Self {
-        resume_points.sort_unstable();
-        resume_points.dedup();
+        let mut direct_entries = region.direct_entries;
+        if direct_entries.is_empty() {
+            resume_points.sort_unstable();
+            resume_points.dedup();
+        } else {
+            assert_eq!(direct_entries.len(), resume_points.len());
+            let mut pairs: Vec<_> = resume_points.into_iter().zip(direct_entries).collect();
+            pairs.sort_by_key(|&(pc, _)| pc);
+            pairs.dedup_by_key(|&mut (pc, _)| pc);
+            (resume_points, direct_entries) = pairs.into_iter().unzip();
+        }
         Self {
             entry: region.entry,
             link_target: region.link_target,
             image_base,
             resume_points,
+            direct_entries,
             covered,
             data_dependencies,
             link_sites,
@@ -157,13 +174,19 @@ impl Translation {
         }
     }
 
-    /// The row to publish so a link to `pc` lands here (where `link_target` is chosen over `entry`).
+    /// The row to publish so a link to `pc` lands here: at its direct entry, else `link_target`
+    /// (never `entry`).
     ///
     /// `pc` must be a resume point; [`CodeCache::insert`] ensures it.
     pub fn row(&self, pc: u64) -> BlockLinkEntry {
+        let direct = self
+            .resume_points
+            .binary_search(&pc)
+            .ok()
+            .and_then(|index| self.direct_entries.get(index));
         BlockLinkEntry {
             guest_pc: pc,
-            code: self.link_target as u64,
+            code: direct.copied().unwrap_or(self.link_target) as u64,
             image_base: self.image_base,
             reserved: 0,
         }
@@ -577,6 +600,7 @@ mod page_index_tests {
             entry: std::ptr::null(),
             link_target: std::ptr::null(),
             link_cells: std::ptr::null_mut(),
+            direct_entries: Vec::new(),
         };
         Translation::from_owned(compiled, 0, points.to_vec(), vec![code], vec![], vec![], Arc::new(Owner))
     }

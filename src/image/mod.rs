@@ -86,7 +86,7 @@ impl CodeObject {
 /// host needs to publish it.
 #[derive(Debug)]
 pub struct RegionObject {
-    /// The body at offset 0, then the entry thunk, if pinned.
+    /// The body at offset 0, then its parts, then the entry thunk, if pinned.
     pub code: CodeObject,
     /// Offset of the host entry ([`CompiledRegion::entry`](crate::backend::CompiledRegion::entry)).
     pub entry: u32,
@@ -108,6 +108,9 @@ pub struct RegionMeta {
     pub data_dependencies: Vec<Range<u64>>,
     pub link_sites: Vec<LinkSite>,
     pub import_decisions: Vec<(u64, ImportDecision)>,
+    /// [`CompiledRegion::direct_entries`](crate::backend::CompiledRegion::direct_entries) as
+    /// offsets in the code.
+    pub direct_entries: Vec<u32>,
     /// Host offsets relative to the body.
     pub map: GuestCodeMap,
 }
@@ -168,20 +171,31 @@ pub fn link(
             }
             GotRefKind::Riscv64HiLo => {
                 let delta = (entry as i64).wrapping_sub(site as i64);
-                // AUIPC sign-extends its high 20 bits; LD adds a signed low 12.
-                if !(-0x8000_0800..=0x7fff_f7ff).contains(&delta) {
+                if !patch_riscv_pair(&mut text[at..at + 8], delta) {
                     return Err(out_of_range(site, entry));
                 }
-                let hi = (delta + 0x800) >> 12;
-                let lo = delta - (hi << 12);
-                let auipc = word(text, at) & 0xfff;
-                put(text, at, auipc | ((hi as u32 & 0xf_ffff) << 12));
-                let load = word(text, at + 4) & 0x000f_ffff;
-                put(text, at + 4, load | ((lo as u32 & 0xfff) << 20));
             }
         }
     }
     Ok(())
+}
+
+/// Aims `auipc` and the `ld` or `jalr` after it `delta` bytes from the `auipc`; `false` if
+/// that is out of reach.
+pub(crate) fn patch_riscv_pair(pair: &mut [u8], delta: i64) -> bool {
+    // AUIPC sign-extends its high 20 bits; the second instruction adds a signed low 12.
+    if !(-0x8000_0800..=0x7fff_f7ff).contains(&delta) {
+        return false;
+    }
+    let hi = (delta + 0x800) >> 12;
+    let lo = delta - (hi << 12);
+    let mut patch = |at: usize, keep: u32, bits: u32| {
+        let field: &mut [u8; 4] = (&mut pair[at..at + 4]).try_into().expect("four bytes");
+        *field = (u32::from_le_bytes(*field) & keep | bits).to_le_bytes();
+    };
+    patch(0, 0xfff, (hi as u32 & 0xf_ffff) << 12);
+    patch(4, 0x000f_ffff, (lo as u32 & 0xfff) << 20);
+    true
 }
 
 fn out_of_range(site: u64, entry: u64) -> crate::MicroliftError {

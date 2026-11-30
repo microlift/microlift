@@ -10,7 +10,7 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{MachReloc, RelocTarget};
 
 use super::{CodeObject, GotRef, GotRefKind, GotTarget, RegionMeta, RegionObject, TEXT_ALIGN};
-use crate::core::srcloc::{GuestCodeMap, SourceLocMap};
+use crate::core::srcloc::{GuestCodeMap, GuestCodeRange, SourceLocMap};
 use crate::core::symbol::{DataTarget, HostSymbol};
 use crate::core::{HelperFunction, LiftedCode};
 
@@ -40,7 +40,7 @@ impl PicCompiler {
         &*self.isa
     }
 
-    /// Compiles `code`: the body at offset 0, then the entry thunk if it has one.
+    /// Compiles `code`: the body at offset 0, then its parts, then the entry thunk.
     pub fn compile(&self, code: LiftedCode) -> crate::Result<RegionObject> {
         crate::backend::check_names(&code)?;
         let helpers: Vec<(&'static str, Arc<CodeObject>)> = code
@@ -82,11 +82,43 @@ impl PicCompiler {
         };
 
         let mut object = CodeObject::default();
-        let map = self.compile_into(&mut object, code.func, Some(code.source_map), &names)?;
+        let mut branches = Vec::new();
+        let mut ranges = Vec::new();
+        let mut starts = Vec::new();
+        for func in std::iter::once(code.func).chain(code.parts) {
+            let start = aligned_end(&object);
+            let map = self.compile_into(
+                &mut object,
+                &mut branches,
+                func,
+                Some(code.source_map),
+                &names,
+            )?;
+            ranges.extend(map.ranges().iter().map(|range| GuestCodeRange {
+                start: start + range.start,
+                end: start + range.end,
+                ..*range
+            }));
+            starts.push(start);
+        }
+        for branch in &branches {
+            let part = (branch.callee as usize).checked_sub(functions);
+            let target = part.and_then(|part| starts.get(part)).ok_or_else(|| {
+                crate::MicroliftError::CraneliftError(
+                    "a near branch to something other than a part".into(),
+                )
+            })?;
+            branch.patch(&mut object.text, *target)?;
+        }
+        let direct_entries = code
+            .resume_parts
+            .iter()
+            .map(|&part| starts[1 + part as usize])
+            .collect();
         let entry = match code.entry_thunk {
             Some(thunk) => {
                 let at = aligned_end(&object);
-                self.compile_into(&mut object, thunk, None, &names)?;
+                self.compile_into(&mut object, &mut Vec::new(), thunk, None, &names)?;
                 at
             }
             None => 0,
@@ -104,7 +136,8 @@ impl PicCompiler {
                 data_dependencies: code.data_dependencies,
                 link_sites: code.link_sites,
                 import_decisions: code.import_decisions,
-                map,
+                direct_entries,
+                map: GuestCodeMap::from_ranges(ranges),
             },
         })
     }
@@ -121,7 +154,7 @@ impl PicCompiler {
             )))
         };
         let mut object = CodeObject::default();
-        self.compile_into(&mut object, helper.func, None, &names)?;
+        self.compile_into(&mut object, &mut Vec::new(), helper.func, None, &names)?;
         let object = Arc::new(object);
         // Two threads may both compile a helper; the first one stored is shared.
         Ok(Arc::clone(self.lock().entry(helper.name).or_insert(object)))
@@ -132,10 +165,12 @@ impl PicCompiler {
     }
 
     /// Compiles `func` onto the end of `object`; returns its guest map, relative to
-    /// the function's start, given a source map.
+    /// the function's start, given a source map. Branches to the region's other functions
+    /// are added to `branches`, to patch once those are placed.
     fn compile_into(
         &self,
         object: &mut CodeObject,
+        branches: &mut Vec<Branch>,
         func: Function,
         source_map: Option<SourceLocMap>,
         names: &dyn Fn(UserExternalName) -> crate::Result<GotTarget>,
@@ -152,6 +187,18 @@ impl PicCompiler {
             .unwrap_or_default();
         let relocs: Vec<MachReloc> = compiled.buffer.relocs().to_vec();
         for (index, reloc) in relocs.iter().enumerate() {
+            if let Some(kind) = BranchKind::of(reloc.kind)
+                && let RelocTarget::ExternalName(ExternalName::User(user)) = &reloc.target
+                && let name = &ctx.func.params.user_named_funcs()[*user]
+                && name.namespace == 0
+            {
+                branches.push(Branch {
+                    offset: start + reloc.offset,
+                    kind,
+                    callee: name.index,
+                });
+                continue;
+            }
             let kind = match reloc.kind {
                 Reloc::Aarch64AdrGotPage21 => GotRefKind::Aarch64Page21,
                 Reloc::Aarch64Ld64GotLo12Nc => GotRefKind::Aarch64Lo12Ld64,
@@ -201,6 +248,64 @@ impl PicCompiler {
             });
         }
         Ok(map)
+    }
+}
+
+/// A direct branch from one of a region's functions to another, by namespace-0 index.
+struct Branch {
+    /// Offset of the instruction's target field in the object.
+    offset: u32,
+    kind: BranchKind,
+    callee: u32,
+}
+
+#[derive(Clone, Copy)]
+enum BranchKind {
+    /// `b`/`bl`: a signed count of instructions in the low 26 bits.
+    Aarch64,
+    /// A 32-bit displacement from the end of the instruction, which it ends.
+    X86,
+    /// `auipc` and `jalr`.
+    Riscv64,
+}
+
+impl BranchKind {
+    fn of(reloc: Reloc) -> Option<Self> {
+        match reloc {
+            Reloc::Arm64Call => Some(Self::Aarch64),
+            Reloc::X86CallPCRel4 => Some(Self::X86),
+            Reloc::RiscvCallPlt => Some(Self::Riscv64),
+            _ => None,
+        }
+    }
+}
+
+impl Branch {
+    /// Points the branch at offset `target` of the same `text`.
+    fn patch(&self, text: &mut [u8], target: u32) -> crate::Result<()> {
+        const IMM26: u32 = (1 << 26) - 1;
+        let out_of_range = || super::malformed("a part is out of branch range");
+        let at = self.offset as usize;
+        let delta = i64::from(target) - i64::from(self.offset);
+        let word = match self.kind {
+            BranchKind::Aarch64 => {
+                let imm = delta >> 2;
+                if !(-(1 << 25)..1 << 25).contains(&imm) {
+                    return Err(out_of_range());
+                }
+                let insn = u32::from_le_bytes(text[at..at + 4].try_into().expect("four bytes"));
+                insn & !IMM26 | imm as u32 & IMM26
+            }
+            BranchKind::X86 => i32::try_from(delta - 4).map_err(|_| out_of_range())? as u32,
+            BranchKind::Riscv64 => {
+                return match super::patch_riscv_pair(&mut text[at..at + 8], delta) {
+                    true => Ok(()),
+                    false => Err(out_of_range()),
+                };
+            }
+        };
+        text[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        Ok(())
     }
 }
 

@@ -1,12 +1,13 @@
 use crate::MicroliftError;
 use crate::arch::x86_64::X86_64;
 use crate::arch::x86_64::abi::x86_reg;
+use crate::arch::x86_64::decode::called_slot;
 use crate::arch::x86_64::semantics::helpers::size_to_type;
 use crate::context::{ExitReason, TransferKind};
 use crate::core::GuestArch;
 use crate::core::abi::ArgLocation;
 use crate::core::bridge::ImportKind;
-use crate::core::{FastCall, RegionDispatch, fat_to_cl_type};
+use crate::core::{FastCall, LinkableExit, RegionDispatch, fat_to_cl_type};
 use crate::function_traits::FunctionArgumentType;
 use crate::lifter::Lifter;
 use cranelift::prelude::*;
@@ -143,15 +144,16 @@ impl<'a> Lifter<'a> {
 
         // Handle Unknown Jump/Return. Linkable.
         self.builder.switch_to_block(unknown_block);
-        self.sync_to_context(Some(target_ip), ExitReason::UnknownJump)?;
-        self.write_exit_code(TransferKind::Return as u32);
+        self.sync_registers()?;
+        let exit = LinkableExit::transfer(target_ip, TransferKind::Return);
         if self.returns_through_host_frames() {
             // A caller may be waiting on the host stack; linking would strand its frame (see `LiftEngine::returns_through_host_frames`).
+            self.record_exit(&exit);
             self.emit_host_return();
         } else {
             // After the trampoline test, so a `RET` to the sentinel stays unlinkable, and after the sync.
-            self.emit_callret_pop(target_ip);
-            self.emit_exit(Some(target_ip));
+            self.emit_callret_pop(&exit);
+            self.emit_exit(&exit);
         }
 
         self.block_terminated = true;
@@ -172,13 +174,9 @@ impl<'a> Lifter<'a> {
 
                 // Out-of-region direct call: `UnknownJump` + `DirectCall`, since a `DirectCall` callee may be virtualized.
                 if !self.in_region(target) {
-                    self.get_block(self.current_ip);
+                    self.returns_from_outside_to(self.current_ip);
 
                     let rebased_callee = self.runtime_addr(target);
-
-                    let ctx_ptr = self.builder.use_var(self.state.context_ptr);
-                    let va_offset = <X86_64 as GuestArch>::imported_function_va_offset();
-                    self.ctx_store(rebased_callee, ctx_ptr, va_offset);
 
                     let ret_addr = self.runtime_current_ip();
                     let rsp = self.get_reg_val(Register::RSP)?;
@@ -191,34 +189,28 @@ impl<'a> Lifter<'a> {
                     // Record the return resume point so the callee's `RET` finds it without a lookup.
                     self.emit_callret_push(instruction.next_ip(), ret_addr);
 
-                    self.sync_to_context(None, ExitReason::UnknownJump)?;
-                    self.write_exit_code(TransferKind::DirectCall as u32);
+                    self.sync_registers()?;
 
-                    // Prefer a real host call so the callee's `ret` is predicted; emits nothing and returns `false` when off.
-                    if self.emit_host_frame_call(target, rebased_callee, self.current_ip)? {
-                        // Call not possible (no cell yet, or host stack too deep): take the ordinary exit.
-                        self.emit_static_exit(
-                            target,
-                            Some(rebased_callee),
-                            crate::core::link::LinkSiteKind::StaticEdge,
-                        );
-                        self.block_terminated = true;
-                        return Ok(());
-                    }
+                    // Prefer a real host call so the callee's `ret` is predicted. Emits nothing when off;
+                    // otherwise leaves the case where no call is possible (no cell yet, or host stack too deep).
+                    self.emit_host_frame_call(target, rebased_callee, self.current_ip)?;
 
                     // Statically linkable: the callee is a lift-time constant, so it earns a cell.
-                    // `current_ip` is the *return* address, hence `Some(rebased_callee)`.
+                    // A host that services the call reads the return address as the PC.
+                    let exit = LinkableExit {
+                        host_pc: Some(ret_addr),
+                        ..LinkableExit::transfer(rebased_callee, TransferKind::DirectCall)
+                    };
                     self.emit_static_exit(
                         target,
-                        Some(rebased_callee),
+                        &exit,
                         crate::core::link::LinkSiteKind::StaticEdge,
                     );
                     self.block_terminated = true;
                     return Ok(());
                 }
 
-                let next_ip = instruction.next_ip();
-                self.get_block(next_ip);
+                self.returns_internally_to(instruction.next_ip());
 
                 let ret_addr = self.runtime_current_ip();
 
@@ -239,13 +231,10 @@ impl<'a> Lifter<'a> {
                 self.emit_indirect_call_exit(target_val)
             }
             OpKind::Memory => {
-                if instruction.memory_base() == Register::RIP
-                    && instruction.memory_index() == Register::None
+                if let Some(slot_va) = called_slot(instruction)
+                    && self.is_import(slot_va)
                 {
-                    let slot_va = instruction.memory_displacement64();
-                    if self.is_import(slot_va) {
-                        return self.emit_import_call(slot_va);
-                    }
+                    return self.emit_import_call(slot_va);
                 }
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 let target_val = self
@@ -297,7 +286,7 @@ impl<'a> Lifter<'a> {
     fn emit_import_call(&mut self, import_va: u64) -> crate::Result<()> {
         if let Some(ImportKind::Bridge(bridge)) = self.lookup_import(import_va) {
             // A bridge that exits parks the resume PC at the next instruction, which needs a block.
-            self.get_block(self.current_ip);
+            self.returns_from_outside_to(self.current_ip);
             let callee = self.runtime_addr(import_va);
             return self.emit_bridge_call(&bridge, callee, None, ExitReason::ImportedFunctionCall);
         }
@@ -353,7 +342,7 @@ impl<'a> Lifter<'a> {
     /// `ImportedFunctionCall` VM exit for a direct import call; `current_ip` (the next instruction) is stored as RIP.
     fn emit_import_slow_exit(&mut self, import_va: u64) -> crate::Result<()> {
         // Ensure the resume block exists even without VmResumptionPoints::All.
-        self.get_block(self.current_ip);
+        self.returns_from_outside_to(self.current_ip);
 
         let ctx_ptr = self.builder.use_var(self.state.context_ptr);
         let va_val = self.runtime_addr(import_va);
@@ -372,20 +361,17 @@ impl<'a> Lifter<'a> {
     ///
     /// [`LiftEngine::emit_dynamic_link`]: crate::core::LiftEngine::emit_dynamic_link
     fn emit_indirect_call_exit(&mut self, target_val: Value) -> crate::Result<()> {
-        self.get_block(self.current_ip);
+        self.returns_from_outside_to(self.current_ip);
 
         // An indirect-call bridge usually handles the call inline; it returns non-zero for guest code.
         if let Some(bridge) = self.config.indirect_call_bridge.clone() {
             return self.emit_bridge_call(&bridge, target_val, None, ExitReason::IndirectCall);
         }
 
-        let ctx_ptr = self.builder.use_var(self.state.context_ptr);
-        let va_offset = <X86_64 as GuestArch>::imported_function_va_offset();
-        self.ctx_store(target_val, ctx_ptr, va_offset);
-
         let ret_addr = self.runtime_current_ip();
         let resume = self.current_ip;
-        self.emit_dynamic_link(target_val, |lifter| {
+        let linked = LinkableExit::transfer(target_val, TransferKind::IndirectCall);
+        self.emit_dynamic_link(&linked, |lifter| {
             let rsp = lifter.get_reg_val(Register::RSP)?;
             let new_rsp = lifter.builder.ins().iadd_imm_s(rsp, -8);
             lifter.set_reg_val(Register::RSP, new_rsp)?;
@@ -394,12 +380,13 @@ impl<'a> Lifter<'a> {
                 .ins()
                 .store(lifter.guest_flags, ret_addr, new_rsp, 0);
             lifter.emit_callret_push(resume, ret_addr);
-            lifter.sync_to_context(Some(target_val), ExitReason::UnknownJump)?;
-            lifter.write_exit_code(TransferKind::IndirectCall as u32);
-            Ok(())
+            lifter.sync_registers()
         })?;
 
         // Nothing links: the plain exit, stack untouched.
+        let ctx_ptr = self.builder.use_var(self.state.context_ptr);
+        let va_offset = <X86_64 as GuestArch>::imported_function_va_offset();
+        self.ctx_store(target_val, ctx_ptr, va_offset);
         self.sync_to_context(None, ExitReason::IndirectCall)?;
         self.emit_host_return();
         self.block_terminated = true;

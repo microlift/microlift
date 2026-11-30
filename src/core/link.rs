@@ -5,6 +5,8 @@
 //! - `code` is a translation enterable at `guest_pc` with the row's `image_base`.
 //! - `code` stays mapped while the row is reachable; overwriting the row retracts it.
 //! - The table has `entries` rows and is at least 8-byte aligned (loads are `notrap`).
+//! - Under [`LinkDispatch::Pinned`], regions that link to each other agree on whether they are
+//!   [`AddressMode::ImageBaseRelative`]: a link publishes `image_base` only if they are.
 //!
 //! A row naming an older translation of unchanged bytes is harmless, so a
 //! collision is a miss, not an error. A row outliving its bytes
@@ -12,6 +14,7 @@
 //! [`LiftedCode::covered`] and [`LiftedCode::data_dependencies`].
 //! [`crate::runtime::CodeCache`] implements this protocol.
 //!
+//! [`AddressMode::ImageBaseRelative`]: crate::core::AddressMode::ImageBaseRelative
 //! [`LiftedCode::covered`]: crate::core::LiftedCode::covered
 //! [`LiftedCode::data_dependencies`]: crate::core::LiftedCode::data_dependencies
 
@@ -27,7 +30,8 @@ pub struct BlockLinkEntry {
     pub guest_pc: u64,
     /// Host address of the compiled entry point.
     pub code: u64,
-    /// Value the host must put in `ctx.image_base` before entering `code`.
+    /// Value the host must put in `ctx.image_base` before entering `code`; lifted code does so
+    /// itself only under `AddressMode::ImageBaseRelative`.
     pub image_base: u64,
     /// Padding; never read.
     pub reserved: u64,

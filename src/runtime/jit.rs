@@ -146,6 +146,12 @@ impl JitCompiler {
                 entry: at(object.entry),
                 link_target: at(object.link_target),
                 link_cells: cells,
+                direct_entries: object
+                    .meta
+                    .direct_entries
+                    .iter()
+                    .map(|&offset| at(offset))
+                    .collect(),
             },
             map: object.meta.map,
             resume_points: object.meta.resume_points,

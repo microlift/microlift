@@ -12,6 +12,7 @@ pub mod semantics;
 pub mod sync;
 pub mod vex;
 
+use crate::core::bridge::ImportKind;
 use crate::core::exit::ExitReason;
 use crate::core::{GuestArch, LiftEngine, LifterConfig};
 use cranelift::prelude::*;
@@ -289,6 +290,10 @@ impl GuestArch for X86_64 {
         matches!(lifter.lowering(i), Lowering::Interpret)
     }
 
+    fn called_import(lifter: &LiftEngine<'_, Self>, i: &Self::Instr) -> Option<ImportKind> {
+        decode::called_slot(i).and_then(|va| lifter.lookup_import(va))
+    }
+
     fn emit_return_exit(lifter: &mut LiftEngine<'_, Self>, target: Value) -> crate::Result<()> {
         lifter.emit_return_exit(target)
     }
@@ -299,6 +304,10 @@ impl GuestArch for X86_64 {
 
     fn load_state_from_context(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
         lifter.load_state_from_context()
+    }
+
+    fn sync_registers(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
+        lifter.sync_registers()
     }
 
     fn sync_to_context(

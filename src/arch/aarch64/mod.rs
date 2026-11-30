@@ -126,6 +126,10 @@ impl GuestArch for Aarch64 {
         lifter.load_state_from_context()
     }
 
+    fn sync_registers(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
+        lifter.sync_registers()
+    }
+
     fn sync_to_context(
         lifter: &mut LiftEngine<'_, Self>,
         pc: Option<Value>,

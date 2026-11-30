@@ -144,7 +144,7 @@ impl<'a> Lifter<'a> {
 
     /// Full sync of GPRs, flags, XMMs and segment bases, except pinned registers
     /// ([`crate::core::pin`]), which the entry thunk stores when the chain ends.
-    pub fn sync_to_context(&mut self, pc: Option<Value>, reason: ExitReason) -> crate::Result<()> {
+    pub fn sync_registers(&mut self) -> crate::Result<()> {
         // Analysis IR never writes back.
         if self.config.analysis_mode {
             return Ok(());
@@ -199,8 +199,16 @@ impl<'a> Lifter<'a> {
         let gs_off = RegisterState::get_gs_base_offset();
         self.ctx_store_reg(GS_BASE_SLOT, gs_base_val, ctx_ptr, gs_off);
 
-        self.flush_rip_and_reason(pc, reason)?;
         Ok(())
+    }
+
+    /// [`sync_registers`](Self::sync_registers), then the PC and `exit_reason`.
+    pub fn sync_to_context(&mut self, pc: Option<Value>, reason: ExitReason) -> crate::Result<()> {
+        if self.config.analysis_mode {
+            return Ok(());
+        }
+        self.sync_registers()?;
+        self.flush_rip_and_reason(pc, reason)
     }
 
     /// Loads the region's entry state; pinned registers arrive as parameters and are skipped.

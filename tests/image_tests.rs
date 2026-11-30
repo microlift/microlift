@@ -631,3 +631,36 @@ fn series_helper_can_reference_a_table_in_its_own_region() {
     writer.add(&object).unwrap();
     assert_eq!(writer.region_count(), 1);
 }
+
+#[test]
+fn direct_entries_survive_the_file_and_the_slide() {
+    use microlift::core::link::BlockLinkConfig;
+    use microlift::core::pin::PinnedAbi;
+    use microlift::core::split::SplitConfig;
+
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        block_link: Some(
+            BlockLinkConfig::new(1024)
+                .pinned(PinnedAbi::new().with(microlift::arch::x86_64::pin::RSP)),
+        ),
+        exit_trampoline_address: Some(EXIT_TRAMPOLINE),
+        direct_entries: Some(SplitConfig { max_shared: 16 }),
+        ..LifterConfig::default()
+    };
+    // call +0x100 ; mov rax, 7 ; ret
+    let bytes = [
+        0xE8, 0x00, 0x01, 0x00, 0x00, 0x48, 0xC7, 0xC0, 0x07, 0, 0, 0, 0xC3,
+    ];
+    let slide = 0x5000;
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide });
+    let resume = DEFAULT_LIFT_BASE + 5 + slide;
+    let translation = region_at(&image, resume).unwrap().translation;
+
+    let entry = translation.row(DEFAULT_LIFT_BASE + slide).code;
+    let returned = translation.row(resume).code;
+    assert_ne!(entry, returned);
+    assert!(![entry, returned].contains(&(translation.link_target as u64)));
+    assert_eq!(run(translation.entry, resume, 0).rax, 7);
+}

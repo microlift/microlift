@@ -14,10 +14,12 @@ pub mod fingerprint;
 pub mod flags;
 pub mod hostframe;
 pub mod link;
+mod merge;
 pub mod optimize;
 pub mod pin;
 pub mod regsync;
 pub mod specialize;
+pub mod split;
 pub mod srcloc;
 pub mod symbol;
 pub mod tso;
@@ -47,8 +49,8 @@ use crate::os::get_host_calling_conv;
 use cranelift::prelude::*;
 use cranelift_codegen::entity::EntitySet;
 use cranelift_codegen::ir::{
-    ExtFuncData, ExternalName, FuncRef, Function, Inst, SigRef, SourceLoc, UserExternalName,
-    UserExternalNameRef, UserFuncName,
+    BlockArg, ExtFuncData, ExternalName, FuncRef, Function, Inst, SigRef, SourceLoc,
+    UserExternalName, UserExternalNameRef, UserFuncName,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
@@ -159,6 +161,16 @@ pub trait GuestArch: Sized {
         false
     }
 
+    /// The import `i`, a call, names, if it names one.
+    fn called_import(lifter: &LiftEngine<'_, Self>, i: &Self::Instr) -> Option<ImportKind> {
+        match Self::control_flow(i).kind {
+            ControlFlowKind::Call {
+                static_target: Some(target),
+            } => lifter.lookup_import(target),
+            _ => None,
+        }
+    }
+
     /// The exit a return takes when its target is no block of the region.
     fn emit_return_exit(lifter: &mut LiftEngine<'_, Self>, target: Value) -> crate::Result<()> {
         lifter.emit_indirect_jump_exit(target)
@@ -166,12 +178,55 @@ pub trait GuestArch: Sized {
 
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()>;
     fn load_state_from_context(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()>;
+    /// Store the register file; no PC or exit details, which a link may not need.
+    fn sync_registers(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()>;
     fn sync_to_context(
         lifter: &mut LiftEngine<'_, Self>,
         pc: Option<Value>,
         reason: ExitReason,
     ) -> crate::Result<()>;
 }
+
+/// An exit the host answers by **continuing at a guest address**, so a link may answer it instead.
+///
+/// Everything but `target` is for the host, so it is stored only on paths that return there
+/// ([`LiftEngine::record_exit`]).
+#[derive(Debug, Clone, Copy)]
+pub struct LinkableExit {
+    /// Run-time address to continue at.
+    pub target: Value,
+    /// PC a host exit reports where that is not `target`: a direct `CALL`'s return address.
+    pub host_pc: Option<Value>,
+    pub reason: ExitReason,
+    /// `None` leaves `exit_code` alone. A call also reports `target` as `imported_function_va`.
+    pub kind: Option<TransferKind>,
+}
+
+impl LinkableExit {
+    /// An `UnknownJump` to `target`.
+    pub fn transfer(target: Value, kind: TransferKind) -> Self {
+        Self {
+            target,
+            host_pc: None,
+            reason: ExitReason::UnknownJump,
+            kind: Some(kind),
+        }
+    }
+
+    /// Control running off the region into `target`.
+    fn fallthrough(target: Value) -> Self {
+        Self {
+            target,
+            host_pc: None,
+            reason: ExitReason::None,
+            kind: None,
+        }
+    }
+}
+
+/// Which exits may share a probe: those whose miss records the same thing.
+/// `None` is an exit already recorded.
+type ProbeKey = Option<(ExitReason, Option<TransferKind>, bool)>;
 
 /// Helper emitted alongside the region ([`LiftEngine::outlined_helper`]).
 ///
@@ -201,7 +256,14 @@ pub struct DataObject {
 /// `ExternalName::user(0, i)` indexes `imports` then `helpers`; backends declare in
 /// that order so `FuncId(i) == i`.
 pub struct LiftedCode {
+    /// The region; under [`LifterConfig::direct_entries`], a router that tail-calls `parts`.
     pub func: Function,
+    /// The functions `func` routes to, if it is a router: `ExternalName::user(0, i)` after the
+    /// imports, the helpers and `func` itself.
+    pub parts: Vec<Function>,
+    /// The part serving each of `resume_points`, in order; empty when there are no parts.
+    /// A link row for a resume point may name its part directly.
+    pub resume_parts: Vec<u32>,
     /// The address the region was lifted at.
     pub lift_base: u64,
     /// Host functions called: fast imports and bridges, `ExternalName::user(0, i)`.
@@ -243,6 +305,10 @@ pub struct LiftedCode {
     pub link_sites: Vec<crate::core::link::LinkSite>,
     /// Read-only tables in `ExternalName::user(1, i)` order; `i` starts at 1 when the region has cells.
     pub data_objects: Vec<DataObject>,
+    /// What [`LiftEngine::note_live_immediate`] recorded; already left out of `covered`.
+    pub(crate) live_immediates: Vec<Range<u64>>,
+    /// `func` has no dispatch and runs from `lift_base` whatever the PC.
+    pub(crate) sole_entry: bool,
 }
 
 impl LiftedCode {
@@ -252,6 +318,8 @@ impl LiftedCode {
     pub fn from_function(func: Function) -> Self {
         Self {
             func,
+            parts: Vec::new(),
+            resume_parts: Vec::new(),
             lift_base: 0,
             imports: Vec::new(),
             data_imports: Vec::new(),
@@ -265,6 +333,8 @@ impl LiftedCode {
             data_dependencies: Vec::new(),
             link_sites: Vec::new(),
             data_objects: Vec::new(),
+            live_immediates: Vec::new(),
+            sole_entry: false,
         }
     }
 
@@ -304,11 +374,14 @@ fn pinned_slot_types<A: GuestArch>(abi: &PinnedAbi, config: &LifterConfig) -> Ve
 
 /// Entry thunk for a pinned region: loads pinned registers from the context, calls the
 /// body, stores the results back. `body_index` follows the imports and helpers.
+///
+/// A body with no dispatch is entered only at `sole_entry`; any other PC is refused here.
 fn build_entry_thunk<A: GuestArch>(
     abi: &PinnedAbi,
     slot_types: &[types::Type],
     body_sig: Signature,
     body_index: u32,
+    sole_entry: Option<SoleEntry>,
 ) -> Function {
     let mut sig = Signature::new(get_host_calling_conv());
     sig.params.push(AbiParam::new(types::I64));
@@ -337,6 +410,30 @@ fn build_entry_thunk<A: GuestArch>(
 
     let ctx_ptr = builder.block_params(entry)[0];
     let flags = MemFlagsData::trusted().with_can_move(true);
+    if let Some(sole_entry) = sole_entry {
+        let expected = sole_entry.address::<A>(&mut builder, ctx_ptr);
+        let pc = builder
+            .ins()
+            .load(types::I64, flags, ctx_ptr, A::pc_offset());
+        let matches = builder.ins().icmp(IntCC::Equal, pc, expected);
+        let enter = builder.create_block();
+        let refuse = builder.create_block();
+        builder.ins().brif(matches, enter, &[], refuse, &[]);
+
+        builder.switch_to_block(refuse);
+        builder.seal_block(refuse);
+        for (value, offset) in [
+            (ExitReason::UnknownJump as i64, A::exit_reason_offset()),
+            (TransferKind::NoResumePoint as i64, A::exit_code_offset()),
+        ] {
+            let value = builder.ins().iconst(types::I32, value);
+            builder.ins().store(flags, value, ctx_ptr, offset);
+        }
+        builder.ins().return_(&[]);
+
+        builder.switch_to_block(enter);
+        builder.seal_block(enter);
+    }
     let mut args = vec![ctx_ptr];
     for (&reg, &ty) in abi.slots().iter().zip(slot_types) {
         let offset =
@@ -361,6 +458,67 @@ fn build_entry_thunk<A: GuestArch>(
     func
 }
 
+/// The one address a body without a dispatch can be entered at: its lift base.
+struct SoleEntry {
+    lift_base: u64,
+    address_mode: AddressMode,
+    /// What names [`DataTarget::GuestSlide`] under [`AddressMode::Relocated`].
+    slide: UserExternalName,
+}
+
+impl SoleEntry {
+    /// For `code`, which gains an import of the slide if its address needs one.
+    fn new(code: &mut LiftedCode, config: &LifterConfig) -> Self {
+        let imports = &mut code.data_imports;
+        let slide = |import: &DataImport| import.target == DataTarget::GuestSlide;
+        let position = imports.iter().position(slide).unwrap_or(imports.len());
+        if position == imports.len() && config.address_mode == AddressMode::Relocated {
+            imports.push(DataImport {
+                target: DataTarget::GuestSlide,
+                address: config.guest_slide,
+            });
+        }
+        let before = !code.link_sites.is_empty() as usize + code.data_objects.len();
+        Self {
+            lift_base: code.lift_base,
+            address_mode: config.address_mode,
+            slide: UserExternalName {
+                namespace: 1,
+                index: (before + position) as u32,
+            },
+        }
+    }
+
+    /// Its run-time address.
+    fn address<A: GuestArch>(&self, builder: &mut FunctionBuilder, ctx_ptr: Value) -> Value {
+        match self.address_mode {
+            AddressMode::Direct => builder.ins().iconst(types::I64, self.lift_base as i64),
+            AddressMode::ImageBaseRelative => builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                A::image_base_offset(),
+            ),
+            AddressMode::Relocated => {
+                let name = builder
+                    .func
+                    .declare_imported_user_function(self.slide.clone());
+                let slide = builder.func.create_global_value(
+                    cranelift_codegen::ir::GlobalValueData::Symbol {
+                        name: ExternalName::user(name),
+                        offset: 0.into(),
+                        // Far, as in `data_address`.
+                        colocated: false,
+                        tls: false,
+                    },
+                );
+                let slide = builder.ins().symbol_value(types::I64, slide);
+                builder.ins().iadd_imm_s(slide, self.lift_base as i64)
+            }
+        }
+    }
+}
+
 /// Lift a region to a [`Function`] plus its external references.
 ///
 /// The complete form of [`lift_to_function`]; x87 helpers come back in [`LiftedCode::helpers`].
@@ -383,53 +541,133 @@ pub fn lift_to_code<A: GuestArch>(
         }
     };
 
-    let mut func = Function::with_name_signature(UserFuncName::user(0, 0), signature.clone());
+    let mut code = match split_config::<A>(&config) {
+        Some(split) => lift_split::<A>(bytes, ip, &config, &signature, split)?,
+        None => None,
+    };
+    if code.is_none() {
+        let lifted = lift_function::<A>(&config, &signature, Vec::new(), |engine| {
+            engine.lift(bytes, ip)
+        })?;
+        code = Some(lifted);
+    }
+    let mut code = code.expect("lifted whole if not split");
 
+    // Without `strict_resume` a host that enters elsewhere
+    // asked for a guess.
+    let sole = code.sole_entry && config.strict_resume;
+    let sole_entry = sole.then(|| SoleEntry::new(&mut code, &config));
+    // Body index follows the imports and helpers, whose counts are final only now.
+    code.entry_thunk = pinned.map(|abi| {
+        let body_index = (code.imports.len() + code.helpers.len()) as u32;
+        build_entry_thunk::<A>(&abi, &slot_types, signature, body_index, sole_entry)
+    });
+    Ok(code)
+}
+
+/// [`LifterConfig::direct_entries`], unless something makes it inert ([`split`]).
+fn split_config<A: GuestArch>(config: &LifterConfig) -> Option<split::SplitConfig> {
+    pinned_abi_for::<A>(config)?;
+    let applies =
+        config.resumption == VmResumptionPoints::ExitOnly && config.host_call_frames.is_none();
+    config.direct_entries.filter(|_| applies)
+}
+
+/// Run `emit` on a fresh function and collect what it produced, without a thunk.
+///
+/// `link_sites` are the cells the region already has, which keep their indices.
+fn lift_function<A: GuestArch>(
+    config: &LifterConfig,
+    signature: &Signature,
+    link_sites: Vec<link::LinkSite>,
+    emit: impl FnOnce(&mut LiftEngine<'_, A>) -> crate::Result<()>,
+) -> crate::Result<LiftedCode> {
+    let mut func = Function::with_name_signature(UserFuncName::user(0, 0), signature.clone());
     let mut builder_ctx = FunctionBuilderContext::new();
     let builder = FunctionBuilder::new(&mut func, &mut builder_ctx);
 
-    let mut engine = LiftEngine::<A>::with_config(builder, config);
-    engine.lift(bytes, ip)?;
-    let analysis_call_targets = std::mem::take(&mut engine.analysis_call_targets);
-    let imports = std::mem::take(&mut engine.aot_imports);
-    let data_imports = engine.take_data_imports();
-    let import_decisions = engine.import_decisions.take().into_iter().collect();
-    let lift_base = engine.lift_base;
-    let source_map = engine.source_map;
-    let resume_points = std::mem::take(&mut engine.emitted_resume_points);
-    let covered = without_ranges(
-        std::mem::take(&mut engine.covered),
-        std::mem::take(&mut engine.live_immediates),
-    );
-    let link_sites = std::mem::take(&mut engine.link_sites);
-    let data_objects = engine.take_data_objects();
-    let data_dependencies = engine.jump_table_extents();
-    let helpers = engine.take_helpers();
+    let mut engine = LiftEngine::<A>::with_config(builder, config.clone());
+    engine.link_cell_by_target = link_sites
+        .iter()
+        .enumerate()
+        .map(|(index, site)| (site.target, index))
+        .collect();
+    engine.link_sites = link_sites;
+    emit(&mut engine)?;
+    let mut code = engine.into_code();
+    code.func = func;
+    Ok(code)
+}
 
-    drop(engine);
+/// Lift the region as a router and its parts; `None` if it does not split, or the parts
+/// cannot share one set of externals.
+fn lift_split<A: GuestArch>(
+    bytes: &[u8],
+    ip: u64,
+    config: &LifterConfig,
+    signature: &Signature,
+    split: split::SplitConfig,
+) -> crate::Result<Option<LiftedCode>> {
+    let mut plan = Vec::new();
+    let planned = lift_function::<A>(config, signature, Vec::new(), |engine| {
+        engine.begin(bytes, ip)?;
+        plan = engine.plan_parts(bytes, split);
+        Ok(())
+    })?;
+    if !plan.iter().any(|part| part.entries.contains(&ip)) {
+        return Ok(None);
+    }
 
-    // Body index follows the imports and helpers, whose counts are final only now.
-    let entry_thunk = pinned.map(|abi| {
-        let body_index = (imports.len() + helpers.len()) as u32;
-        build_entry_thunk::<A>(&abi, &slot_types, signature, body_index)
-    });
+    let mut parts: Vec<LiftedCode> = Vec::with_capacity(plan.len());
+    for part in &plan {
+        let link_sites = parts
+            .last()
+            .map(|part| part.link_sites.clone())
+            .unwrap_or_default();
+        parts.push(lift_function::<A>(
+            config,
+            signature,
+            link_sites,
+            |engine| {
+                engine.part = Some(part.clone());
+                engine.lift(bytes, ip)
+            },
+        )?);
+    }
+    // Nothing to route between, so no router: the thunk checks the PC if the part does not.
+    if let [_] = plan[..] {
+        return Ok(parts.pop().map(|part| LiftedCode {
+            sole_entry: part.resume_points.len() == 1,
+            covered: without_ranges(planned.covered, part.live_immediates.clone()),
+            ..part
+        }));
+    }
 
-    Ok(LiftedCode {
-        func,
-        lift_base,
-        imports,
-        data_imports,
-        import_decisions,
-        helpers,
-        analysis_call_targets,
-        source_map,
-        resume_points,
-        entry_thunk,
-        covered,
-        data_dependencies,
-        link_sites,
-        data_objects,
-    })
+    // An entry belongs to the part made for it, whichever others resume there after an exit.
+    let mut routes: BTreeMap<u64, u32> = BTreeMap::new();
+    for (index, part) in parts.iter().enumerate() {
+        for &pc in &part.resume_points {
+            routes.entry(pc).or_insert(index as u32);
+        }
+    }
+    // First wins: the base comes last, and may also be entered where a part is.
+    for (index, part) in plan.iter().enumerate().rev() {
+        for entry in &part.entries {
+            if let Some(route) = routes.get_mut(entry) {
+                *route = index as u32;
+            }
+        }
+    }
+    if !routes.contains_key(&ip) {
+        return Ok(None);
+    }
+    let routes: Vec<(u64, u32)> = routes.into_iter().collect();
+    let router = lift_function::<A>(config, signature, Vec::new(), |engine| {
+        engine.begin(bytes, ip)?;
+        engine.emit_router(&routes);
+        Ok(())
+    })?;
+    Ok(merge::merge(planned, router, parts, &routes))
 }
 
 /// Lift a region straight to a [`Function`]; errors if outlined helpers were
@@ -764,6 +1002,9 @@ pub struct LifterConfig {
     /// Alternative to [`call_return_stack`](Self::call_return_stack). Needs
     /// [`link_cells`](Self::link_cells) and [`GuestArch::host_frame_offsets`], or it is inert.
     pub host_call_frames: Option<crate::core::hostframe::HostFrameConfig>,
+    /// Give entries functions of their own, so a link to one runs only its code. Off by
+    /// default; see [`crate::core::split`] for when it is inert.
+    pub direct_entries: Option<split::SplitConfig>,
     /// Emitted-code optimizations; some trade rarely-relied-on accuracy such as NaN payloads.
     pub optimizations: Optimizations,
     /// Read the 8-byte immediate of `MOV r64, imm64` from guest memory at run time instead
@@ -810,6 +1051,7 @@ impl Default for LifterConfig {
             link_cells: false,
             call_return_stack: None,
             host_call_frames: None,
+            direct_entries: None,
             optimizations: Optimizations::none(),
             live_immediates: false,
         }
@@ -953,6 +1195,14 @@ impl RegionDispatch {
     const ALL: [RegionDispatch; 2] = [RegionDispatch::IndirectJump, RegionDispatch::Return];
 }
 
+/// What phase 1 found.
+struct Discovery<A: GuestArch> {
+    decoded: HashMap<u64, A::Instr>,
+    leaders: HashSet<u64>,
+    /// Where calls return to; dispatchable since the host can't name them.
+    call_resumes: HashSet<u64>,
+}
+
 /// The generic lift engine. `A` selects the guest architecture frontend.
 pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     pub builder: FunctionBuilder<'a>,
@@ -1007,11 +1257,15 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     pub jump_tables: HashMap<u64, JumpTableInfo>,
     /// Entry-dispatch arm addresses, ascending ([`LiftedCode::resume_points`]).
     pub emitted_resume_points: Vec<u64>,
+    /// What this function of a split region covers; `None` lifts the whole region.
+    part: Option<split::Part>,
+    /// Where calls to inside this function return to.
+    internal_returns: BTreeSet<u64>,
     /// In-region addresses resumable VM exits continue at; see [`Self::resumes_at`].
     pub exit_resumes: HashSet<u64>,
-    /// The one block-link probe, created on first use and filled in [`Self::finish`].
-    /// Its parameter is the PC to look up, which a bridge may have moved off `ctx.rip`.
-    link_block: Option<Block>,
+    /// The shared block-link probes, created on first use and filled in [`Self::finish`].
+    /// Parameters: the PC to look up, then [`LinkableExit::host_pc`] if its key has one.
+    link_blocks: Vec<(ProbeKey, Block)>,
     /// One block per [`RegionDispatch`], created on first use and filled in [`Self::finish`]:
     /// a switch per transfer site grows as sites times blocks. Its parameter is the run-time target.
     region_dispatch: [Option<Block>; 2],
@@ -1184,8 +1438,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             source_map: SourceLocMap::default(),
             jump_tables: HashMap::new(),
             emitted_resume_points: Vec::new(),
+            part: None,
+            internal_returns: BTreeSet::new(),
             exit_resumes: HashSet::new(),
-            link_block: None,
+            link_blocks: Vec::new(),
             region_dispatch: [None; 2],
             pinned_slots,
             pinned_sig: None,
@@ -1601,6 +1857,29 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         merged
     }
 
+    /// Everything the lift produced but the function, which the builder still borrows.
+    fn into_code(mut self) -> LiftedCode {
+        LiftedCode {
+            imports: std::mem::take(&mut self.aot_imports),
+            data_imports: self.take_data_imports(),
+            import_decisions: self.import_decisions.take().into_iter().collect(),
+            helpers: self.take_helpers(),
+            analysis_call_targets: std::mem::take(&mut self.analysis_call_targets),
+            source_map: self.source_map,
+            resume_points: std::mem::take(&mut self.emitted_resume_points),
+            lift_base: self.lift_base,
+            covered: without_ranges(
+                std::mem::take(&mut self.covered),
+                self.live_immediates.clone(),
+            ),
+            data_dependencies: self.jump_table_extents(),
+            link_sites: std::mem::take(&mut self.link_sites),
+            data_objects: self.take_data_objects(),
+            live_immediates: std::mem::take(&mut self.live_immediates),
+            ..LiftedCode::from_function(Function::new())
+        }
+    }
+
     /// Take the finished helper bodies; valid only after [`Self::finish`] assigned final indices.
     pub fn take_helpers(&mut self) -> Vec<HelperFunction> {
         std::mem::take(&mut self.helpers)
@@ -1729,12 +2008,18 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.builder.switch_to_block(block);
             self.visited_blocks.insert(block);
             let target = self.builder.block_params(block)[0];
-            let target_offset = self.to_lift_va(target);
 
-            let external = self.builder.create_block();
-            self.emit_region_switch(target_offset, external);
-            self.builder.switch_to_block(external);
-            self.builder.seal_block(external);
+            // A part serves the returns of its own calls; any other is a link.
+            let returns_only = self.part.is_some() && kind == RegionDispatch::Return;
+            if !returns_only || !self.internal_returns.is_empty() {
+                let target_offset = self.to_lift_va(target);
+                let external = self.builder.create_block();
+                self.emit_region_switch(target_offset, external, |lifter, offset| {
+                    !returns_only || lifter.internal_returns.contains(&offset)
+                });
+                self.builder.switch_to_block(external);
+                self.builder.seal_block(external);
+            }
             match kind {
                 RegionDispatch::IndirectJump => self.emit_indirect_jump_exit(target)?,
                 RegionDispatch::Return => A::emit_return_exit(self, target)?,
@@ -1745,10 +2030,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
     /// `UnknownJump` exit for an indirect jump leaving the region.
     pub fn emit_indirect_jump_exit(&mut self, target: Value) -> crate::Result<()> {
-        A::sync_to_context(self, Some(target), ExitReason::UnknownJump)?;
-        self.write_exit_code(TransferKind::IndirectJump as u32);
+        A::sync_registers(self)?;
         // Linkable: an out-of-region register `jmp` is answered by entering whatever covers it.
-        self.emit_exit(Some(target));
+        self.emit_exit(&LinkableExit::transfer(target, TransferKind::IndirectJump));
         self.block_terminated = true;
         Ok(())
     }
@@ -2068,6 +2352,27 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.ctx_store(val, ctx_ptr, A::exit_code_offset());
     }
 
+    /// Declare that a call to inside the region returns to `va`.
+    pub fn returns_internally_to(&mut self, va: u64) {
+        if self.in_region(va) {
+            self.internal_returns.insert(va);
+        }
+        self.get_reachable_block(va);
+    }
+
+    /// Declare that a call leaving the region, or that may, returns to `va`.
+    pub fn returns_from_outside_to(&mut self, va: u64) {
+        self.get_reachable_block(va);
+    }
+
+    /// Create the block at `va`, unless it is in another part: no edge may lead there, and
+    /// its stub would hold a link cell. One that does asks for the block itself.
+    fn get_reachable_block(&mut self, va: u64) {
+        if self.part.is_none() || self.in_region(va) {
+            self.get_block(va);
+        }
+    }
+
     /// Declare that the VM exit just emitted **resumes at `va`**.
     ///
     /// Every host-serviced, re-entered exit needs both effects:
@@ -2083,8 +2388,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
     }
 
-    /// Store `reason` into `exit_reason` with no PC write or register sync; for the exit
-    /// before any instruction is lifted.
+    /// Store `reason` into `exit_reason` with no PC write or register sync.
     pub fn write_exit_reason(&mut self, reason: ExitReason) {
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let val = self.builder.ins().iconst(types::I32, reason as i64);
@@ -2207,8 +2511,31 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         Ok(())
     }
 
-    /// Dispatch lift-time VA `target` to the in-region block starting there, else `external`.
-    pub fn emit_region_switch(&mut self, target: Value, external: Block) {
+    /// Store what the host reads about `exit`; only for paths that return to it.
+    pub fn record_exit(&mut self, exit: &LinkableExit) {
+        if self.config.analysis_mode {
+            return;
+        }
+        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
+        let pc = exit.host_pc.unwrap_or(exit.target);
+        self.ctx_store(pc, ctx_ptr, A::pc_offset());
+        if let Some(TransferKind::DirectCall | TransferKind::IndirectCall) = exit.kind {
+            self.ctx_store(exit.target, ctx_ptr, A::imported_function_va_offset());
+        }
+        self.write_exit_reason(exit.reason);
+        if let Some(kind) = exit.kind {
+            self.write_exit_code(kind as u32);
+        }
+    }
+
+    /// Dispatch lift-time VA `target` to the in-region block `serves` accepts that starts
+    /// there, else `external`.
+    fn emit_region_switch(
+        &mut self,
+        target: Value,
+        external: Block,
+        serves: impl Fn(&Self, u64) -> bool,
+    ) {
         let span = self.lift_end.wrapping_sub(self.lift_base);
         let inside = self.builder.create_block();
         let rel = self
@@ -2228,7 +2555,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let mut arms: Vec<(u64, Block)> = self
             .blocks
             .iter()
-            .filter(|&(&offset, _)| self.in_region(offset))
+            .filter(|&(&offset, _)| self.in_region(offset) && serves(self, offset))
             .map(|(&offset, &block)| (offset, block))
             .collect();
         arms.sort_unstable_by_key(|&(offset, _)| offset);
@@ -2373,21 +2700,21 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// PC, and the caller (where the target is a lift-time constant) decides if it was
     /// expected. A mismatch returns again, unwinding one host frame per level.
     ///
-    /// Returns `true` when emitted; `false` leaves the builder untouched and the caller
-    /// must produce its ordinary exit.
+    /// Emits nothing when off. Either way the caller must follow with its ordinary exit,
+    /// which serves `slow`.
     pub fn emit_host_frame_call(
         &mut self,
         target: u64,
         callee: Value,
         resume: u64,
-    ) -> crate::Result<bool> {
+    ) -> crate::Result<()> {
         let Some((config, offsets)) = self.host_call_frames() else {
-            return Ok(false);
+            return Ok(());
         };
         // The resume point must be in-region: past it `finish` makes an exit stub that would
         // sync the pre-call registers over the callee's writes.
         if !self.in_region(resume) {
-            return Ok(false);
+            return Ok(());
         }
         let index = self.link_cell_for(target, crate::core::link::LinkSiteKind::StaticEdge);
         let cell_offset = index as i64 * crate::core::link::ENTRY_SIZE as i64;
@@ -2425,13 +2752,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.ctx_store(deeper, ctx_ptr, offsets.depth);
         // The callee enters through its own PC dispatch with its own `image_base`.
         self.ctx_store(callee, ctx_ptr, A::pc_offset());
-        let image_base = self.builder.ins().load(
-            types::I64,
-            flags,
-            cell,
-            crate::core::link::IMAGE_BASE_OFFSET,
-        );
-        self.ctx_store(image_base, ctx_ptr, A::image_base_offset());
+        self.publish_image_base(cell, flags);
 
         let sig = self.region_signature_ref();
         let args = self.region_call_args();
@@ -2480,21 +2801,18 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.builder.seal_block(taken);
         self.builder.seal_block(unwind);
         self.builder.seal_block(slow);
-        Ok(true)
+        Ok(())
     }
 
     /// Terminate a linkable exit whose destination is known at **lift time**, trying its
     /// own cell before [`Self::emit_exit`].
     ///
     /// ```text
-    ///   static(k, pc):  cells = &lifted_cells        ; one relocated symbol per region
-    ///                   cell  = cells + k*32
-    ///                   code  = cell.code;  if code == 0 goto slow
-    ///   hit:            ctx.pc = pc
-    ///                   [pinned]     ctx.image_base = cell.image_base
-    ///                                return_call_indirect code(ctx, slots...)
-    ///                   [hostresume] ctx.link_hit = cell ; return
-    ///   slow:           <exactly emit_exit(pc)>
+    ///   static(k, exit):  cells = &lifted_cells     ; one relocated symbol per region
+    ///                     cell  = cells + k*32
+    ///                     code  = cell.code;  if code == 0 goto slow
+    ///   hit:              <take the link, as the probe does>
+    ///   slow:             <record the exit, then probe>
     /// ```
     ///
     /// Four instructions on the fast path against the probe's nine, and no collisions.
@@ -2502,34 +2820,43 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// The fallback is still needed: a cell is empty until the target is translated, and
     /// after [invalidation](crate::runtime::CodeCache::invalidate_range) zeroes it.
     ///
-    /// `target` is the lift-time VA the host installs against; `pc` the same address as a
-    /// run-time value. Exactly `emit_exit` when [`Self::link_cells`] is off.
+    /// `target` is the lift-time VA the host installs against, `exit.target` the same
+    /// address as a run-time value. Exactly `emit_exit` when [`Self::link_cells`] is off.
     pub fn emit_static_exit(
         &mut self,
         target: u64,
-        pc: Option<Value>,
+        exit: &LinkableExit,
         kind: crate::core::link::LinkSiteKind,
     ) {
         if !self.link_cells() {
-            return self.emit_exit(pc);
+            return self.emit_exit(exit);
         }
-        let pc = match pc {
-            Some(pc) => pc,
-            None => self.runtime_current_ip(),
-        };
-        self.emit_cell_probe(target, pc, kind);
-        // Reached only when the cell is empty; `pc` is still in scope (its block dominates).
-        self.emit_exit(Some(pc));
+        let index = self.link_cell_for(target, kind);
+        let base = self.link_cell_base();
+        let cell = self
+            .builder
+            .ins()
+            .iadd_imm_s(base, index as i64 * crate::core::link::ENTRY_SIZE as i64);
+        let unrecorded = self.record_unless_pinned(exit);
+        self.emit_cell_dispatch(cell, exit.target, unrecorded);
+        // Cold, so recording ahead of the probe costs nothing and lets every kind share one.
+        if let Some(exit) = unrecorded {
+            self.record_exit(exit);
+        }
+        self.emit_recorded_exit(exit.target);
     }
 
-    /// One cell probe; terminates the block and leaves the builder in the `slow` arm.
-    fn emit_cell_probe(&mut self, target: u64, pc: Value, kind: crate::core::link::LinkSiteKind) {
-        let index = self.link_cell_for(target, kind);
-        let cell_offset = index as i64 * crate::core::link::ENTRY_SIZE as i64;
-
-        let base = self.link_cell_base();
-        let cell = self.builder.ins().iadd_imm_s(base, cell_offset);
-        self.emit_cell_dispatch(cell, pc);
+    /// Sync registers and leave for lift-time VA `va`, the exit `describe` makes of its
+    /// run-time address.
+    fn emit_static_transfer(
+        &mut self,
+        va: u64,
+        describe: impl FnOnce(Value) -> LinkableExit,
+    ) -> crate::Result<()> {
+        A::sync_registers(self)?;
+        let exit = describe(self.runtime_addr(va));
+        self.emit_static_exit(va, &exit, crate::core::link::LinkSiteKind::StaticEdge);
+        Ok(())
     }
 
     /// Take the link a [`BlockLinkEntry`](crate::core::link::BlockLinkEntry) at `cell`
@@ -2537,11 +2864,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     ///
     /// Terminates the block and leaves the builder in `slow`. `cell` may be a constant
     /// offset into this region's array or a ring-frame pointer into another region's.
-    fn emit_cell_dispatch(&mut self, cell: Value, pc: Value) {
-        let (_, offsets) = self
-            .block_link()
-            .expect("a cell is only dispatched when linking is on");
-
+    fn emit_cell_dispatch(&mut self, cell: Value, target: Value, exit: Option<&LinkableExit>) {
         let hit = self.builder.create_block();
         let slow = self.builder.create_block();
 
@@ -2554,25 +2877,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.builder.ins().brif(code, hit, &[], slow, &[]);
 
         self.builder.switch_to_block(hit);
-        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
-        // Committed like the table probe: one exit shape has a `rip` that isn't where it continues.
-        self.ctx_store(pc, ctx_ptr, A::pc_offset());
-        if self.pinned() {
-            let image_base = self.builder.ins().load(
-                types::I64,
-                flags,
-                cell,
-                crate::core::link::IMAGE_BASE_OFFSET,
-            );
-            self.ctx_store(image_base, ctx_ptr, A::image_base_offset());
-            let sig = self.pinned_signature_ref();
-            let args = self.pinned_call_args();
-            self.builder.ins().return_call_indirect(sig, code, &args);
-        } else {
-            // The cell's address, as the table probe hands back a row's.
-            self.ctx_store(cell, ctx_ptr, offsets.hit);
-            self.emit_host_return();
-        }
+        self.emit_link_taken(cell, flags, Some(code), target, exit);
 
         self.builder.switch_to_block(slow);
         self.builder.seal_block(hit);
@@ -2647,7 +2952,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.builder.seal_block(done);
     }
 
-    /// Take the top ring frame if it is about `pc`, or fall through.
+    /// Take the top ring frame if it is about `exit.target`, or fall through.
     ///
     /// ```text
     ///   pop(pc):  base = ctx.callret_base;  if base == 0 goto slow
@@ -2664,10 +2969,11 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// frame holds zero and no guest returns to zero.
     ///
     /// Inert when [`Self::call_return`] is `None`.
-    pub fn emit_callret_pop(&mut self, pc: Value) {
+    pub fn emit_callret_pop(&mut self, exit: &LinkableExit) {
         let Some((config, offsets)) = self.call_return() else {
             return;
         };
+        let pc = exit.target;
 
         let check = self.builder.create_block();
         let take = self.builder.create_block();
@@ -2698,7 +3004,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 .ins()
                 .load(types::I64, flags, frame, crate::core::callret::CELL_OFFSET);
         // Ends in its own `slow` arm, which falls through to ours.
-        self.emit_cell_dispatch(cell, pc);
+        self.emit_cell_dispatch(cell, pc, Some(exit));
         self.builder.ins().jump(slow, &[]);
 
         self.builder.switch_to_block(slow);
@@ -2707,87 +3013,115 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.builder.seal_block(slow);
     }
 
-    /// Terminate a VM exit the host answers by **continuing at a guest address**, giving
-    /// it a chance to resolve its own successor.
+    /// Terminate a [`LinkableExit`], giving it a chance to resolve its own successor.
     ///
-    /// `pc` is the run-time value already written to the context (`None` = [`Self::current_ip`]);
-    /// this does not write it.
+    /// Registers must already be synced; the rest is stored only if the host is returned to.
     ///
-    /// Only for exits whose whole servicing is "enter whatever is at `ctx.rip`". Exits the
+    /// Only for exits whose whole servicing is "enter whatever is at `exit.target`". Exits the
     /// host must act on first (import call, syscall, `CPUID`, refused resume) must `return_`,
-    /// or link via [`Self::emit_dynamic_link`]. With linking off this is exactly `return_`.
-    pub fn emit_exit(&mut self, pc: Option<Value>) {
+    /// or link via [`Self::emit_dynamic_link`]. With linking off this records and returns.
+    pub fn emit_exit(&mut self, exit: &LinkableExit) {
+        match self.record_unless_pinned(exit) {
+            Some(exit) => self.emit_probe(exit.target, Some(exit)),
+            None => self.emit_recorded_exit(exit.target),
+        }
+    }
+
+    /// Unpinned, every way out returns to the host, so `exit` is recorded once, now.
+    /// Pinned, it is handed back for the misses to record.
+    fn record_unless_pinned<'e>(&mut self, exit: &'e LinkableExit) -> Option<&'e LinkableExit> {
+        if self.pinned() {
+            return Some(exit);
+        }
+        self.record_exit(exit);
+        None
+    }
+
+    /// [`Self::emit_exit`] to `target` for an exit whose details the context already holds:
+    /// a bridge wrote them, or a path that could have linked already missed.
+    pub fn emit_recorded_exit(&mut self, target: Value) {
         if self.block_link().is_none() {
             return self.emit_host_return();
         }
-        let pc = match pc {
-            Some(pc) => pc,
-            None => self.runtime_current_ip(),
-        };
+        self.emit_probe(target, None);
+    }
+
+    /// Probe for `target` inline or through the shared block; a miss records `exit`.
+    fn emit_probe(&mut self, target: Value, exit: Option<&LinkableExit>) {
         if self.config.inline_link_probes {
             // Leaves the builder in the probe's terminated `out` block.
-            self.emit_link_probe(pc);
-        } else {
-            let block = self.link_probe_block();
-            self.builder.ins().jump(block, &[pc.into()]);
+            return self.emit_link_probe(target, exit);
         }
+        let key = exit.map(|exit| (exit.reason, exit.kind, exit.host_pc.is_some()));
+        let block = self.link_probe_block(key);
+        let mut args = vec![BlockArg::from(target)];
+        if let Some(pc) = exit.and_then(|exit| exit.host_pc) {
+            args.push(pc.into());
+        }
+        self.builder.ins().jump(block, &args);
     }
 
-    /// The link-probe block, created on first use; [`Self::fill_link_probe`] emits its
+    /// The probe block for `key`, created on first use; [`Self::fill_link_probes`] emits its
     /// body after lifting so it isn't filled mid-stub.
-    fn link_probe_block(&mut self) -> Block {
-        match self.link_block {
-            Some(block) => block,
-            None => {
-                let block = self.builder.create_block();
-                self.builder.append_block_param(block, types::I64);
-                self.link_block = Some(block);
-                block
-            }
+    fn link_probe_block(&mut self, key: ProbeKey) -> Block {
+        if let Some(&(_, block)) = self.link_blocks.iter().find(|&&(k, _)| k == key) {
+            return block;
         }
+        let block = self.builder.create_block();
+        self.builder.append_block_param(block, types::I64);
+        if let Some((_, _, true)) = key {
+            self.builder.append_block_param(block, types::I64);
+        }
+        self.link_blocks.push((key, block));
+        block
     }
 
-    /// Emit the probe itself: one masked shift, an address compare per way, one store.
+    /// Emit the shared probes: one masked shift and an address compare per way.
     ///
     /// ```text
     ///   link(pc):  tbl = ctx.link_table;      if tbl == 0 goto out
     ///              ent = tbl + set(pc)*32;    if ent.guest_pc == pc goto hit(ent)
     ///              ent += 32 ...              ; once per further way
     ///              goto out
-    ///   hit(ent):  ctx.pc = pc; ctx.link_hit = ent
-    ///   out:       return
+    ///   hit(ent):  ctx.pc = pc; ctx.link_hit = ent; return
+    ///   out:       <record the exit>; return
     /// ```
     ///
-    /// Under [`LinkDispatch::Pinned`](crate::core::link::LinkDispatch::Pinned) the hit arm
-    /// publishes `image_base` from the row and `return_call_indirect`s to `ent.code` with
-    /// the pinned registers; a chain of those ends at a null `ctx.link_table`.
+    /// Unpinned, the exit was already recorded; see [`Self::record_unless_pinned`].
+    ///
+    /// Under [`LinkDispatch::Pinned`](crate::core::link::LinkDispatch::Pinned) no host reads
+    /// the exit on a hit, so the hit arm stores only what the successor loads, then
+    /// `return_call_indirect`s to `ent.code` with the pinned registers; a chain of those
+    /// ends at a null `ctx.link_table`.
     ///
     /// Loads are `trusted` but deliberately **not** `readonly`: the host rewrites rows between entries.
     ///
-    /// Nothing is stored on a miss; `link_hit` is the host's to clear before entering
-    /// ([`BlockLinkOffsets::hit`]).
-    fn fill_link_probe(&mut self) -> crate::Result<()> {
-        let Some(block) = self.link_block else {
-            return Ok(());
-        };
-        self.builder.switch_to_block(block);
-        let pc = self.builder.block_params(block)[0];
-        self.visited_blocks.insert(block);
-        self.emit_link_probe(pc);
-        Ok(())
+    /// `link_hit` is the host's to clear before entering ([`BlockLinkOffsets::hit`]).
+    fn fill_link_probes(&mut self) {
+        for (key, block) in std::mem::take(&mut self.link_blocks) {
+            self.builder.switch_to_block(block);
+            self.visited_blocks.insert(block);
+            let target = self.builder.block_params(block)[0];
+            let exit = key.map(|(reason, kind, _)| LinkableExit {
+                target,
+                host_pc: self.builder.block_params(block).get(1).copied(),
+                reason,
+                kind,
+            });
+            self.emit_link_probe(target, exit.as_ref());
+        }
     }
 
     /// One probe; terminates the block and leaves the builder in the `out` arm.
-    fn emit_link_probe(&mut self, pc: Value) {
-        let (entry, out) = self.emit_link_lookup(pc);
-
-        // A hit also commits the PC so one probe serves exits whose `rip` isn't where they
-        // continue (an out-of-region direct `CALL` leaves the callee in `imported_function_va`).
-        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
-        self.ctx_store(pc, ctx_ptr, A::pc_offset());
-        self.emit_link_taken(entry);
+    fn emit_link_probe(&mut self, target: Value, exit: Option<&LinkableExit>) {
+        let (entry, out) = self.emit_link_lookup(target);
+        let row = self.link_table_flags;
+        self.emit_link_taken(entry, row, None, target, exit);
 
         self.builder.switch_to_block(out);
+        if let Some(exit) = exit {
+            self.record_exit(exit);
+        }
         self.emit_host_return();
     }
 
@@ -2854,33 +3188,54 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         (entry, out)
     }
 
-    /// Terminate the block by taking the link `entry` names: branch to it, or publish it and return.
-    fn emit_link_taken(&mut self, entry: Value) {
+    /// Publish the successor's `image_base` from `row`; only
+    /// [`AddressMode::ImageBaseRelative`] code loads it.
+    fn publish_image_base(&mut self, row: Value, flags: MemFlagsData) {
+        if self.config.address_mode != AddressMode::ImageBaseRelative {
+            return;
+        }
+        let image_base =
+            self.builder
+                .ins()
+                .load(types::I64, flags, row, crate::core::link::IMAGE_BASE_OFFSET);
+        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
+        self.ctx_store(image_base, ctx_ptr, A::image_base_offset());
+    }
+
+    /// Terminate the block by taking the link to `target` that `row` names: branch to it, or
+    /// record `exit`, publish the row and return. `code` is the row's, if already loaded.
+    fn emit_link_taken(
+        &mut self,
+        row: Value,
+        flags: MemFlagsData,
+        code: Option<Value>,
+        target: Value,
+        exit: Option<&LinkableExit>,
+    ) {
         let (_, offsets) = self
             .block_link()
             .expect("a link is only taken when linking is on");
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         if self.pinned() {
-            // Branch rather than answer: the successor is entered with pinned registers in place.
-            // `image_base` is set here since no host runs to do it. Hoisting these loads beside
-            // `key` measured slower.
-            let row = self.link_table_flags;
-            let image_base = self.builder.ins().load(
-                types::I64,
-                row,
-                entry,
-                crate::core::link::IMAGE_BASE_OFFSET,
-            );
-            self.ctx_store(image_base, ctx_ptr, A::image_base_offset());
-            let code =
+            // The successor's entry dispatch loads the PC.
+            self.ctx_store(target, ctx_ptr, A::pc_offset());
+            // Hoisting these loads beside `key` measured slower.
+            self.publish_image_base(row, flags);
+            let code = code.unwrap_or_else(|| {
                 self.builder
                     .ins()
-                    .load(types::I64, row, entry, crate::core::link::CODE_OFFSET);
+                    .load(types::I64, flags, row, crate::core::link::CODE_OFFSET)
+            });
             let sig = self.pinned_signature_ref();
             let args = self.pinned_call_args();
             self.builder.ins().return_call_indirect(sig, code, &args);
         } else {
-            self.ctx_store(entry, ctx_ptr, offsets.hit);
+            if let Some(exit) = exit {
+                self.record_exit(exit);
+            }
+            // Last: the host continues at `target` whatever PC the exit reports.
+            self.ctx_store(target, ctx_ptr, A::pc_offset());
+            self.ctx_store(row, ctx_ptr, offsets.hit);
             self.emit_host_return();
         }
     }
@@ -2888,11 +3243,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// Give an exit with a run-time destination a chance to link, committing only in the hit arm.
     ///
     /// ```text
-    ///   dynamic(pc):  <exactly the probe, up to the address compare>
-    ///   hit:          <commit>            ; the caller's, emitted here
-    ///                 ctx.link_hit = ent  ; or the pinned tail call
-    ///                 return
-    ///   miss:         <the caller's existing exit, unchanged>
+    ///   dynamic(exit):  <exactly the probe, up to the address compare>
+    ///   hit:            <commit>            ; the caller's, emitted here
+    ///                   <take the link>     ; `exit` is what a host-resumed hit reports
+    ///   miss:           <the caller's existing exit, unchanged>
     /// ```
     ///
     /// Unlike [`Self::emit_exit`], for exits whose servicing includes a host *decision* (an
@@ -2903,20 +3257,28 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// terminate the block.
     pub fn emit_dynamic_link(
         &mut self,
-        pc: Value,
+        exit: &LinkableExit,
         commit: impl FnOnce(&mut Self) -> crate::Result<()>,
     ) -> crate::Result<()> {
         if self.block_link().is_none() {
             return Ok(());
         }
-        let (entry, miss) = self.emit_link_lookup(pc);
+        let (entry, miss) = self.emit_link_lookup(exit.target);
         commit(self)?;
-        self.emit_link_taken(entry);
+        let row = self.link_table_flags;
+        self.emit_link_taken(entry, row, None, exit.target, Some(exit));
         self.builder.switch_to_block(miss);
         Ok(())
     }
 
     pub fn lift(&mut self, bytes: &[u8], ip: u64) -> crate::Result<()> {
+        self.begin(bytes, ip)?;
+        let discovery = self.discover(bytes);
+        self.emit(bytes, discovery)
+    }
+
+    /// Settle what the region covers, before any IR.
+    fn begin(&mut self, bytes: &[u8], ip: u64) -> crate::Result<()> {
         self.lift_base = ip;
         self.lift_end = ip.checked_add(bytes.len() as u64).ok_or_else(|| {
             crate::MicroliftError::DecodeError {
@@ -2924,12 +3286,27 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 reason: "lifted byte range has no representable exclusive end".into(),
             }
         })?;
-        self.covered = normalize_ranges(&self.config.block_ranges, ip, self.lift_end);
+        self.covered = match &self.part {
+            Some(part) => part.covered.clone(),
+            None => normalize_ranges(&self.config.block_ranges, ip, self.lift_end),
+        };
         // Guest addresses encode relative to the region base, so this precedes any IR.
         self.source_map = SourceLocMap::new(ip);
+        Ok(())
+    }
 
-        // Phase 1: decode and leader discovery.
-        //
+    /// Where the function being lifted is entered, apart from resumable exits and the host's
+    /// [`LifterConfig::resume_points`].
+    fn entries(&self) -> Vec<u64> {
+        match &self.part {
+            Some(part) => part.entries.clone(),
+            None => vec![self.lift_base],
+        }
+    }
+
+    /// Phase 1: decode and leader discovery.
+    fn discover(&mut self, bytes: &[u8]) -> Discovery<A> {
+        let ip = self.lift_base;
         // Address-keyed decoding lets a branch into the middle of an instruction decode fresh
         // there (sub-encoded/overlapping instructions). A linear sweep per covered range primes
         // it, then a worklist follows control flow.
@@ -2946,9 +3323,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.jump_tables = A::jump_table_targets(bytes, ip, &self.config.segments);
         }
 
-        let mut leaders: HashSet<u64> = HashSet::from([ip]);
+        let mut leaders: HashSet<u64> = self.entries().into_iter().collect();
         let mut work: Vec<u64> = decoded.keys().copied().collect();
-        work.push(ip);
+        work.extend(&leaders);
         // Host resume points are leaders before discovery so code reachable from them is found too.
         if self.config.resumption != VmResumptionPoints::None {
             for &p in &self.config.resume_points {
@@ -3036,25 +3413,40 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             }
         }
 
+        Discovery {
+            decoded,
+            leaders,
+            call_resumes,
+        }
+    }
+
+    /// Start the function: the entry block, with the context pointer and pinned registers
+    /// defined from its parameters.
+    fn open_function(&mut self) {
         let entry_block = self.builder.create_block();
         self.builder
             .append_block_params_for_function_params(entry_block);
         self.builder.switch_to_block(entry_block);
 
-        let ctx_ptr_val = self.builder.block_params(entry_block)[0];
+        let params: Vec<Value> = self.builder.block_params(entry_block).to_vec();
         let ctx_ptr_var = A::context_ptr_var(&self.state);
-        self.builder.def_var(ctx_ptr_var, ctx_ptr_val);
-
-        A::load_state_from_context(self)?;
-
-        // The pinned half arrives as parameters `1 + i`; the frontend's state load skipped these.
-        if self.pinned() {
-            let params: Vec<Value> = self.builder.block_params(entry_block)[1..].to_vec();
-            let vars: Vec<Variable> = self.pinned_slots.iter().map(|&(_, v, _)| v).collect();
-            for (var, value) in vars.into_iter().zip(params) {
-                self.builder.def_var(var, value);
-            }
+        self.builder.def_var(ctx_ptr_var, params[0]);
+        // Parameters `1 + i`; the frontend's state load skips these.
+        for (i, (_, var, _)) in self.pinned_slots.clone().into_iter().enumerate() {
+            self.builder.def_var(var, params[1 + i]);
         }
+    }
+
+    /// Phases 2 and 3.
+    fn emit(&mut self, bytes: &[u8], discovery: Discovery<A>) -> crate::Result<()> {
+        let Discovery {
+            mut decoded,
+            mut leaders,
+            call_resumes,
+        } = discovery;
+        let ip = self.lift_base;
+        self.open_function();
+        A::load_state_from_context(self)?;
 
         if self.config.resumption == VmResumptionPoints::All {
             for instruction in decoded.values() {
@@ -3068,10 +3460,11 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let mut ordered: Vec<u64> = leaders.iter().copied().collect();
         ordered.sort_unstable();
         for leader in ordered {
-            self.get_block(leader);
+            self.get_reachable_block(leader);
         }
 
-        let start_block = self.get_block(ip);
+        let entries = self.entries();
+        let start_block = self.get_block(entries[0]);
 
         // The dispatch is emitted after phase 2, which registers resumable-exit points. Until
         // then the entry jumps to an empty block; the jump folds away.
@@ -3101,8 +3494,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     self.current_ip = cur;
                     self.set_source_loc(cur);
                     // Linkable: the host's answer is to enter a region at `cur`.
-                    A::sync_to_context(self, None, ExitReason::None)?;
-                    self.emit_static_exit(cur, None, crate::core::link::LinkSiteKind::StaticEdge);
+                    self.emit_static_transfer(cur, LinkableExit::fallthrough)?;
                     self.block_terminated = true;
                     break;
                 }
@@ -3130,12 +3522,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                         None => {
                             self.current_ip = cur;
                             self.set_source_loc(cur);
-                            A::sync_to_context(self, None, ExitReason::None)?;
-                            self.emit_static_exit(
-                                cur,
-                                None,
-                                crate::core::link::LinkSiteKind::StaticEdge,
-                            );
+                            self.emit_static_transfer(cur, LinkableExit::fallthrough)?;
                             self.block_terminated = true;
                             break;
                         }
@@ -3149,9 +3536,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     self.current_ip = cur;
                     self.set_source_loc(cur);
                     // Linkable: once the host lifts a region at `cur`, later arrivals hit.
-                    A::sync_to_context(self, None, ExitReason::UnknownJump)?;
-                    self.write_exit_code(TransferKind::RegionTail as u32);
-                    self.emit_static_exit(cur, None, crate::core::link::LinkSiteKind::StaticEdge);
+                    self.emit_static_transfer(cur, |target| {
+                        LinkableExit::transfer(target, TransferKind::RegionTail)
+                    })?;
                     self.block_terminated = true;
                     break;
                 }
@@ -3196,16 +3583,16 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.builder.switch_to_block(dispatch);
             self.visited_blocks.insert(dispatch);
 
-            let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
-            let pc_val = self.ctx_load(types::I64, ctx_ptr, A::pc_offset());
-            let entry_va = self.to_lift_va(pc_val);
-
             // Arms: every block under `All`; otherwise the entry, call return points and
             // resumable VM-exit points, plus the host's.
             let host_declared = &self.config.resume_points;
             let arms: BTreeSet<u64> = match self.config.resumption {
                 VmResumptionPoints::None => unreachable!("no dispatch block"),
                 VmResumptionPoints::All => self.blocks.keys().copied().collect(),
+                // A part's entries already hold the calls and declared addresses it serves.
+                VmResumptionPoints::ExitOnly if self.part.is_some() => {
+                    entries.iter().chain(&self.exit_resumes).copied().collect()
+                }
                 VmResumptionPoints::ExitOnly => host_declared
                     .iter()
                     .copied()
@@ -3233,21 +3620,11 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
             }
 
-            // Default arm: a silent guess unless [`LifterConfig::strict_resume`].
-            let refuse = self
-                .config
-                .strict_resume
-                .then(|| self.builder.create_block());
-            switch.emit(&mut self.builder, entry_va, refuse.unwrap_or(start_block));
-
-            // Filled now: `switch.emit` terminates its block.
-            if let Some(refuse) = refuse {
-                self.builder.switch_to_block(refuse);
-                // No sync: nothing is lifted yet, so the context holds what the host wrote, PC included.
-                self.write_exit_reason(ExitReason::UnknownJump);
-                self.write_exit_code(TransferKind::NoResumePoint as u32);
-                self.emit_host_return();
-                self.visited_blocks.insert(refuse);
+            if self.part.is_some() && self.emitted_resume_points.len() == 1 {
+                // Links to a part name its resume point, and the router checked the host's PC.
+                self.builder.ins().jump(start_block, &[]);
+            } else {
+                self.emit_entry_dispatch(switch, start_block);
             }
         } else if !self.config.analysis_mode && self.in_region(ip) {
             // [`VmResumptionPoints::None`]: the entry is the only enter point; report it so
@@ -3256,6 +3633,139 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
 
         self.finish()
+    }
+
+    /// Terminate the block by entering `switch`'s arm for the context's PC; any other PC is
+    /// refused under [`LifterConfig::strict_resume`], else guessed to be `otherwise`.
+    fn emit_entry_dispatch(&mut self, switch: Switch, otherwise: Block) {
+        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
+        let pc_val = self.ctx_load(types::I64, ctx_ptr, A::pc_offset());
+        let entry_va = self.to_lift_va(pc_val);
+        let refuse = self
+            .config
+            .strict_resume
+            .then(|| self.builder.create_block());
+        switch.emit(&mut self.builder, entry_va, refuse.unwrap_or(otherwise));
+
+        // Filled now: `switch.emit` terminates its block.
+        if let Some(refuse) = refuse {
+            self.builder.switch_to_block(refuse);
+            // No sync: nothing is lifted yet, so the context holds what the host wrote, PC included.
+            self.write_exit_reason(ExitReason::UnknownJump);
+            self.write_exit_code(TransferKind::NoResumePoint as u32);
+            self.emit_host_return();
+            self.visited_blocks.insert(refuse);
+        }
+    }
+
+    /// How to split the region [`Self::begin`] settled on; see [`crate::core::split`].
+    fn plan_parts(&mut self, bytes: &[u8], config: split::SplitConfig) -> Vec<split::Part> {
+        let Discovery { decoded, .. } = self.discover(bytes);
+        // A cut instruction is left out: control reaching it leaves the part, and the host
+        // lifts a region holding all of it.
+        let mut addresses: Vec<u64> = decoded
+            .iter()
+            .filter(|&(&va, inst)| self.in_region(va) && !self.runs_off_region(va, inst))
+            .map(|(&va, _)| va)
+            .collect();
+        addresses.sort_unstable();
+        let index = |va: &u64| addresses.binary_search(va).ok();
+
+        let mut entries = BTreeSet::new();
+        let mut nodes = Vec::with_capacity(addresses.len());
+        for &va in &addresses {
+            let inst = &decoded[&va];
+            let next = A::instr_next_ip(inst);
+            let cf = A::control_flow(inst);
+            let mut successors = cf.static_targets;
+            let mut returns_to = None;
+            match cf.kind {
+                ControlFlowKind::Fallthrough | ControlFlowKind::CondBranch => successors.push(next),
+                ControlFlowKind::Call { static_target } => {
+                    successors.clear();
+                    match (A::called_import(self, inst), static_target) {
+                        // Emitted inline, and never entered from outside.
+                        (Some(ImportKind::Fast(_)), _) => successors.push(next),
+                        // Inline, unless the bridge exits.
+                        (Some(ImportKind::Bridge(_)), _) => {
+                            successors.push(next);
+                            entries.insert(next);
+                        }
+                        (None, Some(target)) if self.in_region(target) => {
+                            successors.extend([target, next]);
+                            returns_to = index(&next).map(|_| next);
+                        }
+                        (None, None) if self.config.indirect_call_bridge.is_some() => {
+                            successors.push(next);
+                            entries.insert(next);
+                        }
+                        _ => {
+                            entries.insert(next);
+                        }
+                    }
+                }
+                ControlFlowKind::IndirectBranch => {
+                    if let Some(table) = self.jump_tables.get(&va) {
+                        successors.extend(&table.targets);
+                    }
+                }
+                ControlFlowKind::DirectBranch | ControlFlowKind::Ret | ControlFlowKind::Invalid => {
+                }
+            }
+            nodes.push(split::Node {
+                range: va..next,
+                successors: successors.iter().filter_map(index).collect(),
+                returns_to,
+            });
+        }
+
+        entries.extend(&self.config.resume_points);
+        entries.remove(&self.lift_base);
+        let entries: Vec<u64> = std::iter::once(self.lift_base).chain(entries).collect();
+        split::partition(&nodes, &entries, config)
+    }
+
+    /// Emit a function that tail-calls `parts[p]` for each `(resume point, p)` of `routes`.
+    fn emit_router(&mut self, routes: &[(u64, u32)]) {
+        self.open_function();
+        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
+        let image_base = self.image_base_at_entry(ctx_ptr);
+        self.builder
+            .def_var(A::image_base_var(&self.state), image_base);
+
+        let mut arms: BTreeMap<u32, Block> = BTreeMap::new();
+        let mut switch = Switch::new();
+        for &(va, part) in routes {
+            let arm = arms
+                .entry(part)
+                .or_insert_with(|| self.builder.create_block());
+            switch.set_entry(va.into(), *arm);
+        }
+        let otherwise = arms[&routes[0].1];
+        self.emit_entry_dispatch(switch, otherwise);
+
+        for (part, arm) in arms {
+            self.builder.switch_to_block(arm);
+            let signature = self.pinned_signature_ref();
+            let name = self
+                .builder
+                .func
+                .declare_imported_user_function(UserExternalName {
+                    namespace: merge::PART_NAMESPACE,
+                    index: part,
+                });
+            let callee = self.builder.import_function(ExtFuncData {
+                name: ExternalName::user(name),
+                signature,
+                // Near: a region's functions are placed together.
+                colocated: true,
+                patchable: false,
+            });
+            let args = self.pinned_call_args();
+            self.builder.ins().return_call(callee, &args);
+        }
+        self.builder.seal_all_blocks();
+        self.finalize_data_indices();
     }
 
     /// Fill created-but-unvisited blocks: VM exits to addresses outside the region.
@@ -3281,27 +3791,23 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     self.emit_host_return();
                 } else {
                     self.current_ip = offset;
-                    A::sync_to_context(self, None, ExitReason::UnknownJump)?;
                     let kind = self
                         .block_transfer_kinds
                         .get(&block)
                         .copied()
                         .unwrap_or(TransferKind::Unknown);
-                    self.write_exit_code(kind as u32);
                     // Every stub is a transfer *to* `offset` (jump, taken edge, direct call), answered by
                     // entering a region there; knowing `offset` now lets it be a cell.
-                    self.emit_static_exit(
-                        offset,
-                        None,
-                        crate::core::link::LinkSiteKind::StaticEdge,
-                    );
+                    self.emit_static_transfer(offset, |target| {
+                        LinkableExit::transfer(target, kind)
+                    })?;
                 }
                 processed_blocks.insert(block);
             }
         }
 
         // After the stubs, which reach the probe.
-        self.fill_link_probe()?;
+        self.fill_link_probes();
 
         self.clear_source_loc();
         self.builder.seal_all_blocks();

@@ -432,6 +432,7 @@ fn an_owned_translation_accepts_resume_points_in_any_order() {
         entry: std::ptr::null(),
         link_target: std::ptr::null(),
         link_cells: std::ptr::null_mut(),
+        direct_entries: Vec::new(),
     };
     let translation = Translation::from_owned(region, 0, entries, vec![], vec![], vec![], JitRegion::owner());
     assert!(translation.covers(0x1000));

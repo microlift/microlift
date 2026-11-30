@@ -108,6 +108,7 @@ impl LifterConfig {
             link_cells,
             call_return_stack,
             host_call_frames,
+            direct_entries,
             optimizations,
             live_immediates,
         } = self;
@@ -142,6 +143,7 @@ impl LifterConfig {
         link_cells.hash(&mut hasher);
         call_return_stack.hash(&mut hasher);
         host_call_frames.hash(&mut hasher);
+        direct_entries.hash(&mut hasher);
         optimizations.hash(&mut hasher);
         hasher.finish()
     }
@@ -180,6 +182,10 @@ mod tests {
             },
             LifterConfig {
                 block_link: Some(BlockLinkConfig::new(1024).with_ways(2)),
+                ..LifterConfig::default()
+            },
+            LifterConfig {
+                direct_entries: Some(crate::core::split::SplitConfig { max_shared: 8 }),
                 ..LifterConfig::default()
             },
         ];

@@ -351,12 +351,17 @@ impl MappedImage {
 
         let slide = self.slide;
         let slid = |va: u64| va.wrapping_add(slide);
-        // SAFETY: `View::record` checked both offsets are inside the region's code.
+        // SAFETY: `View::record` and `View::meta` checked the offsets are inside the region's code.
         let region = unsafe {
             CompiledRegion {
                 entry: code.add(record.entry as usize),
                 link_target: code.add(record.link_target as usize),
                 link_cells: cells,
+                direct_entries: meta
+                    .direct_entries
+                    .iter()
+                    .map(|&at| code.add(at as usize).cast_const())
+                    .collect(),
             }
         };
         let owner: Arc<dyn CodeOwner> = Arc::clone(&self.mapping) as Arc<dyn CodeOwner>;

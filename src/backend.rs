@@ -72,9 +72,15 @@ pub(crate) fn check_names(code: &LiftedCode) -> Result<()> {
     let functions = code.imports.len() + code.helpers.len();
     let data =
         !code.link_sites.is_empty() as usize + code.data_objects.len() + code.data_imports.len();
-    for name in code.func.params.user_named_funcs().values() {
+    // The router also names its parts, which follow it.
+    let bodies = match code.parts.len() {
+        0 => 0,
+        parts => 1 + parts,
+    };
+    let funcs = std::iter::once(&code.func).chain(&code.parts);
+    for name in funcs.flat_map(|func| func.params.user_named_funcs().values()) {
         let declared = match name.namespace {
-            0 => functions,
+            0 => functions + bodies,
             1 => data,
             _ => 0,
         };
@@ -186,10 +192,14 @@ fn define_module_data<M: Module>(
 /// - Thunk ([`crate::core::pin`]): the `tail`-convention body is local `lifted_body`, declared
 ///   after the helpers, and `lifted_func` is the thunk.
 ///
-/// The body is defined first so map offsets index from the start of `.text`.
+/// - Parts ([`crate::core::split`]): declared after the body, which is a router and so has no map.
+///
+/// The body is defined first so map offsets index from the start of `.text`; the map covers
+/// only it.
 fn define_region<M: Module>(
     module: &mut M,
     func: Function,
+    parts: Vec<Function>,
     entry_thunk: Option<Function>,
     source_map: SourceLocMap,
 ) -> Result<(DefinedRegion, GuestCodeMap)> {
@@ -206,6 +216,15 @@ fn define_region<M: Module>(
     let body_id = module
         .declare_function(body_name, body_linkage, &ctx.func.signature)
         .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
+    let part_ids = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            module
+                .declare_function(&format!("lifted_part{i}"), Linkage::Local, &part.signature)
+                .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let Some(thunk) = entry_thunk else {
         module
@@ -216,6 +235,7 @@ fn define_region<M: Module>(
             DefinedRegion {
                 entry: body_id,
                 link_target: body_id,
+                parts: part_ids,
             },
             map,
         ));
@@ -228,6 +248,10 @@ fn define_region<M: Module>(
         .define_function(body_id, &mut ctx)
         .map_err(|e| crate::MicroliftError::CraneliftError(format!("{e:?}")))?;
     let map = guest_code_map(&ctx, source_map);
+    define_helpers(
+        module,
+        part_ids.iter().copied().zip(parts).collect(),
+    )?;
 
     let mut thunk_ctx = cranelift_codegen::Context::for_function(thunk);
     module
@@ -238,6 +262,7 @@ fn define_region<M: Module>(
         DefinedRegion {
             entry: thunk_id,
             link_target: body_id,
+            parts: part_ids,
         },
         map,
     ))
@@ -246,11 +271,12 @@ fn define_region<M: Module>(
 struct DefinedRegion {
     entry: cranelift_module::FuncId,
     link_target: cranelift_module::FuncId,
+    parts: Vec<cranelift_module::FuncId>,
 }
 
 /// The two ways into a compiled region; equal for an ordinary region, different when pinned
 /// ([`crate::core::pin`]), where mixing them up is unchecked wrong code.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CompiledRegion {
     /// What a **host** calls: always `extern "C" fn(*mut RegisterContext)`.
     pub entry: *const u8,
@@ -261,6 +287,11 @@ pub struct CompiledRegion {
     /// in order; null if none. The host installs cell `i` with the row for `link_sites[i].target`
     /// and retracts by zeroing `code`. Writable, unlike the code pointers.
     pub link_cells: *mut BlockLinkEntry,
+    /// What a row for each of the lift's
+    /// [`resume_points`](crate::core::LiftedCode::resume_points) may name instead of
+    /// `link_target`, in order, and **only** for that resume point; empty if nothing better
+    /// than `link_target` exists. See [`crate::core::split`].
+    pub direct_entries: Vec<*const u8>,
 }
 
 #[cfg(feature = "disasm")]
@@ -384,7 +415,13 @@ impl CraneliftBackend {
         )?;
 
         // Read inside `define_region`, before the owning context is recycled.
-        let (ids, map) = define_region(&mut self.module, code.func, code.entry_thunk, source_map)?;
+        let (ids, map) = define_region(
+            &mut self.module,
+            code.func,
+            code.parts,
+            code.entry_thunk,
+            source_map,
+        )?;
 
         define_helpers(&mut self.module, pending)?;
         self.module
@@ -398,6 +435,11 @@ impl CraneliftBackend {
                 link_cells: cells.map_or(std::ptr::null_mut(), |id| {
                     self.module.get_finalized_data(id).0 as *mut BlockLinkEntry
                 }),
+                direct_entries: code
+                    .resume_parts
+                    .iter()
+                    .map(|&part| self.module.get_finalized_function(ids.parts[part as usize]))
+                    .collect(),
             },
             map,
         ))
@@ -544,7 +586,13 @@ impl ArtifactBackend {
         )?;
         let pending = declare_externals(&mut module, &code.imports, &function_names, code.helpers)?;
 
-        let (_id, map) = define_region(&mut module, code.func, code.entry_thunk, source_map)?;
+        let (_id, map) = define_region(
+            &mut module,
+            code.func,
+            code.parts,
+            code.entry_thunk,
+            source_map,
+        )?;
 
         define_helpers(&mut module, pending)?;
 

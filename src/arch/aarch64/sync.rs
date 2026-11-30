@@ -12,7 +12,7 @@ pub const SP_SLOT: RegSlot = RegSlot::Extra(0);
 pub const TPIDR_SLOT: RegSlot = RegSlot::Extra(1);
 
 impl<'a> Lifter64<'a> {
-    pub fn sync_to_context(&mut self, pc: Option<Value>, reason: ExitReason) -> crate::Result<()> {
+    pub fn sync_registers(&mut self) -> crate::Result<()> {
         // Analysis IR never writes back.
         if self.config.analysis_mode {
             return Ok(());
@@ -41,8 +41,16 @@ impl<'a> Lifter64<'a> {
         let tpidr_off = Aarch64RegState::get_tpidr_offset();
         self.ctx_store_reg(TPIDR_SLOT, tpidr_val, ctx_ptr, tpidr_off);
 
-        self.flush_rip_and_reason(pc, reason)?;
         Ok(())
+    }
+
+    /// [`sync_registers`](Self::sync_registers), then the PC and `exit_reason`.
+    pub fn sync_to_context(&mut self, pc: Option<Value>, reason: ExitReason) -> crate::Result<()> {
+        if self.config.analysis_mode {
+            return Ok(());
+        }
+        self.sync_registers()?;
+        self.flush_rip_and_reason(pc, reason)
     }
 
     pub fn load_state_from_context(&mut self) -> crate::Result<()> {

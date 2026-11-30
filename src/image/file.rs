@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -130,7 +130,7 @@ impl Header {
             return Err(malformed("not a microlift image"));
         }
         let version = u32::from_le_bytes(header[8..12].try_into().expect("four bytes"));
-        if !(2..=FORMAT_VERSION).contains(&version) {
+        if version != FORMAT_VERSION {
             return Err(malformed(&format!(
                 "format version {version}, this build reads {FORMAT_VERSION}"
             )));
@@ -548,6 +548,10 @@ impl Writer {
             varint::put_signed(out, delta(pc, previous));
             previous = pc;
         }
+        varint::put(out, meta.direct_entries.len() as u64);
+        for &entry in &meta.direct_entries {
+            varint::put(out, entry.into());
+        }
         for ranges in [&meta.covered, &meta.data_dependencies] {
             varint::put(out, ranges.len() as u64);
             let mut previous = base;
@@ -783,6 +787,20 @@ impl<'a> View<'a> {
         for _ in 0..r.count()? {
             previous = previous.wrapping_add_signed(r.get_signed()?);
             meta.resume_points.push(previous);
+        }
+        for _ in 0..r.count()? {
+            let entry = r.get_u32()?;
+            if entry >= record.code_len {
+                return Err(malformed("a direct entry outside its region's code"));
+            }
+            meta.direct_entries.push(entry);
+        }
+        if !meta.direct_entries.is_empty()
+            && meta.direct_entries.len() != meta.resume_points.len()
+        {
+            return Err(malformed(
+                "a region's direct entries disagree with its resume points",
+            ));
         }
         for ranges in [&mut meta.covered, &mut meta.data_dependencies] {
             let mut previous = base;

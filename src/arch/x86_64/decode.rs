@@ -84,6 +84,25 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
     }
 }
 
+/// The lift-time address a `CALL` names: its target, or the slot of `CALL [RIP+disp]`.
+pub fn called_slot(instruction: &Instruction) -> Option<u64> {
+    if instruction.mnemonic() != Mnemonic::Call {
+        return None;
+    }
+    match instruction.op0_kind() {
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            Some(instruction.near_branch_target())
+        }
+        OpKind::Memory
+            if instruction.memory_base() == Register::RIP
+                && instruction.memory_index() == Register::None =>
+        {
+            Some(instruction.memory_displacement64())
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 pub fn instr_ip(i: &Instruction) -> u64 {
     i.ip()
