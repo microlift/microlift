@@ -66,9 +66,15 @@ fn declare_externals<M: Module>(
         .collect()
 }
 
+/// Refuses what would otherwise be miscompiled.
+pub(crate) fn check(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Result<()> {
+    crate::core::sidestack::check_isa(code, isa)?;
+    check_names(code)
+}
+
 /// Refuses a body naming an external nothing was declared for: a dropped import's
 /// `user(0, i)` would otherwise bind to whatever function holds `FuncId(i)`.
-pub(crate) fn check_names(code: &LiftedCode) -> Result<()> {
+fn check_names(code: &LiftedCode) -> Result<()> {
     let functions = code.imports.len() + code.helpers.len();
     let data =
         !code.link_sites.is_empty() as usize + code.data_objects.len() + code.data_imports.len();
@@ -397,7 +403,7 @@ impl CraneliftBackend {
         &mut self,
         code: LiftedCode,
     ) -> Result<(CompiledRegion, GuestCodeMap)> {
-        check_names(&code)?;
+        check(&code, self.module.isa())?;
         let source_map = code.source_map;
         let (function_names, data_names) = self.resolve_imports(&code);
         // First, so it is `DataId(0)` (`ExternalName::user(1, 0)`).
@@ -569,13 +575,13 @@ impl ArtifactBackend {
     ) -> Result<(Vec<u8>, GuestCodeMap)> {
         let source_map = code.source_map;
         let isa = Self::get_isa(triple, flags, isa_settings)?;
+        check(&code, &*isa)?;
         let obj_builder =
             ObjectBuilder::new(isa, "lifted", cranelift_module::default_libcall_names())
                 .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
         let mut module = ObjectModule::new(obj_builder);
 
         // First, so it is `DataId(0)`; in an object it lands in `.bss` (the uninstalled state).
-        check_names(&code)?;
         let data_names: Vec<String> = code.data_imports.iter().map(object_data_name).collect();
         let function_names: Vec<String> = code.imports.iter().map(object_function_name).collect();
         define_module_data(

@@ -132,6 +132,13 @@ pub struct RegisterContext {
     pub host_frame_depth: u32,
     /// Padding so the struct size is independent of what follows `host_frame_depth`.
     pub _pad_host_frame: u32,
+    /// Address of the side stack's top pair ([`crate::core::sidestack`]). Must be inside a
+    /// stack aligned to its size before entering a region that uses one: there is no null check.
+    pub side_stack: u64,
+    /// `RET`s that matched their pair, and that did not; see
+    /// [`SideStackOffsets`](crate::core::sidestack::SideStackOffsets).
+    pub matched_returns: u64,
+    pub missed_returns: u64,
 }
 
 impl Default for RegisterContext {
@@ -188,6 +195,9 @@ impl Default for RegisterContext {
             callret_off: 0,
             host_frame_depth: 0,
             _pad_host_frame: 0,
+            side_stack: 0,
+            matched_returns: 0,
+            missed_returns: 0,
         }
     }
 }

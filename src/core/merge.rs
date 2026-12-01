@@ -6,6 +6,7 @@
 
 use cranelift_codegen::ir::{Function, UserExternalName, UserExternalNameRef, UserFuncName};
 
+use super::sidestack::PAD_NAMESPACE;
 use super::{DataObject, HelperFunction, LiftedCode, without_ranges};
 use crate::core::symbol::{DataImport, HostImport};
 
@@ -90,6 +91,8 @@ impl Externals {
         }
         let names = code.func.params.user_named_funcs().iter();
         names
+            // A pad is named by its cell, which the parts agree on.
+            .filter(|(_, name)| name.namespace != PAD_NAMESPACE)
             .map(|(name_ref, name)| {
                 let index = name.index as usize;
                 let external = match name.namespace {

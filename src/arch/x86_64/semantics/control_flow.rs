@@ -152,6 +152,7 @@ impl<'a> Lifter<'a> {
             self.emit_host_return();
         } else {
             // After the trampoline test, so a `RET` to the sentinel stays unlinkable, and after the sync.
+            self.emit_side_stack_return(target_ip);
             self.emit_callret_pop(&exit);
             self.emit_exit(&exit);
         }
@@ -173,7 +174,9 @@ impl<'a> Lifter<'a> {
                 }
 
                 // Out-of-region direct call: `UnknownJump` + `DirectCall`, since a `DirectCall` callee may be virtualized.
-                if !self.in_region(target) {
+                // One to the next instruction only reads the PC; see `crate::core::sidestack`.
+                let reads_pc = target == self.current_ip;
+                if !self.in_region(target) || (self.uses_side_stack() && !reads_pc) {
                     self.returns_from_outside_to(self.current_ip);
 
                     let rebased_callee = self.runtime_addr(target);
@@ -199,6 +202,9 @@ impl<'a> Lifter<'a> {
                     // A host that services the call reads the return address as the PC.
                     let exit = LinkableExit {
                         host_pc: Some(ret_addr),
+                        call: self
+                            .linked_call(self.current_ip, ret_addr)
+                            .filter(|_| !reads_pc),
                         ..LinkableExit::transfer(rebased_callee, TransferKind::DirectCall)
                     };
                     self.emit_static_exit(
@@ -370,7 +376,10 @@ impl<'a> Lifter<'a> {
 
         let ret_addr = self.runtime_current_ip();
         let resume = self.current_ip;
-        let linked = LinkableExit::transfer(target_val, TransferKind::IndirectCall);
+        let linked = LinkableExit {
+            call: self.linked_call(resume, ret_addr),
+            ..LinkableExit::transfer(target_val, TransferKind::IndirectCall)
+        };
         self.emit_dynamic_link(&linked, |lifter| {
             let rsp = lifter.get_reg_val(Register::RSP)?;
             let new_rsp = lifter.builder.ins().iadd_imm_s(rsp, -8);

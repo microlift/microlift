@@ -3,18 +3,20 @@
 //!
 //! [`ThreadRuntime`](super::ThreadRuntime) is this plus a context and a loop.
 
-use super::{CallRetStack, LinkTable, Translation};
+use super::{CallRetStack, LinkTable, SideStack, Translation};
 use crate::arch::x86_64::context::RegisterContext;
 use crate::core::callret::{CallRetConfig, CallRetEntry};
 use crate::core::exit::ExitReason;
 use crate::core::link::{BlockLinkConfig, BlockLinkEntry};
+use crate::core::sidestack::SideStackConfig;
 
-/// One guest thread's link table and call-return ring.
+/// One guest thread's link table, and its call-return ring or side stack.
 ///
-/// Compiled code reads both through raw context pointers, so both must outlive every region entered with them.
+/// Compiled code reads them through raw context pointers, so they must outlive every region entered with them.
 pub struct ThreadLinks {
     table: LinkTable,
     callret: Option<CallRetStack>,
+    side_stack: Option<SideStack>,
 }
 
 impl ThreadLinks {
@@ -24,6 +26,50 @@ impl ThreadLinks {
         Self {
             table: LinkTable::new(link),
             callret: callret.map(CallRetStack::new),
+            side_stack: None,
+        }
+    }
+
+    /// Adds a side stack; `config` must equal the one every reachable region was lifted under.
+    #[must_use]
+    pub fn with_side_stack(mut self, config: SideStackConfig) -> Self {
+        self.set_side_stack(config);
+        self
+    }
+
+    pub(super) fn set_side_stack(&mut self, config: SideStackConfig) {
+        self.side_stack = Some(SideStack::new(config));
+    }
+
+    pub fn side_stack(&self) -> Option<&SideStack> {
+        self.side_stack.as_ref()
+    }
+
+    pub fn side_stack_mut(&mut self) -> Option<&mut SideStack> {
+        self.side_stack.as_mut()
+    }
+
+    /// Starts `ctx`'s pairs above `outer`'s, or afresh at the outermost entry.
+    ///
+    /// **Every context entering lifted code that uses a side stack needs it**, after the
+    /// outer entry published its own top: see [`crate::core::sidestack`].
+    pub fn resume_side_stack(&self, ctx: &mut RegisterContext, outer: Option<&RegisterContext>) {
+        if let Some(stack) = &self.side_stack {
+            ctx.side_stack = outer.map_or(stack.start(), |outer| outer.side_stack);
+        }
+    }
+
+    /// Records a call the host performed for the guest. Its return will miss.
+    pub fn note_call(&mut self, ctx: &mut RegisterContext) {
+        if let Some(stack) = &mut self.side_stack {
+            stack.push_empty(&mut ctx.side_stack);
+        }
+    }
+
+    /// Records a return the host performed for the guest.
+    pub fn note_return(&self, ctx: &mut RegisterContext) {
+        if let Some(stack) = &self.side_stack {
+            stack.pop(&mut ctx.side_stack);
         }
     }
 

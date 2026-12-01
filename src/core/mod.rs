@@ -18,6 +18,7 @@ mod merge;
 pub mod optimize;
 pub mod pin;
 pub mod regsync;
+pub mod sidestack;
 pub mod specialize;
 pub mod split;
 pub mod srcloc;
@@ -83,6 +84,11 @@ pub trait GuestArch: Sized {
 
     /// Call-return ring fields, or `None`, which makes [`LifterConfig::call_return_stack`] inert.
     fn call_return_offsets() -> Option<crate::core::callret::CallRetOffsets> {
+        None
+    }
+
+    /// Side-stack field, or `None`, which makes [`LifterConfig::side_stack`] inert.
+    fn side_stack_offsets() -> Option<sidestack::SideStackOffsets> {
         None
     }
 
@@ -200,6 +206,8 @@ pub struct LinkableExit {
     pub reason: ExitReason,
     /// `None` leaves `exit_code` alone. A call also reports `target` as `imported_function_va`.
     pub kind: Option<TransferKind>,
+    /// A call that pushes onto the [side stack](sidestack).
+    pub call: Option<sidestack::LinkedCall>,
 }
 
 impl LinkableExit {
@@ -210,6 +218,7 @@ impl LinkableExit {
             host_pc: None,
             reason: ExitReason::UnknownJump,
             kind: Some(kind),
+            call: None,
         }
     }
 
@@ -220,6 +229,7 @@ impl LinkableExit {
             host_pc: None,
             reason: ExitReason::None,
             kind: None,
+            call: None,
         }
     }
 }
@@ -258,10 +268,10 @@ pub struct DataObject {
 pub struct LiftedCode {
     /// The region; under [`LifterConfig::direct_entries`], a router that tail-calls `parts`.
     pub func: Function,
-    /// The functions `func` routes to, if it is a router: `ExternalName::user(0, i)` after the
-    /// imports, the helpers and `func` itself.
+    /// The functions `func` routes to, if it is a router, then the [side stack](sidestack)'s
+    /// pads: `ExternalName::user(0, i)` after the imports, the helpers and `func` itself.
     pub parts: Vec<Function>,
-    /// The part serving each of `resume_points`, in order; empty when there are no parts.
+    /// The part serving each of `resume_points`, in order; empty when `func` is no router.
     /// A link row for a resume point may name its part directly.
     pub resume_parts: Vec<u32>,
     /// The address the region was lifted at.
@@ -382,6 +392,7 @@ fn build_entry_thunk<A: GuestArch>(
     body_sig: Signature,
     body_index: u32,
     sole_entry: Option<SoleEntry>,
+    side_stack: Option<sidestack::SideStackOffsets>,
 ) -> Function {
     let mut sig = Signature::new(get_host_calling_conv());
     sig.params.push(AbiParam::new(types::I64));
@@ -441,9 +452,23 @@ fn build_entry_thunk<A: GuestArch>(
         args.push(builder.ins().load(ty, flags, ctx_ptr, offset));
     }
 
+    // The pinned register is the host's outside the region.
+    let hosts = side_stack.map(|offsets| {
+        let hosts = builder.ins().get_pinned_reg(types::I64);
+        let top = builder
+            .ins()
+            .load(types::I64, flags, ctx_ptr, offsets.top);
+        builder.ins().set_pinned_reg(top);
+        hosts
+    });
     let call = builder.ins().call(callee, &args);
     // Result 0 is the context pointer (see `core::pin`); store via the thunk's own pointer.
     let results: Vec<Value> = builder.inst_results(call)[1..].to_vec();
+    if let (Some(offsets), Some(hosts)) = (side_stack, hosts) {
+        let top = builder.ins().get_pinned_reg(types::I64);
+        builder.ins().store(flags, top, ctx_ptr, offsets.top);
+        builder.ins().set_pinned_reg(hosts);
+    }
     for (&reg, value) in abi.slots().iter().zip(results) {
         let offset = A::pinned_slot_offset(reg).expect("placed above");
         builder.ins().store(flags, value, ctx_ptr, offset);
@@ -532,8 +557,9 @@ pub fn lift_to_code<A: GuestArch>(
     let slot_types = pinned
         .map(|abi| pinned_slot_types::<A>(&abi, &config))
         .unwrap_or_default();
+    let side_stack = sidestack::active::<A>(&config);
     let signature = match pinned {
-        Some(_) => pin::pinned_signature(&slot_types),
+        Some(_) => pin::pinned_signature(&slot_types, side_stack.is_some()),
         None => {
             let mut sig = Signature::new(get_host_calling_conv());
             sig.params.push(AbiParam::new(types::I64));
@@ -560,16 +586,24 @@ pub fn lift_to_code<A: GuestArch>(
     // Body index follows the imports and helpers, whose counts are final only now.
     code.entry_thunk = pinned.map(|abi| {
         let body_index = (code.imports.len() + code.helpers.len()) as u32;
-        build_entry_thunk::<A>(&abi, &slot_types, signature, body_index, sole_entry)
+        build_entry_thunk::<A>(
+            &abi,
+            &slot_types,
+            signature,
+            body_index,
+            sole_entry,
+            side_stack.map(|(_, offsets)| offsets),
+        )
     });
+    sidestack::add_pads::<A>(&mut code, &config);
     Ok(code)
 }
 
 /// [`LifterConfig::direct_entries`], unless something makes it inert ([`split`]).
 fn split_config<A: GuestArch>(config: &LifterConfig) -> Option<split::SplitConfig> {
     pinned_abi_for::<A>(config)?;
-    let applies =
-        config.resumption == VmResumptionPoints::ExitOnly && config.host_call_frames.is_none();
+    let applies = config.resumption == VmResumptionPoints::ExitOnly
+        && (config.host_call_frames.is_none() || sidestack::active::<A>(config).is_some());
     config.direct_entries.filter(|_| applies)
 }
 
@@ -1002,6 +1036,9 @@ pub struct LifterConfig {
     /// Alternative to [`call_return_stack`](Self::call_return_stack). Needs
     /// [`link_cells`](Self::link_cells) and [`GuestArch::host_frame_offsets`], or it is inert.
     pub host_call_frames: Option<crate::core::hostframe::HostFrameConfig>,
+    /// Predict `RET`s with the host's return predictor. Off by default; see
+    /// [`crate::core::sidestack`] for what it needs, and takes the place of.
+    pub side_stack: Option<sidestack::SideStackConfig>,
     /// Give entries functions of their own, so a link to one runs only its code. Off by
     /// default; see [`crate::core::split`] for when it is inert.
     pub direct_entries: Option<split::SplitConfig>,
@@ -1051,6 +1088,7 @@ impl Default for LifterConfig {
             link_cells: false,
             call_return_stack: None,
             host_call_frames: None,
+            side_stack: None,
             direct_entries: None,
             optimizations: Optimizations::none(),
             live_immediates: false,
@@ -1199,8 +1237,9 @@ impl RegionDispatch {
 struct Discovery<A: GuestArch> {
     decoded: HashMap<u64, A::Instr>,
     leaders: HashSet<u64>,
-    /// Where calls return to; dispatchable since the host can't name them.
-    call_resumes: HashSet<u64>,
+    /// Where calls return to, and where those inside the region link to; dispatchable since
+    /// the host can't name them.
+    call_entries: HashSet<u64>,
 }
 
 /// The generic lift engine. `A` selects the guest architecture frontend.
@@ -1290,6 +1329,9 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     /// Separate region from the table: same row type, never the same memory.
     link_cell_flags: MemFlagsData,
     callret_flags: MemFlagsData,
+    side_stack_flags: MemFlagsData,
+    /// The [side stack](sidestack)'s pad functions, by the link cell they read.
+    return_pads: HashMap<usize, FuncRef>,
     /// Link-cell array in cell order ([`LiftedCode::link_sites`]).
     link_sites: Vec<crate::core::link::LinkSite>,
     /// Cell index by target, so branches to one address share a cell.
@@ -1399,6 +1441,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let link_cell_flags = alias::region_flags(builder.func, alias::LINK_CELL_ID, "link cells");
         let callret_flags =
             alias::region_flags(builder.func, alias::CALLRET_ID, "call-return ring");
+        let side_stack_flags =
+            alias::region_flags(builder.func, alias::SIDE_STACK_ID, "side stack");
         let const_data_flags =
             alias::region_flags(builder.func, alias::CONST_DATA_ID, "constant tables")
                 .with_readonly(true);
@@ -1453,6 +1497,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             link_table_flags,
             link_cell_flags,
             callret_flags,
+            side_stack_flags,
+            return_pads: HashMap::new(),
             link_sites: Vec::new(),
             link_cell_by_target: HashMap::new(),
             link_cell_base: None,
@@ -1651,6 +1697,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let val = self.builder.use_var(var);
             self.ctx_store(val, ctx_ptr, offset);
         }
+        self.publish_side_stack();
         Ok(())
     }
 
@@ -1669,6 +1716,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let val = self.ctx_load(ty, ctx_ptr, offset);
             self.builder.def_var(var, val);
         }
+        self.reload_side_stack();
         Ok(())
     }
 
@@ -1679,7 +1727,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             None => {
                 let types: Vec<types::Type> =
                     self.pinned_slots.iter().map(|&(_, _, ty)| ty).collect();
-                let sig = self.builder.import_signature(pin::pinned_signature(&types));
+                let signature = pin::pinned_signature(&types, self.uses_side_stack());
+                let sig = self.builder.import_signature(signature);
                 self.pinned_sig = Some(sig);
                 sig
             }
@@ -2009,9 +2058,16 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.visited_blocks.insert(block);
             let target = self.builder.block_params(block)[0];
 
-            // A part serves the returns of its own calls; any other is a link.
+            // A part serves the returns of its own calls; any other is a link. Under a side
+            // stack every return pops, so all are.
             let returns_only = self.part.is_some() && kind == RegionDispatch::Return;
-            if !returns_only || !self.internal_returns.is_empty() {
+            let links = match kind {
+                RegionDispatch::IndirectJump => false,
+                RegionDispatch::Return => {
+                    self.uses_side_stack() || (returns_only && self.internal_returns.is_empty())
+                }
+            };
+            if !links {
                 let target_offset = self.to_lift_va(target);
                 let external = self.builder.create_block();
                 self.emit_region_switch(target_offset, external, |lifter, offset| {
@@ -2589,6 +2645,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// second branch to an address links the moment the first does.
     fn link_cell_for(&mut self, target: u64, kind: crate::core::link::LinkSiteKind) -> usize {
         if let Some(&index) = self.link_cell_by_target.get(&target) {
+            // A shared cell is a return's if any user is one: retiring the region clears those.
+            if kind == crate::core::link::LinkSiteKind::CallReturn {
+                self.link_sites[index].kind = kind;
+            }
             return index;
         }
         let index = self.link_sites.len();
@@ -2637,7 +2697,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// Needs cells on (the callee address comes from one) and a guest depth offset;
     /// mirrors [`Self::block_link`] and [`Self::call_return`].
     fn host_call_frames(&self) -> Option<(HostFrameConfig, HostFrameOffsets)> {
-        if !self.link_cells() {
+        if !self.link_cells() || self.uses_side_stack() {
             return None;
         }
         let config = self.config.host_call_frames?;
@@ -2839,6 +2899,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             .iadd_imm_s(base, index as i64 * crate::core::link::ENTRY_SIZE as i64);
         let unrecorded = self.record_unless_pinned(exit);
         self.emit_cell_dispatch(cell, exit.target, unrecorded);
+        if exit.call.is_some() {
+            self.push_empty_pair();
+        }
         // Cold, so recording ahead of the probe costs nothing and lets every kind share one.
         if let Some(exit) = unrecorded {
             self.record_exit(exit);
@@ -2888,7 +2951,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     ///
     /// Needs cells on (a hit hands back a cell) and a guest ring offset; mirrors [`Self::block_link`].
     fn call_return(&self) -> Option<(CallRetConfig, CallRetOffsets)> {
-        if !self.link_cells() {
+        if !self.link_cells() || self.uses_side_stack() {
             return None;
         }
         let config = self.config.call_return_stack?;
@@ -3107,6 +3170,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 host_pc: self.builder.block_params(block).get(1).copied(),
                 reason,
                 kind,
+                call: None,
             });
             self.emit_link_probe(target, exit.as_ref());
         }
@@ -3226,9 +3290,18 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     .ins()
                     .load(types::I64, flags, row, crate::core::link::CODE_OFFSET)
             });
+            if let Some(call) = exit.and_then(|exit| exit.call) {
+                return self.emit_linked_call(code, call);
+            }
             let sig = self.pinned_signature_ref();
             let args = self.pinned_call_args();
-            self.builder.ins().return_call_indirect(sig, code, &args);
+            let returns = exit.is_some_and(|exit| exit.kind == Some(TransferKind::Return));
+            if returns && self.uses_side_stack() {
+                // The call was a `bl`, so any other branch would leave the predictor a return behind.
+                self.builder.ins().return_to(sig, code, &args);
+            } else {
+                self.builder.ins().return_call_indirect(sig, code, &args);
+            }
         } else {
             if let Some(exit) = exit {
                 self.record_exit(exit);
@@ -3269,6 +3342,32 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.emit_link_taken(entry, row, None, exit.target, Some(exit));
         self.builder.switch_to_block(miss);
         Ok(())
+    }
+
+    /// Take the link in `link_hit`, which the host wrote, leaving the builder where there is
+    /// none. `exit` must already be recorded.
+    pub fn emit_found_link(&mut self, exit: &LinkableExit) {
+        let Some((_, offsets)) = self.block_link() else {
+            return;
+        };
+        let hit = self.builder.create_block();
+        let miss = self.builder.create_block();
+        let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
+        let row = self.ctx_load(types::I64, ctx_ptr, offsets.hit);
+        self.builder.ins().brif(row, hit, &[], miss, &[]);
+        self.builder.seal_block(hit);
+        self.builder.seal_block(miss);
+
+        self.builder.switch_to_block(hit);
+        // Taken here, so the host must not follow it too.
+        let none = self.builder.ins().iconst(types::I64, 0);
+        self.ctx_store(none, ctx_ptr, offsets.hit);
+        self.emit_link_taken(row, self.link_table_flags, None, exit.target, Some(exit));
+
+        self.builder.switch_to_block(miss);
+        if exit.call.is_some() {
+            self.push_empty_pair();
+        }
     }
 
     pub fn lift(&mut self, bytes: &[u8], ip: u64) -> crate::Result<()> {
@@ -3335,8 +3434,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
             }
         }
-        // Where calls leaving the region return to; always dispatchable since the host can't name them.
-        let mut call_resumes: HashSet<u64> = HashSet::new();
+        // Always dispatchable: the host can't name them.
+        let mut call_entries: HashSet<u64> = HashSet::new();
         let mut processed: HashSet<u64> = HashSet::new();
 
         while let Some(addr) = work.pop() {
@@ -3391,11 +3490,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                         if !self.is_import(target) && self.in_region(target) {
                             leaders.insert(target);
                             work.push(target);
+                            if self.uses_side_stack() && target != next {
+                                // The call links to it.
+                                call_entries.insert(target);
+                            }
                         }
                     }
                     // The return point is always a leader: completion routes back through a dispatch switch.
                     leaders.insert(next);
-                    call_resumes.insert(next);
+                    call_entries.insert(next);
                     work.push(next);
                 }
                 ControlFlowKind::Ret => {}
@@ -3416,7 +3519,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         Discovery {
             decoded,
             leaders,
-            call_resumes,
+            call_entries,
         }
     }
 
@@ -3442,7 +3545,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let Discovery {
             mut decoded,
             mut leaders,
-            call_resumes,
+            call_entries,
         } = discovery;
         let ip = self.lift_base;
         self.open_function();
@@ -3596,7 +3699,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 VmResumptionPoints::ExitOnly => host_declared
                     .iter()
                     .copied()
-                    .chain(call_resumes.iter().copied())
+                    .chain(call_entries.iter().copied())
                     .chain(self.exit_resumes.iter().copied())
                     .chain(std::iter::once(ip))
                     .collect(),
@@ -3690,6 +3793,13 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                         (Some(ImportKind::Bridge(_)), _) => {
                             successors.push(next);
                             entries.insert(next);
+                        }
+                        // Only reads the PC, so it pushes no pair.
+                        (None, Some(target)) if self.uses_side_stack() && target == next => {
+                            successors.push(next);
+                        }
+                        (None, Some(target)) if self.uses_side_stack() => {
+                            entries.extend([target, next]);
                         }
                         (None, Some(target)) if self.in_region(target) => {
                             successors.extend([target, next]);

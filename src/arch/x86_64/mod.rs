@@ -81,6 +81,14 @@ impl GuestArch for X86_64 {
         })
     }
 
+    fn side_stack_offsets() -> Option<crate::core::sidestack::SideStackOffsets> {
+        Some(crate::core::sidestack::SideStackOffsets {
+            top: std::mem::offset_of!(RegisterContext, side_stack) as i32,
+            matched: std::mem::offset_of!(RegisterContext, matched_returns) as i32,
+            missed: std::mem::offset_of!(RegisterContext, missed_returns) as i32,
+        })
+    }
+
     fn call_return_offsets() -> Option<crate::core::callret::CallRetOffsets> {
         Some(crate::core::callret::CallRetOffsets {
             base: std::mem::offset_of!(RegisterContext, callret_base) as i32,
@@ -221,6 +229,11 @@ impl GuestArch for X86_64 {
         }
         if let Some(offsets) = Self::host_frame_offsets() {
             fields.push((offsets.depth, "host_frame_depth"));
+        }
+        if let Some(offsets) = Self::side_stack_offsets() {
+            fields.push((offsets.top, "side_stack"));
+            fields.push((offsets.matched, "matched_returns"));
+            fields.push((offsets.missed, "missed_returns"));
         }
 
         fields

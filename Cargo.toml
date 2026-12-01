@@ -311,6 +311,10 @@ name = "direct_entry_tests"
 required-features = ["testkit"]
 
 [[test]]
+name = "side_stack_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "link_glue_tests"
 required-features = ["testkit"]
 

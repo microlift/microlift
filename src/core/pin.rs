@@ -208,9 +208,13 @@ impl std::fmt::Display for BudgetError {
 
 impl std::error::Error for BudgetError {}
 
-/// Context pointer plus one parameter per slot, returning the same list.
-pub(crate) fn pinned_signature(slot_types: &[Type]) -> Signature {
-    let mut sig = Signature::new(CallConv::TailPreserveNone);
+/// Context pointer plus one parameter per slot, returning the same list. Linked calls
+/// ([`crate::core::sidestack`]) need a convention that leaves the link register free.
+pub(crate) fn pinned_signature(slot_types: &[Type], linked_calls: bool) -> Signature {
+    let mut sig = Signature::new(match linked_calls {
+        true => CallConv::TailLinked,
+        false => CallConv::TailPreserveNone,
+    });
     sig.params.push(AbiParam::new(types::I64));
     for &ty in slot_types {
         sig.params.push(AbiParam::new(ty));
@@ -256,7 +260,7 @@ mod tests {
 
     #[test]
     fn results_are_the_parameters_so_a_link_moves_nothing() {
-        let sig = pinned_signature(&[types::I64, types::I64X2]);
+        let sig = pinned_signature(&[types::I64, types::I64X2], false);
         assert_eq!(sig.call_conv, CallConv::TailPreserveNone);
         assert_eq!(sig.params.len(), 3, "the context pointer plus two slots");
         let params: Vec<Type> = sig.params.iter().map(|p| p.value_type).collect();

@@ -17,6 +17,9 @@ pub const LINK_CELL_ID: u32 = 0x8000_0004;
 /// The host's call-return ring ([`crate::core::callret::CallRetEntry`]).
 pub const CALLRET_ID: u32 = 0x8000_0005;
 
+/// The host's side stack ([`crate::core::sidestack::SideStackEntry`]).
+pub const SIDE_STACK_ID: u32 = 0x8000_0007;
+
 pub fn region_flags(func: &mut Function, user_id: u32, description: &'static str) -> MemFlagsData {
     let region = func.dfg.alias_regions.insert(AliasRegionData {
         user_id,

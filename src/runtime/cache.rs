@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backend::{CompiledRegion, CraneliftBackend};
 use crate::core::LiftedCode;
-use crate::core::link::{BlockLinkEntry, LinkSite};
+use crate::core::link::{BlockLinkEntry, LinkSite, LinkSiteKind};
 
 /// Index granularity only; need not match the guest page size (a mismatch widens or narrows sweeps).
 const PAGE_SHIFT: u32 = 12;
@@ -552,8 +552,15 @@ impl CodeCache {
     ///
     /// A cell is only ever filed under its own site's target, in `links` or `pending`, so
     /// those keys are the only ones to look at.
+    ///
+    /// Clears its return cells: a side stack or ring may still lead to them, and nothing
+    /// would retract them from now on.
     fn forget_cells_of(&mut self, translation: &Arc<Translation>) {
-        for site in &translation.link_sites {
+        for (index, site) in translation.link_sites.iter().enumerate() {
+            if site.kind == LinkSiteKind::CallReturn {
+                // SAFETY: the cell is in `translation`'s own bounds-checked array.
+                unsafe { write_cell(translation.cell(index), None) };
+            }
             for map in [&mut self.links, &mut self.pending] {
                 let Some(cells) = map.get_mut(&site.target) else {
                     continue;
@@ -576,7 +583,8 @@ impl CodeCache {
 
     /// Frees retired translations; a translation still held elsewhere unmaps when that clone drops.
     ///
-    /// **Only safe once every thread has been observed outside lifted code since the invalidation.**
+    /// **Only safe once every thread has been observed outside lifted code since the
+    /// invalidation**, and has [cleared](super::SideStack::clear) its side stack, if any.
     /// Returns how many were freed.
     pub fn reclaim(&mut self) -> usize {
         let n = self.retired.len();

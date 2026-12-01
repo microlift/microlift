@@ -2,13 +2,16 @@
 //!
 //! `extern "C" fn(ctx: *mut RegisterContext, extra: u64) -> u32`; `extra` is the callee VA.
 //! 0 falls through inline, non-zero exits to the host;
-//! [`RESUME_LINKED`](crate::core::bridge::RESUME_LINKED) additionally makes the exit linkable.
+//! [`RESUME_LINKED`](crate::core::bridge::RESUME_LINKED) additionally makes the exit linkable,
+//! and [`RESUME_CALLED`](crate::core::bridge::RESUME_CALLED) makes it a call.
 
 use crate::arch::x86_64::Lifter;
 use crate::arch::x86_64::X86_64;
-use crate::context::ExitReason;
-use crate::core::GuestArch;
-use crate::core::bridge::{BridgeImport, BridgeTarget, RESUME_LINKED, RegMask, bridge_signature};
+use crate::context::{ExitReason, TransferKind};
+use crate::core::{GuestArch, LinkableExit};
+use crate::core::bridge::{
+    BridgeImport, BridgeTarget, RESUME_CALLED, RESUME_LINKED, RegMask, bridge_signature,
+};
 use cranelift::prelude::*;
 
 impl<'a> Lifter<'a> {
@@ -49,6 +52,9 @@ impl<'a> Lifter<'a> {
         self.builder.seal_block(exit_block);
         self.sync_regs_masked(effects.writes.complement())?;
         self.reload_pinned()?;
+        if self.uses_side_stack() {
+            self.emit_bridge_called(handled, pc.is_none());
+        }
         self.emit_bridge_exit(handled)?;
 
         self.builder.switch_to_block(continue_block);
@@ -87,6 +93,38 @@ impl<'a> Lifter<'a> {
         }
         self.emit_host_return();
         Ok(())
+    }
+
+    /// Take the link a [`RESUME_CALLED`] bridge found, leaving the builder where it returned
+    /// anything else. A bridge reached by a tail `JMP` only stands in for one, whose callee
+    /// returns through the original call's pair: `is_call` is false.
+    fn emit_bridge_called(&mut self, handled: Value, is_call: bool) {
+        let called = self.builder.create_block();
+        let other = self.builder.create_block();
+        let is_called =
+            self.builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, handled, i64::from(RESUME_CALLED));
+        self.builder
+            .ins()
+            .brif(is_called, called, &[], other, &[]);
+
+        self.builder.switch_to_block(called);
+        self.builder.seal_block(called);
+        let ctx_ptr = self.builder.use_var(self.state.context_ptr);
+        let target = self.ctx_load(types::I64, ctx_ptr, X86_64::pc_offset());
+        let return_pc = self.runtime_current_ip();
+        let call = self
+            .linked_call(self.current_ip, return_pc)
+            .filter(|_| is_call);
+        self.emit_found_link(&LinkableExit {
+            call,
+            ..LinkableExit::transfer(target, TransferKind::IndirectCall)
+        });
+        self.emit_host_return();
+
+        self.builder.switch_to_block(other);
+        self.builder.seal_block(other);
     }
 
     /// Call the bridge by name, or through the named slot.

@@ -108,6 +108,7 @@ impl LifterConfig {
             link_cells,
             call_return_stack,
             host_call_frames,
+            side_stack,
             direct_entries,
             optimizations,
             live_immediates,
@@ -143,6 +144,7 @@ impl LifterConfig {
         link_cells.hash(&mut hasher);
         call_return_stack.hash(&mut hasher);
         host_call_frames.hash(&mut hasher);
+        side_stack.hash(&mut hasher);
         direct_entries.hash(&mut hasher);
         optimizations.hash(&mut hasher);
         hasher.finish()

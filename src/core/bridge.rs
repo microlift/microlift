@@ -7,6 +7,7 @@
 //! - `0`: handled; reload declared clobbers and fall through inline.
 //! - non-zero: return now, leaving `exit_reason`/`exit_code` as written.
 //! - [`RESUME_LINKED`]: return now via a linkable exit.
+//! - [`RESUME_CALLED`]: the same, having performed a guest call.
 
 use std::sync::atomic::AtomicPtr;
 
@@ -19,6 +20,12 @@ use crate::os::get_host_calling_conv;
 ///
 /// Asserts guest state is complete and `rip` is a destination; a bare non-zero may owe the host work a link would skip.
 pub const RESUME_LINKED: u32 = 2;
+
+/// [`RESUME_LINKED`] for a bridge that performed a guest call: it pushed the PC it was given
+/// and `rip` is the callee. `link_hit` must hold the callee's link row, or zero for none.
+///
+/// Only for regions with a [side stack](crate::core::sidestack), which push the call's pair.
+pub const RESUME_CALLED: u32 = 3;
 
 /// The host signature every bridge is called with.
 pub fn bridge_signature() -> Signature {

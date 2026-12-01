@@ -8,6 +8,7 @@ use crate::arch::x86_64::context::RegisterContext;
 use crate::core::callret::CallRetConfig;
 use crate::core::exit::ExitReason;
 use crate::core::link::BlockLinkConfig;
+use crate::core::sidestack::SideStackConfig;
 
 /// What one turn of the dispatch loop did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,21 @@ impl ThreadRuntime {
         self.ctx.callret_off = 0;
         self.ctx.callret_base = self.links.callret_base_ptr();
         self
+    }
+
+    /// Allocates and installs a side stack; `config` must match the lift. Code lifted with
+    /// one must not be entered without it.
+    pub fn with_side_stack(mut self, config: SideStackConfig) -> Self {
+        self.links.set_side_stack(config);
+        self.links.resume_side_stack(&mut self.ctx, None);
+        self
+    }
+
+    /// See [`SideStack::clear`](super::SideStack::clear).
+    pub fn clear_side_stack(&mut self) {
+        if let Some(stack) = self.links.side_stack_mut() {
+            stack.clear();
+        }
     }
 
     pub fn call_return(&self) -> Option<&CallRetStack> {
