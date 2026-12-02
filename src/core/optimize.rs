@@ -10,7 +10,7 @@ pub enum Optimization {
     /// Skip the #DE guards `DIV`/`IDIV` emit.
     ///
     /// Safe only for a guest that never divides invalidly: an overflowing quotient is truncated,
-    /// and a zero divisor traps on the host or yields garbage; no `DivideError` exit.
+    /// and a zero divisor traps on the host; no `DivideError` exit.
     UnsafeImpreciseDivisionExceptions,
 }
 

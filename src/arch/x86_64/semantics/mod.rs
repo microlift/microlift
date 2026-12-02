@@ -13,6 +13,7 @@ pub mod clmul;
 pub mod cond;
 pub mod control_flow;
 pub mod crc32;
+pub mod division;
 pub mod flags;
 pub mod fpu;
 pub mod helpers;

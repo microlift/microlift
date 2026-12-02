@@ -227,6 +227,10 @@ name = "optimize_tests"
 required-features = ["testkit"]
 
 [[test]]
+name = "division_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "softfloat_outline_tests"
 required-features = ["testkit"]
 

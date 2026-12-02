@@ -81,7 +81,7 @@ fn unsafe_imprecise_nan_sheds_the_fixup() {
 
 /// `div bl ; ret` - AL = AX / BL, AH = AX % BL.
 const DIV_BL: &[u8] = &[0xF6, 0xF3, 0xC3];
-/// `div rcx ; ret` - RDX:RAX / RCX, the 128-bit software-loop width.
+/// `div rcx ; ret` - RDX:RAX / RCX, the width with a double-width software path.
 const DIV_RCX: &[u8] = &[0x48, 0xF7, 0xF1, 0xC3];
 
 fn no_de() -> Optimizations {
