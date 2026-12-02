@@ -431,7 +431,7 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `UDIV`/`SDIV Rd, Rn, Rm`: A64 yields 0 on divide-by-zero and `INT_MIN` for
-    /// `INT_MIN / -1`, where Cranelift traps, so the divisor is forced safe and the result patched.
+    /// `INT_MIN / -1`, where Cranelift traps. Dividing by 1 instead gives `INT_MIN` already; only zero needs a patch.
     fn handle_div(
         &mut self,
         op0: Operand,
@@ -456,13 +456,10 @@ impl<'a> Lifter64<'a> {
             let n_is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, n, int_min);
             let m_is_neg1 = self.builder.ins().icmp_imm_s(IntCC::Equal, m, -1);
             let overflow = self.builder.ins().band(n_is_min, m_is_neg1);
-            // Force divisor to 1 where it would trap; patch the result.
             let trap = self.builder.ins().bor(div_by_zero, overflow);
             let one = self.builder.ins().iconst(ty, 1);
             let safe_m = self.builder.ins().select(trap, one, m);
             let q = self.builder.ins().sdiv(n, safe_m);
-            let min_val = self.builder.ins().iconst(ty, int_min);
-            let q = self.builder.ins().select(overflow, min_val, q);
             let zero = self.builder.ins().iconst(ty, 0);
             let result = self.builder.ins().select(div_by_zero, zero, q);
             self.write_reg_val(d, false, ty, result);
