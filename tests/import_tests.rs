@@ -461,3 +461,218 @@ fn test_import_without_stack_rule_is_demoted() {
     );
     assert_eq!(ctx.imported_function_va, IMPORT_VA);
 }
+
+#[test]
+fn segmented_rip_relative_call_reads_the_indirect_slot() {
+    for segment in [0x64, 0x65] {
+        let mut config = LifterConfig::default();
+        config.register_slow_import(IMPORT_VA);
+        let mut bytes = vec![segment, 0xff, 0x15]; // call fs/gs:[rip + disp32]
+        bytes.extend_from_slice(&((IMPORT_VA - (LIFT_BASE + 7)) as i32).to_le_bytes());
+        bytes.push(0xc3);
+        let (_backend, code_ptr) = lift_and_compile(&bytes, config);
+        let (mut ctx, _stack) = make_ctx_and_stack();
+        let target = 0x3456_7890_u64;
+        let segment_base = &target as *const u64 as u64 - IMPORT_VA;
+        if segment == 0x64 {
+            ctx.fs_base = segment_base;
+        } else {
+            ctx.gs_base = segment_base;
+        }
+
+        let f: fn(*mut RegisterContext) = unsafe { std::mem::transmute(code_ptr) };
+        f(&mut ctx);
+        assert_eq!(ctx.exit_reason, ExitReason::IndirectCall as u32);
+        assert_eq!(ctx.imported_function_va, target);
+    }
+}
+
+#[test]
+fn fixed_address_eip_relative_imports_intercept_the_registered_slot() {
+    use microlift::core::AddressMode;
+    let bytes = [0x67, 0xff, 0x15, 0xf9, 0x0f, 0, 0, 0xc3]; // call [eip+0xff9]
+    let mut config = LifterConfig {
+        address_mode: AddressMode::Direct,
+        ..Default::default()
+    };
+    config.register_slow_import(IMPORT_VA);
+    let ir = microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(
+        &bytes, LIFT_BASE, config,
+    )
+    .unwrap()
+    .display()
+    .to_string();
+    // The intercepted call does not load a callee address from guest memory.
+    let mut ordinary = LifterConfig {
+        address_mode: AddressMode::Direct,
+        ..Default::default()
+    };
+    ordinary.register_slow_import(IMPORT_VA);
+    let reference = microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(
+        &[0x2e, 0xff, 0x15, 0xf9, 0x0f, 0, 0, 0xc3],
+        LIFT_BASE,
+        ordinary,
+    )
+    .unwrap()
+    .display()
+    .to_string();
+    assert_eq!(
+        ir.matches("load.i64").count(),
+        reference.matches("load.i64").count()
+    );
+}
+
+#[test]
+fn a_void_import_with_an_empty_signature_lifts() {
+    let mut config = LifterConfig::default();
+    let symbol = DynamicSymbol {
+        name: "void_no_args",
+        value: std::ptr::null_mut(),
+        arg_types: vec![],
+        is_ellipsis_function: false,
+        has_execution_side_effects: false,
+    };
+    config.register_fast_import(IMPORT_VA, symbol, CallAbi::sysv_amd64());
+    let bytes = call_bytes(IMPORT_VA, LIFT_BASE + 5);
+    microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(&bytes, LIFT_BASE, config)
+        .unwrap();
+}
+
+#[test]
+fn custom_fast_import_can_use_subregisters_for_arguments_and_results() {
+    unsafe extern "C" fn increment(v: u32) -> u32 {
+        v + 1
+    }
+    let mut abi = CallAbi::sysv_amd64();
+    abi.int_arg_regs[0] = iced_x86::Register::EDI.into();
+    abi.int_ret_reg = iced_x86::Register::EAX.into();
+    let mut config = LifterConfig::default();
+    config.register_fast_import(
+        IMPORT_VA,
+        DynamicSymbol::new("increment", trampoline_func!(increment, _)),
+        abi,
+    );
+    let mut code = call_bytes(IMPORT_VA, LIFT_BASE + 5).to_vec();
+    code.push(0xc3);
+    let (_backend, entry) = lift_and_compile(&code, config);
+    let (mut ctx, _stack) = make_ctx_and_stack();
+    ctx.rdi = (1u64 << 32) | 41;
+    ctx.rax = u64::MAX;
+    let run: fn(*mut RegisterContext) = unsafe { std::mem::transmute(entry) };
+    run(&mut ctx);
+    assert_eq!(ctx.rax, 42);
+}
+
+#[test]
+fn large_fast_import_stack_offsets_address_above_the_stack_pointer() {
+    use microlift::core::abi::StackArgs;
+    unsafe extern "C" fn identity(value: u64) -> u64 {
+        value
+    }
+    let mut abi = CallAbi::sysv_amd64();
+    abi.int_arg_regs.clear();
+    let offset = 0x8000_0000u32;
+    abi.stack_args = Some(StackArgs {
+        reserved_bytes: offset,
+        slot_bytes: 8,
+    });
+    let mut cfg = LifterConfig::default();
+    cfg.register_fast_import(
+        IMPORT_VA,
+        DynamicSymbol::new("identity", trampoline_func!(identity, _)),
+        abi,
+    );
+    let mut code = call_bytes(IMPORT_VA, LIFT_BASE + 5).to_vec();
+    code.extend([0x0f, 0x0b]);
+    let ir =
+        microlift::core::lift_to_function::<microlift::arch::x86_64::X86_64>(&code, LIFT_BASE, cfg)
+            .unwrap()
+            .display()
+            .to_string();
+    // An i32::MIN displacement would load four GiB below the requested argument.
+    assert!(
+        !ir.contains("-2147483648") && !ir.contains("-0x8000_0000"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn slow_pointer_tail_thunk_exits_at_the_callers_return_address() {
+    let code = [0xff, 0x25, 0xfa, 0x0f, 0, 0]; // jmp [rip+0xffa] at 0x1000
+    for demoted in [false, true] {
+        let mut config = LifterConfig::default();
+        if demoted {
+            let mut abi = CallAbi::sysv_amd64();
+            abi.int_arg_regs.clear();
+            abi.stack_args = None;
+            config.register_fast_import(
+                IMPORT_VA,
+                DynamicSymbol::new("host_strlen", trampoline_func!(host_strlen, _)),
+                abi,
+            );
+        } else {
+            config.register_slow_import(IMPORT_VA);
+        }
+        let (_backend, code_ptr) = lift_and_compile(&code, config);
+        let (mut ctx, mut stack) = make_ctx_and_stack();
+        let slot = 0x3456_7890_u64;
+        let runtime_slot = &slot as *const u64 as u64;
+        ctx.image_base = runtime_slot - (IMPORT_VA - LIFT_BASE);
+        ctx.rip = ctx.image_base;
+        let before_rsp = ctx.rsp;
+        let resume = 0x1234_5678;
+        *stack.last_mut().unwrap() = resume;
+        let run: unsafe extern "C" fn(*mut RegisterContext) =
+            unsafe { std::mem::transmute(code_ptr) };
+        unsafe { run(&mut ctx) };
+        assert_eq!(ctx.exit_reason, ExitReason::ImportedFunctionCall as u32);
+        assert_eq!(ctx.imported_function_va, runtime_slot);
+        assert_eq!((ctx.rip, ctx.rsp), (resume, before_rsp + 8));
+    }
+}
+
+#[test]
+fn rip_relative_tail_thunk_uses_the_registered_pointer_slot() {
+    use microlift::{arch::x86_64::X86_64, core::lift_to_code};
+    let mut cfg = LifterConfig::default();
+    cfg.register_fast_import(
+        IMPORT_VA,
+        DynamicSymbol::new("host_strlen", trampoline_func!(host_strlen, _)),
+        CallAbi::sysv_amd64(),
+    );
+    let bytes = [0xff, 0x25, 0xfa, 0x0f, 0, 0]; // jmp [rip+0xffa] at 0x1000
+    let lifted = lift_to_code::<X86_64>(&bytes, LIFT_BASE, cfg).unwrap();
+    assert_eq!(lifted.imports.len(), 1);
+    assert!(
+        lifted
+            .func
+            .display()
+            .to_string()
+            .lines()
+            .any(|line| line.contains("call fn"))
+    );
+}
+
+#[test]
+fn a_fast_import_cannot_pass_or_return_the_internal_xmm_scratch_slot() {
+    use microlift::{arch::x86_64::X86_64, core::lift_to_code};
+    unsafe extern "C" fn identity(v: f64) -> f64 {
+        v
+    }
+    for bad_return in [false, true] {
+        let mut abi = CallAbi::sysv_amd64();
+        if bad_return {
+            abi.fp_ret_reg = 16;
+        } else {
+            abi.fp_arg_regs[0] = 16;
+        }
+        let mut config = LifterConfig::default();
+        config.register_fast_import(
+            IMPORT_VA,
+            DynamicSymbol::new("identity", trampoline_func!(identity, _)),
+            abi,
+        );
+        let bytes = call_bytes(IMPORT_VA, LIFT_BASE + 5);
+        assert!(lift_to_code::<X86_64>(&bytes, LIFT_BASE, config).is_err());
+    }
+}

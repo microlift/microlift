@@ -1,6 +1,7 @@
 //! x86-64 decoding (iced-x86) and static control-flow classification for leader discovery.
 
 use crate::arch::{ControlFlow, InstructionEffects};
+use crate::core::AddressMode;
 use iced_x86::{
     Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
     Register, RflagsBits,
@@ -85,7 +86,7 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
 }
 
 /// The lift-time address a `CALL` names: its target, or the slot of `CALL [RIP+disp]`.
-pub fn called_slot(instruction: &Instruction) -> Option<u64> {
+pub fn called_slot(instruction: &Instruction, address_mode: AddressMode) -> Option<u64> {
     if instruction.mnemonic() != Mnemonic::Call {
         return None;
     }
@@ -93,14 +94,23 @@ pub fn called_slot(instruction: &Instruction) -> Option<u64> {
         OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
             Some(instruction.near_branch_target())
         }
-        OpKind::Memory
-            if instruction.memory_base() == Register::RIP
-                && instruction.memory_index() == Register::None =>
-        {
-            Some(instruction.memory_displacement64())
-        }
+        OpKind::Memory => pointer_slot(instruction, address_mode),
         _ => None,
     }
+}
+
+/// The lift-time VA of an IP-relative memory operand that names one fixed slot.
+pub fn pointer_slot(instruction: &Instruction, address_mode: AddressMode) -> Option<u64> {
+    let ip_relative = match instruction.memory_base() {
+        Register::RIP => true,
+        // A wrapped 32-bit EIP address is only its lift-time VA at a fixed base.
+        Register::EIP => address_mode == AddressMode::Direct,
+        _ => false,
+    };
+    let fixed = ip_relative
+        && instruction.memory_index() == Register::None
+        && !matches!(instruction.memory_segment(), Register::FS | Register::GS);
+    fixed.then(|| instruction.ip_rel_memory_address())
 }
 
 #[inline]

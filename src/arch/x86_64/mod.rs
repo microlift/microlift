@@ -120,7 +120,8 @@ impl GuestArch for X86_64 {
                 .get(reg.index as usize)
                 .and_then(|r| state.gprs.get(r))
                 .copied(),
-            RegClass::Vector => state.xmms_vec.get(&(reg.index as u8)).copied(),
+            RegClass::Vector if reg.index < 16 => state.xmms_vec.get(&(reg.index as u8)).copied(),
+            RegClass::Vector => None,
         }
     }
 
@@ -304,7 +305,7 @@ impl GuestArch for X86_64 {
     }
 
     fn called_import(lifter: &LiftEngine<'_, Self>, i: &Self::Instr) -> Option<ImportKind> {
-        decode::called_slot(i).and_then(|va| lifter.lookup_import(va))
+        decode::called_slot(i, lifter.config.address_mode).and_then(|va| lifter.lookup_import(va))
     }
 
     fn emit_return_exit(lifter: &mut LiftEngine<'_, Self>, target: Value) -> crate::Result<()> {
