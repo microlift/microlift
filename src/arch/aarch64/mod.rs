@@ -21,7 +21,7 @@ pub struct Aarch64;
 pub type Lifter64<'a> = LiftEngine<'a, Aarch64>;
 
 impl GuestArch for Aarch64 {
-    /// Fixed-width, so [`LifterConfig::region_tail_exit`] never fires.
+    /// A complete A64 instruction occupies four bytes.
     const MAX_INSTRUCTION_LEN: u64 = 4;
 
     type Instr = A64Instr;

@@ -9,11 +9,20 @@ use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::aarch64::decode::{control_flow, decode_region};
 use microlift::backend::CraneliftBackend;
 use microlift::context::ExitReason;
+use microlift::core::LifterConfig;
 use microlift::os::get_host_calling_conv;
 
 const BASE: u64 = 0x1000;
 
-fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+fn run(bytes: &[u8], ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+    run_with_config(bytes, ctx, LifterConfig::default())
+}
+
+fn run_with_config(
+    bytes: &[u8],
+    mut ctx: Aarch64RegisterContext,
+    config: LifterConfig,
+) -> Aarch64RegisterContext {
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").unwrap();
     flag_builder.set("is_pic", "false").unwrap();
@@ -26,7 +35,7 @@ fn run(bytes: &[u8], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext 
 
     let mut func_ctx = cranelift_frontend::FunctionBuilderContext::new();
     let builder = cranelift_frontend::FunctionBuilder::new(&mut func, &mut func_ctx);
-    let mut lifter = Lifter64::new(builder);
+    let mut lifter = Lifter64::with_config(builder, config);
 
     ctx.image_base = BASE;
     ctx.pc = BASE;
@@ -566,4 +575,84 @@ fn bic_and_with_inverted() {
     ctx.x[1] = 0x0F;
     let ctx = run(&program(&[BIC_X2_X0_X1, RET]), ctx);
     assert_eq!(ctx.x[2], 0xF0);
+}
+
+#[test]
+fn interpreter_fallback_handles_unsupported_ldr_operand_form() {
+    unsafe extern "C" fn interpret(ctx: *mut Aarch64RegisterContext, count: u64) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = ctx.pc;
+        ctx.x[1] = count;
+        ctx.pc += 4;
+    }
+
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.callbacks.interpreter_fallback = interpret;
+    let ldr_q0 = 0x3dc0_0000u32.to_le_bytes(); // ldr q0, [x0]
+    let config = LifterConfig {
+        interpreter_fallback: true,
+        ..LifterConfig::default()
+    };
+    let ctx = run_with_config(&program(&[ldr_q0, RET]), ctx, config);
+    assert_eq!((ctx.x[0], ctx.x[1]), (BASE, 1));
+    assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+}
+
+#[test]
+fn udf_exits_at_the_faulting_instruction() {
+    for word in [0u32, 0x1234, 0x3280_0001] {
+        // UDF #0, UDF #0x1234, reserved move-wide opcode
+        let bytes = program(&[MOVZ_X0_42, word.to_le_bytes(), MOVZ_X0_0, RET]);
+        let ctx = run(&bytes, Aarch64RegisterContext::default());
+        assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+        assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    }
+}
+
+#[test]
+fn reserved_scalar_shifts_fault_and_their_boundary_encodings_decode() {
+    for (reserved, valid) in [
+        (0x52c0_0020u32, 0x52a0_0020u32), // movz w0: lane 32 vs. 16
+        (0x12e0_0000, 0x12a0_0000),       // movn w0: lane 48 vs. 16
+        (0x72c0_0000, 0xf2c0_0000),       // movk: same lane in W vs. X
+        (0x0a02_8020, 0x0a02_7c20),       // and w0, w1, w2: lsl 32 vs. 31
+        (0x8b22_5420, 0x8b22_5020),       // add x0, x1, w2: uxtw 5 vs. 4
+    ] {
+        assert!(decode_region(&valid.to_le_bytes(), BASE)[0].valid);
+        let bytes = program(&[MOVZ_X0_42, reserved.to_le_bytes(), RET]);
+        let ctx = run(&bytes, Aarch64RegisterContext::default());
+        assert_eq!(ctx.exit_reason, ExitReason::InvalidInstruction as u32);
+        assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    }
+}
+
+#[test]
+fn truncated_a64_word_obeys_region_tail_policy() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::core::{exit::TransferKind, lift_to_code};
+
+    let mut bytes = MOVZ_X0_42.to_vec();
+    bytes.extend_from_slice(&RET[..2]);
+    let config = LifterConfig {
+        region_tail_exit: true,
+        resume_points: vec![BASE + 4],
+        ..LifterConfig::default()
+    };
+    let code = lift_to_code::<Aarch64>(&bytes, BASE, config.clone()).unwrap();
+    assert_eq!(code.resume_points, vec![BASE]);
+    let ctx = run_with_config(&bytes, Aarch64RegisterContext::default(), config.clone());
+    assert_eq!((ctx.pc, ctx.x[0]), (BASE + 4, 42));
+    assert_eq!(ctx.exit_reason, ExitReason::UnknownJump as u32);
+    assert_eq!(ctx.exit_code, TransferKind::RegionTail as u32);
+
+    let ctx = run(&bytes, Aarch64RegisterContext::default());
+    assert_eq!(
+        (ctx.pc, ctx.exit_reason),
+        (BASE + 4, ExitReason::InvalidInstruction as u32)
+    );
+    let ctx = run_with_config(&RET[..2], Aarch64RegisterContext::default(), config);
+    assert_eq!(
+        (ctx.pc, ctx.exit_reason),
+        (BASE, ExitReason::InvalidInstruction as u32)
+    );
 }
