@@ -633,8 +633,8 @@ fn lift_function<A: GuestArch>(
     Ok(code)
 }
 
-/// Lift the region as a router and its parts; `None` if it does not split, or the parts
-/// cannot share one set of externals.
+/// Lift the region as a router and its parts, or whole if it does not split; `None` if the
+/// parts cannot share one set of externals.
 fn lift_split<A: GuestArch>(
     bytes: &[u8],
     ip: u64,
@@ -643,13 +643,19 @@ fn lift_split<A: GuestArch>(
     split: split::SplitConfig,
 ) -> crate::Result<Option<LiftedCode>> {
     let mut plan = Vec::new();
+    let splits = |plan: &[split::Part]| plan.iter().any(|part| part.entries.contains(&ip));
     let planned = lift_function::<A>(config, signature, Vec::new(), |engine| {
         engine.begin(bytes, ip)?;
-        plan = engine.plan_parts(bytes, split);
-        Ok(())
+        let discovery = engine.discover(bytes);
+        plan = engine.plan_parts(&discovery, split);
+        // Most regions do not split, and the plan already decoded them.
+        match splits(&plan) {
+            true => Ok(()),
+            false => engine.emit(bytes, discovery),
+        }
     })?;
-    if !plan.iter().any(|part| part.entries.contains(&ip)) {
-        return Ok(None);
+    if !splits(&plan) {
+        return Ok(Some(planned));
     }
 
     let mut parts: Vec<LiftedCode> = Vec::with_capacity(plan.len());
@@ -3762,8 +3768,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     /// How to split the region [`Self::begin`] settled on; see [`crate::core::split`].
-    fn plan_parts(&mut self, bytes: &[u8], config: split::SplitConfig) -> Vec<split::Part> {
-        let Discovery { decoded, .. } = self.discover(bytes);
+    fn plan_parts(&self, discovery: &Discovery<A>, config: split::SplitConfig) -> Vec<split::Part> {
+        let decoded = &discovery.decoded;
         // A cut instruction is left out: control reaching it leaves the part, and the host
         // lifts a region holding all of it.
         let mut addresses: Vec<u64> = decoded
@@ -3782,6 +3788,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let cf = A::control_flow(inst);
             let mut successors = cf.static_targets;
             let mut returns_to = None;
+            let mut comes_back = None;
             match cf.kind {
                 ControlFlowKind::Fallthrough | ControlFlowKind::CondBranch => successors.push(next),
                 ControlFlowKind::Call { static_target } => {
@@ -3800,6 +3807,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                         }
                         (None, Some(target)) if self.uses_side_stack() => {
                             entries.extend([target, next]);
+                            comes_back = index(&next);
                         }
                         (None, Some(target)) if self.in_region(target) => {
                             successors.extend([target, next]);
@@ -3811,6 +3819,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                         }
                         _ => {
                             entries.insert(next);
+                            comes_back = index(&next);
                         }
                     }
                 }
@@ -3826,6 +3835,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 range: va..next,
                 successors: successors.iter().filter_map(index).collect(),
                 returns_to,
+                comes_back,
             });
         }
 

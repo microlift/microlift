@@ -7,9 +7,13 @@
 //!
 //! - A part copies the code it shares with other entries, nearest blocks first, up to
 //!   [`SplitConfig::max_shared`] instructions. That is enough for a short loop around a call.
-//! - What is left goes in one **base** part, entered wherever a part was cut short. It is
-//!   closed under control flow, so a loop too big to copy runs in it without leaving: a cut
-//!   costs one link, not one per iteration. It keeps a PC dispatch.
+//! - A part stops short only where control leaves the innermost loop around its entry,
+//!   counting a call that leaves the region as coming back to where it returns. A cut costs a
+//!   link each time control reaches it, one more than not splitting: leaving a loop is rare
+//!   next to going around it, but control can pass any other cut every time. An entry whose
+//!   loop does not fit, or whose code does not if it is on no loop, has no part.
+//! - Those entries and the cuts go in one **base** part, closed under control flow, so a loop
+//!   too big to copy runs in it without leaving. It keeps a PC dispatch.
 //! - A call that stays in the region and returns there is in the base, with its return.
 //! - A region that is all one part needs no router: the entry thunk checks the PC.
 //! - Control that leaves a part takes a link cell or the probe, as if it left the region.
@@ -45,6 +49,8 @@ pub(crate) struct Node {
     pub successors: Vec<usize>,
     /// Where it returns to, if it is a call to inside the region that returns there too.
     pub returns_to: Option<u64>,
+    /// Index of the instruction a call that leaves the region comes back to, if in it.
+    pub comes_back: Option<usize>,
 }
 
 /// One function of a split region.
@@ -62,6 +68,8 @@ struct Run {
     successors: Vec<usize>,
     /// Ends in a call that [`Node::returns_to`] the region.
     calls_inside: bool,
+    /// The run a call it ends in comes back to ([`Node::comes_back`]).
+    comes_back: Option<usize>,
 }
 
 /// A set of indices.
@@ -82,6 +90,14 @@ impl Set {
 
     fn contains(&self, i: usize) -> bool {
         self.0[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    fn intersection(&self, other: &Set) -> Set {
+        Set(self.0.iter().zip(&other.0).map(|(a, b)| a & b).collect())
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 }
 
@@ -113,6 +129,7 @@ fn runs(nodes: &[Node], entries: &[usize]) -> Vec<Run> {
                 nodes: start..end,
                 successors: last.successors.iter().map(|&next| run_at(next)).collect(),
                 calls_inside: last.returns_to.is_some(),
+                comes_back: last.comes_back.map(run_at),
             }
         })
         .collect()
@@ -130,7 +147,109 @@ fn reach(runs: &[Run], from: impl IntoIterator<Item = usize>) -> Set {
     reached
 }
 
-/// Groups `nodes`, which ascend by start, into one part per entry and perhaps a base.
+/// The natural loops of `runs`, entered from outside at `entries`, each as the runs in it. A call that
+/// leaves the region counts as coming back where it returns to, so a loop around a call is
+/// a loop.
+fn natural_loops(runs: &[Run], entries: &[usize]) -> Vec<Set> {
+    // Cooper, Harvey and Kennedy's dominators, under a root that branches to every entry.
+    const NONE: usize = usize::MAX;
+    let root = runs.len();
+    let mut successors: Vec<Vec<usize>> = runs
+        .iter()
+        .map(|run| {
+            run.successors
+                .iter()
+                .chain(&run.comes_back)
+                .copied()
+                .collect()
+        })
+        .collect();
+    successors.push(entries.to_vec());
+    let mut predecessors = vec![Vec::new(); root + 1];
+    for (run, next) in successors.iter().enumerate() {
+        next.iter().for_each(|&next| predecessors[next].push(run));
+    }
+
+    let mut postorder = Vec::with_capacity(root + 1);
+    let mut number = vec![NONE; root + 1];
+    let mut seen = Set::new(root + 1);
+    seen.insert(root);
+    let mut stack = vec![(root, 0)];
+    while let Some((run, next)) = stack.last_mut() {
+        match successors[*run].get(*next) {
+            Some(&to) => {
+                *next += 1;
+                if seen.insert(to) {
+                    stack.push((to, 0));
+                }
+            }
+            None => {
+                number[*run] = postorder.len();
+                postorder.push(*run);
+                stack.pop();
+            }
+        }
+    }
+
+    let mut idom = vec![NONE; root + 1];
+    idom[root] = root;
+    let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+        while a != b {
+            while number[a] < number[b] {
+                a = idom[a];
+            }
+            while number[b] < number[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &run in postorder.iter().rev().skip(1) {
+            let known = predecessors[run]
+                .iter()
+                .copied()
+                .filter(|&p| idom[p] != NONE);
+            let new = known.reduce(|a, b| intersect(&idom, a, b)).unwrap_or(NONE);
+            changed |= idom[run] != new;
+            idom[run] = new;
+        }
+    }
+    let dominates = |header: usize, mut run: usize| loop {
+        match run {
+            _ if run == header => return true,
+            _ if run == root || run == NONE => return false,
+            _ => run = idom[run],
+        }
+    };
+
+    let mut loops: Vec<(usize, Set)> = Vec::new();
+    for latch in postorder.iter().copied().filter(|&run| run != root) {
+        for &header in successors[latch].iter().filter(|&&h| dominates(h, latch)) {
+            let at = match loops.iter().position(|(h, _)| *h == header) {
+                Some(at) => at,
+                None => {
+                    let mut body = Set::new(root);
+                    body.insert(header);
+                    loops.push((header, body));
+                    loops.len() - 1
+                }
+            };
+            let body = &mut loops[at].1;
+            let mut work = vec![latch];
+            while let Some(run) = work.pop() {
+                if body.insert(run) {
+                    work.extend(predecessors[run].iter().filter(|&&p| p != root));
+                }
+            }
+        }
+    }
+    loops.into_iter().map(|(_, body)| body).collect()
+}
+
+/// Groups `nodes`, which ascend by start, into a part for each entry that fits and perhaps a base.
 ///
 /// An entry that is no node's start is dropped. Empty if no entry got a part of its own.
 pub(crate) fn partition(nodes: &[Node], entries: &[u64], config: SplitConfig) -> Vec<Part> {
@@ -146,6 +265,17 @@ pub(crate) fn partition(nodes: &[Node], entries: &[u64], config: SplitConfig) ->
     let starts: Vec<usize> = entries.iter().chain(&returns).copied().collect();
     let runs = runs(nodes, &starts);
     let run_at = |node: usize| runs.partition_point(|run| run.nodes.start <= node) - 1;
+    // Where a call comes back is reached through the call, not from outside, unless the
+    // region was made for it.
+    let returned_to: BTreeSet<usize> = runs.iter().filter_map(|run| run.comes_back).collect();
+    let roots: Vec<usize> = entries
+        .iter()
+        .map(|&node| run_at(node))
+        .enumerate()
+        .filter(|&(i, run)| i == 0 || !returned_to.contains(&run))
+        .map(|(_, run)| run)
+        .collect();
+    let loops = natural_loops(&runs, &roots);
 
     let mut users = vec![0usize; runs.len()];
     for &entry in &entries {
@@ -158,38 +288,55 @@ pub(crate) fn partition(nodes: &[Node], entries: &[u64], config: SplitConfig) ->
     let mut allowance = nodes.len() / GROWTH_DIVISOR;
     let mut parts = Vec::new();
     let mut direct = BTreeSet::new();
+    // Where a part stopped short, and entries with no part: where the base is entered.
     let mut cuts = BTreeSet::new();
     for &entry in &entries {
+        let start = run_at(entry);
+        let reached = reach(&runs, [start]);
+        // A cut costs a link each time control reaches it. Leaving the innermost loop is rare
+        // next to going around it; anywhere else, control may pass the cut every time.
+        let innermost = loops
+            .iter()
+            .filter(|body| body.contains(start))
+            .min_by_key(|body| body.len());
+        let needed = match innermost {
+            Some(body) => reached.intersection(body),
+            None => reached,
+        };
+        let cost = |run: usize| match users[run] {
+            1 => 0,
+            _ => runs[run].nodes.len(),
+        };
+        let needed_runs = || (0..runs.len()).filter(|&run| needed.contains(run));
         let limit = allowance.min(config.max_shared as usize);
-        let mut copied = 0;
+        let mut copied: usize = needed_runs().map(cost).sum();
+        if copied > limit || needed_runs().any(|run| runs[run].calls_inside) {
+            cuts.insert(start);
+            continue;
+        }
         let mut part = Set::new(runs.len());
-        // Nearest first, so a loop around a call is taken before what follows it.
-        let mut work = VecDeque::from([run_at(entry)]);
+        // Nearest first, so what follows a loop is copied before what follows that.
+        let mut work = VecDeque::from([start]);
         while let Some(at) = work.pop_front() {
             if part.contains(at) {
                 continue;
             }
-            let run = &runs[at];
-            let cost = match users[at] {
-                1 => 0,
-                _ => run.nodes.len(),
-            };
-            if run.calls_inside || copied + cost > limit {
-                cuts.insert(at);
-                continue;
+            if !needed.contains(at) {
+                if runs[at].calls_inside || copied + cost(at) > limit {
+                    cuts.insert(at);
+                    continue;
+                }
+                copied += cost(at);
             }
-            copied += cost;
             part.insert(at);
-            work.extend(&run.successors);
+            work.extend(&runs[at].successors);
         }
-        if part.contains(run_at(entry)) {
-            allowance -= copied;
-            direct.insert(run_at(entry));
-            parts.push(Part {
-                entries: vec![nodes[entry].range.start],
-                covered: covered(nodes, &runs, &part),
-            });
-        }
+        allowance -= copied;
+        direct.insert(start);
+        parts.push(Part {
+            entries: vec![nodes[entry].range.start],
+            covered: covered(nodes, &runs, &part),
+        });
     }
     if parts.is_empty() {
         return parts;
@@ -231,8 +378,17 @@ mod tests {
             range: i as u64..i as u64 + 1,
             successors: next.to_vec(),
             returns_to: None,
+            comes_back: None,
         };
         successors.iter().enumerate().map(node).collect()
+    }
+
+    /// `code` with the call at each `(at, back)` coming back to `back`.
+    fn coming_back(mut code: Vec<Node>, calls: &[(usize, usize)]) -> Vec<Node> {
+        for &(at, back) in calls {
+            code[at].comes_back = Some(back);
+        }
+        code
     }
 
     fn split(nodes: &[Node], entries: &[u64], max_shared: u32) -> Vec<(Vec<u64>, Vec<Range<u64>>)> {
@@ -258,7 +414,8 @@ mod tests {
 
     /// 0 enters a loop at 1..=2, whose call at 2 returns to 3, which repeats or leaves by 4..=7.
     fn loop_around_a_call() -> Vec<Node> {
-        nodes(&[&[1], &[2], &[], &[1, 4], &[5], &[6], &[7], &[]])
+        let code = nodes(&[&[1], &[2], &[], &[1, 4], &[5], &[6], &[7], &[]]);
+        coming_back(code, &[(2, 3)])
     }
 
     #[test]
@@ -270,38 +427,43 @@ mod tests {
     }
 
     #[test]
-    fn code_past_the_limit_is_entered_in_the_base() {
+    fn an_entry_past_the_limit_has_no_part() {
+        assert!(
+            split(&loop_around_a_call(), &[0, 3], 1).is_empty(),
+            "both entries share the loop, so neither fits"
+        );
+    }
+
+    #[test]
+    fn a_part_is_cut_where_control_leaves_its_loop() {
+        // The call at 1 comes back to 2, which repeats it or leaves for 3..=5, which 6 shares.
+        let code = nodes(&[&[1], &[], &[1, 3], &[4], &[5], &[], &[3]]);
+        let code = coming_back(code, &[(1, 2)]);
         assert_eq!(
-            split(&loop_around_a_call(), &[0, 3], 1),
+            split(&code, &[0, 2, 6], 1),
             [
-                (vec![0], vec![0..1]),
-                (vec![3], vec![3..8]),
-                (vec![1], vec![1..3]),
+                (vec![0], vec![0..2]),
+                (vec![2], vec![1..3]),
+                (vec![3, 6], vec![3..7]),
             ]
         );
     }
 
     #[test]
-    fn a_cut_at_another_entry_is_left_to_its_part() {
-        // 0 and 6 share 7..=8, then fall into 9, an entry of its own.
-        let code = nodes(&[&[1], &[2], &[3], &[4], &[5], &[7], &[7], &[8], &[9], &[]]);
-        assert_eq!(
-            split(&code, &[0, 6, 9], 2),
-            [
-                (vec![0], vec![0..6, 7..9]),
-                (vec![6], vec![6..9]),
-                (vec![9], vec![9..10]),
-            ],
-            "there is no base"
-        );
+    fn a_path_off_any_loop_is_never_cut() {
+        // 0 and 4 share 1..=3, which ends in a call that comes back elsewhere.
+        let code = nodes(&[&[1], &[2], &[3], &[], &[1]]);
+        assert!(split(&code, &[0, 4], 2).is_empty());
     }
 
     #[test]
-    fn a_loop_cut_short_is_whole_in_the_base() {
-        // A call-free loop at 2..=4 that both entries reach; 5 leaves it.
-        let code = nodes(&[&[2], &[2], &[3], &[4], &[2, 5], &[]]);
-        let parts = split(&code, &[0, 1], 1);
-        assert_eq!(parts.last(), Some(&(vec![2], vec![2..6])));
+    fn a_loop_too_big_to_copy_is_whole_in_the_base() {
+        // 0..=1 belongs to its entry; 2 and 3 enter a call-free loop at 2..=4 that 5 leaves.
+        let code = nodes(&[&[1], &[], &[3], &[4], &[2, 5], &[]]);
+        assert_eq!(
+            split(&code, &[0, 2, 3], 1),
+            [(vec![0], vec![0..2]), (vec![2, 3], vec![2..6])]
+        );
     }
 
     #[test]
@@ -310,12 +472,7 @@ mod tests {
         let code = nodes(&[&[4], &[4], &[4], &[4], &[5], &[6], &[7], &[]]);
         assert_eq!(
             split(&code, &[0, 1, 2], 4),
-            [
-                (vec![0], vec![0..1, 4..8]),
-                (vec![1], vec![1..2]),
-                (vec![2], vec![2..3]),
-                (vec![4], vec![4..8]),
-            ]
+            [(vec![0], vec![0..1, 4..8]), (vec![1, 2], vec![1..3, 4..8])]
         );
     }
 
