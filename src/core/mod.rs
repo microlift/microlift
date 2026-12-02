@@ -748,6 +748,11 @@ fn require_no_helpers(code: LiftedCode) -> crate::Result<(Function, Vec<u64>)> {
             names.join(", ")
         )));
     }
+    if !code.data_objects.is_empty() || !code.link_sites.is_empty() {
+        return Err(crate::MicroliftError::CraneliftError(
+            "a bare Function cannot carry constant tables or link cells; use lift_to_code".into(),
+        ));
+    }
     Ok((code.func, code.analysis_call_targets))
 }
 
@@ -1767,13 +1772,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     pub fn outlined_helper(
         &mut self,
         name: &'static str,
-        signature: Signature,
+        mut signature: Signature,
         build: impl FnOnce(&mut FunctionBuilder),
     ) -> FuncRef {
         if let Some(&func_ref) = self.helper_refs.get(name) {
             return func_ref;
         }
 
+        // Helpers are cached by name across regions, including pinned and unpinned callers.
+        signature.call_conv = CallConv::Fast;
         // The index in the name is cosmetic; `finish` rewrites it.
         let mut func = Function::with_name_signature(UserFuncName::user(0, 0), signature.clone());
         let mut helper_ctx = FunctionBuilderContext::new();
@@ -1963,13 +1970,22 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         }
     }
 
+    // Low-level AOT callers can supply a C ABI different from the build machine's.
+    // An internal body convention (notably the pinned tail ABI) is not a C callback ABI.
+    fn host_callback_abi(&self) -> CallConv {
+        match self.builder.func.signature.call_conv {
+            cc @ (CallConv::SystemV | CallConv::WindowsFastcall | CallConv::AppleAarch64) => cc,
+            _ => get_host_calling_conv(),
+        }
+    }
+
     pub fn analysis_call_sig(&mut self) -> SigRef {
         match self.analysis_call_sig {
             Some(sig) => sig,
             None => {
                 let sig = self
                     .builder
-                    .import_signature(Signature::new(get_host_calling_conv()));
+                    .import_signature(Signature::new(self.host_callback_abi()));
                 self.analysis_call_sig = Some(sig);
                 sig
             }
@@ -2103,7 +2119,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if let Some(&sig) = self.callback_sigs.get(&extra) {
             return sig;
         }
-        let mut sig = Signature::new(get_host_calling_conv());
+        let mut sig = Signature::new(self.host_callback_abi());
         for _ in 0..=extra {
             sig.params.push(AbiParam::new(types::I64));
         }
@@ -3944,4 +3960,22 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.finalize_data_indices();
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn additional_callback_uses_the_region_host_abi() {
+    let foreign = if get_host_calling_conv() == CallConv::WindowsFastcall {
+        CallConv::SystemV
+    } else {
+        CallConv::WindowsFastcall
+    };
+    let mut function =
+        Function::with_name_signature(UserFuncName::user(0, 0), Signature::new(foreign));
+    let mut ctx = FunctionBuilderContext::new();
+    let builder = FunctionBuilder::new(&mut function, &mut ctx);
+    let mut engine =
+        LiftEngine::<crate::arch::x86_64::X86_64>::with_config(builder, LifterConfig::default());
+    let sig = engine.callback_sig(0);
+    assert_eq!(engine.builder.func.dfg.signatures[sig].call_conv, foreign);
 }

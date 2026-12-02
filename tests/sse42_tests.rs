@@ -670,3 +670,17 @@ fn pcmpistri_flags_survive_dead_flag_elimination() {
         (elided.ctx.cf, elided.ctx.zf, elided.ctx.sf, elided.ctx.of)
     );
 }
+
+#[test]
+fn additional_bare_functions_do_not_drop_the_crc_constant_table() {
+    use microlift::{
+        arch::x86_64::X86_64,
+        core::{LifterConfig, lift_to_function},
+    };
+    let cfg = LifterConfig {
+        outline_helpers: false,
+        ..Default::default()
+    };
+    let bytes = [0xf2, 0x0f, 0x38, 0xf0, 0xc1, 0xc3];
+    assert!(lift_to_function::<X86_64>(&bytes, 0x1000, cfg).is_err());
+}
