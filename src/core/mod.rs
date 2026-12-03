@@ -624,6 +624,7 @@ fn lift_function<A: GuestArch>(
     engine.link_cell_by_target = link_sites
         .iter()
         .enumerate()
+        .filter(|(_, site)| site.kind != link::LinkSiteKind::Supersede)
         .map(|(index, site)| (site.target, index))
         .collect();
     engine.link_sites = link_sites;
@@ -1053,6 +1054,13 @@ pub struct LifterConfig {
     /// Give entries functions of their own, so a link to one runs only its code. Off by
     /// default; see [`crate::core::split`] for when it is inert.
     pub direct_entries: Option<split::SplitConfig>,
+    /// Check a flag the host sets once it has replaced this region (`Translation::supersede`)
+    /// on every entry, and exit with `TransferKind::Superseded` if set. For code a host
+    /// upgrades, so a thread that only ever links reaches the replacement.
+    ///
+    /// Takes cell 0 ([`LinkSiteKind::Supersede`](link::LinkSiteKind::Supersede)), so it needs
+    /// [`link_cells`](Self::link_cells) and [`block_link`](Self::block_link), or it is inert.
+    pub supersedable: bool,
     /// Emitted-code optimizations; some trade rarely-relied-on accuracy such as NaN payloads.
     pub optimizations: Optimizations,
     /// Read the 8-byte immediate of `MOV r64, imm64` from guest memory at run time instead
@@ -1101,6 +1109,7 @@ impl Default for LifterConfig {
             host_call_frames: None,
             side_stack: None,
             direct_entries: None,
+            supersedable: false,
             optimizations: Optimizations::none(),
             live_immediates: false,
         }
@@ -2684,6 +2693,49 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         index
     }
 
+    /// Exit with `TransferKind::Superseded` if the host has replaced this region, before any
+    /// guest state is loaded; see [`LifterConfig::supersedable`].
+    fn emit_supersede_check(&mut self) {
+        if !self.config.supersedable || !self.link_cells() {
+            return;
+        }
+        self.reserve_supersede_cell();
+        let flags = self.link_cell_flags;
+        let base = self.link_cell_base();
+        let offset = link::SUPERSEDE_CELL as i32 * link::ENTRY_SIZE as i32 + link::CODE_OFFSET;
+        let superseded = self.builder.ins().load(types::I64, flags, base, offset);
+        let exit = self.builder.create_block();
+        let enter = self.builder.create_block();
+        self.builder.ins().brif(superseded, exit, &[], enter, &[]);
+        self.builder.seal_block(exit);
+        self.builder.seal_block(enter);
+
+        self.builder.switch_to_block(exit);
+        self.visited_blocks.insert(exit);
+        // Links store the PC they enter at, so the host finds where to continue.
+        self.write_exit_reason(ExitReason::UnknownJump);
+        self.write_exit_code(TransferKind::Superseded as u32);
+        self.emit_host_return();
+
+        self.builder.switch_to_block(enter);
+        self.visited_blocks.insert(enter);
+    }
+
+    /// Every function of a split region shares the flag the first one reserved.
+    fn reserve_supersede_cell(&mut self) {
+        if self.link_sites.is_empty() {
+            self.link_sites.push(link::LinkSite {
+                target: self.lift_base,
+                kind: link::LinkSiteKind::Supersede,
+            });
+        }
+        assert_eq!(
+            self.link_sites[link::SUPERSEDE_CELL].kind,
+            link::LinkSiteKind::Supersede,
+            "the superseded flag is reserved before any link cell"
+        );
+    }
+
     /// Base address of this region's cell array.
     ///
     /// A relocated symbol so the artifact survives caching at another address. Namespace 1
@@ -3569,6 +3621,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         } = discovery;
         let ip = self.lift_base;
         self.open_function();
+        self.emit_supersede_check();
         A::load_state_from_context(self)?;
 
         if self.config.resumption == VmResumptionPoints::All {

@@ -73,7 +73,14 @@ pub enum LinkSiteKind {
     StaticEdge,
     /// A call's return address. Reserved for the call-return stack; not yet emitted.
     CallReturn,
+    /// Not a link: the region's own superseded flag, nonzero `code` once it is replaced
+    /// ([`LifterConfig::supersedable`](crate::core::LifterConfig::supersedable)). Always
+    /// [`SUPERSEDE_CELL`].
+    Supersede,
 }
+
+/// The cell of a [`LinkSiteKind::Supersede`] site.
+pub const SUPERSEDE_CELL: usize = 0;
 
 /// Symbol name of a region's zero-initialised link-cell array.
 pub const CELL_SYMBOL: &str = "lifted_cells";

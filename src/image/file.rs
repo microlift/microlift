@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -567,6 +567,7 @@ impl Writer {
             out.push(match site.kind {
                 LinkSiteKind::StaticEdge => 0,
                 LinkSiteKind::CallReturn => 1,
+                LinkSiteKind::Supersede => 2,
             });
         }
         varint::put(out, meta.import_decisions.len() as u64);
@@ -816,6 +817,7 @@ impl<'a> View<'a> {
             let kind = match r.byte()? {
                 0 => LinkSiteKind::StaticEdge,
                 1 => LinkSiteKind::CallReturn,
+                2 => LinkSiteKind::Supersede,
                 _ => return Err(malformed("unknown link site kind")),
             };
             meta.link_sites.push(LinkSite { target, kind });

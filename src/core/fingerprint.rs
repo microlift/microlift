@@ -110,6 +110,7 @@ impl LifterConfig {
             host_call_frames,
             side_stack,
             direct_entries,
+            supersedable,
             optimizations,
             live_immediates,
         } = self;
@@ -146,6 +147,7 @@ impl LifterConfig {
         host_call_frames.hash(&mut hasher);
         side_stack.hash(&mut hasher);
         direct_entries.hash(&mut hasher);
+        supersedable.hash(&mut hasher);
         optimizations.hash(&mut hasher);
         hasher.finish()
     }

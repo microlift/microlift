@@ -181,6 +181,12 @@ pub enum TransferKind {
     /// State as [`DirectCall`](Self::DirectCall): return address pushed, `imported_function_va`
     /// and PC are the callee, `link_hit` names the row. A miss exits as [`ExitReason::IndirectCall`].
     IndirectCall = 8,
+    /// Entered after the host replaced this region ([`LifterConfig::supersedable`]).
+    ///
+    /// No state has changed; the host enters the replacement at PC instead.
+    ///
+    /// [`LifterConfig::supersedable`]: crate::core::LifterConfig::supersedable
+    Superseded = 9,
 }
 
 impl TryFrom<u32> for TransferKind {
@@ -205,6 +211,8 @@ impl TryFrom<u32> for TransferKind {
             Ok(Self::NoResumePoint)
         } else if value == Self::IndirectCall as u32 {
             Ok(Self::IndirectCall)
+        } else if value == Self::Superseded as u32 {
+            Ok(Self::Superseded)
         } else {
             Err(())
         }
@@ -223,6 +231,7 @@ impl std::fmt::Display for TransferKind {
             TransferKind::RegionTail => "region-tail",
             TransferKind::NoResumePoint => "no-resume-point",
             TransferKind::IndirectCall => "indirect-call",
+            TransferKind::Superseded => "superseded",
         })
     }
 }
@@ -331,6 +340,10 @@ mod tests {
         assert_eq!(
             TransferKind::try_from(TransferKind::IndirectJump as u32),
             Ok(TransferKind::IndirectJump)
+        );
+        assert_eq!(
+            TransferKind::try_from(TransferKind::Superseded as u32),
+            Ok(TransferKind::Superseded)
         );
     }
 

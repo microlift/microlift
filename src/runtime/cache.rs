@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backend::{CompiledRegion, CraneliftBackend};
 use crate::core::LiftedCode;
-use crate::core::link::{BlockLinkEntry, LinkSite, LinkSiteKind};
+use crate::core::link::{BlockLinkEntry, LinkSite, LinkSiteKind, SUPERSEDE_CELL};
 
 /// Index granularity only; need not match the guest page size (a mismatch widens or narrows sweeps).
 const PAGE_SHIFT: u32 = 12;
@@ -172,6 +172,33 @@ impl Translation {
                 reserved: (*cell).reserved,
             }
         }
+    }
+
+    /// Make every later entry exit with [`TransferKind::Superseded`] instead of running, if
+    /// lifted [`supersedable`]. Call it once nothing routes to this translation any more,
+    /// so the host never finds it again.
+    ///
+    /// [`TransferKind::Superseded`]: crate::core::exit::TransferKind::Superseded
+    /// [`supersedable`]: crate::core::LifterConfig::supersedable
+    pub fn supersede(&self) {
+        if !self.is_supersedable() {
+            return;
+        }
+        let cell = self.cell(SUPERSEDE_CELL);
+        // SAFETY: `cell` bounds-checks; lifted code only reads the flag.
+        unsafe { AtomicU64::from_ptr(&raw mut (*cell).code).store(1, Ordering::Release) };
+    }
+
+    /// Whether this translation checks [`supersede`](Self::supersede)'s flag.
+    pub fn is_supersedable(&self) -> bool {
+        self.link_sites
+            .get(SUPERSEDE_CELL)
+            .is_some_and(|site| site.kind == LinkSiteKind::Supersede)
+    }
+
+    /// Whether [`supersede`](Self::supersede) has been called.
+    pub fn is_superseded(&self) -> bool {
+        self.is_supersedable() && self.read_cell(SUPERSEDE_CELL).code != 0
     }
 
     /// The row to publish so a link to `pc` lands here: at its direct entry, else `link_target`
@@ -354,7 +381,17 @@ impl CodeCache {
 
     /// Records `translation` and makes it findable at every resume point (none: never found by address).
     pub fn insert(&mut self, translation: Translation) -> Arc<Translation> {
+        self.insert_displacing(translation).0
+    }
+
+    /// [`insert`](Self::insert), also returning the translations it left with no resume point:
+    /// a host [supersedes](Translation::supersede) them once its own tables stop naming them.
+    pub fn insert_displacing(
+        &mut self,
+        translation: Translation,
+    ) -> (Arc<Translation>, Vec<Arc<Translation>>) {
         let translation = Arc::new(translation);
+        let mut unreachable = Vec::new();
         let mut displaced = HashMap::new();
         for &pc in &translation.resume_points {
             if let Some(old) = self.by_resume_point.insert(pc, Arc::clone(&translation)) {
@@ -369,6 +406,7 @@ impl CodeCache {
                 self.by_resume_point.get(pc).is_some_and(|t| Arc::ptr_eq(t, &old))
             }) {
                 self.forget_cells_of(&old);
+                unreachable.push(Arc::clone(&old));
                 self.retired.push(old);
             }
         }
@@ -388,13 +426,16 @@ impl CodeCache {
             self.install_cells(&translation);
         }
         bump(&self.stats.inserts, 1);
-        translation
+        (translation, unreachable)
     }
 
     /// Fills the cell graph both ways: this translation's cells with compiled targets, and cells
     /// elsewhere waiting for it. Eager, so a static edge's first execution is already a branch.
     fn install_cells(&mut self, translation: &Arc<Translation>) {
         for (index, site) in translation.link_sites.iter().enumerate() {
+            if site.kind == LinkSiteKind::Supersede {
+                continue;
+            }
             let cell = CellRef {
                 cell: translation.cell(index),
                 owner: Arc::clone(translation),
@@ -557,6 +598,9 @@ impl CodeCache {
     /// would retract them from now on.
     fn forget_cells_of(&mut self, translation: &Arc<Translation>) {
         for (index, site) in translation.link_sites.iter().enumerate() {
+            if site.kind == LinkSiteKind::Supersede {
+                continue;
+            }
             if site.kind == LinkSiteKind::CallReturn {
                 // SAFETY: the cell is in `translation`'s own bounds-checked array.
                 unsafe { write_cell(translation.cell(index), None) };

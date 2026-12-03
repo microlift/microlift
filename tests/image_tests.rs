@@ -664,3 +664,39 @@ fn direct_entries_survive_the_file_and_the_slide() {
     assert!(![entry, returned].contains(&(translation.link_target as u64)));
     assert_eq!(run(translation.entry, resume, 0).rax, 7);
 }
+
+#[test]
+fn a_supersede_flag_survives_the_file_and_the_slide() {
+    use microlift::core::exit::TransferKind;
+    use microlift::core::link::BlockLinkConfig;
+    use microlift::core::pin::PinnedAbi;
+
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        block_link: Some(
+            BlockLinkConfig::new(1024)
+                .pinned(PinnedAbi::new().with(microlift::arch::x86_64::pin::RSP)),
+        ),
+        link_cells: true,
+        exit_trampoline_address: Some(EXIT_TRAMPOLINE),
+        supersedable: true,
+        ..LifterConfig::default()
+    };
+    // mov rax, 7 ; ret
+    let bytes = [0x48, 0xC7, 0xC0, 0x07, 0, 0, 0, 0xC3];
+    let slide = 0x5000;
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide });
+    let start = DEFAULT_LIFT_BASE + slide;
+    let translation = region_at(&image, start).unwrap().translation;
+    assert!(translation.is_supersedable());
+    assert_eq!(run(translation.entry, start, 0).rax, 7);
+
+    translation.supersede();
+    let ctx = run(translation.entry, start, 0);
+    assert_eq!(ctx.rax, 0);
+    assert_eq!(
+        TransferKind::try_from(ctx.exit_code),
+        Ok(TransferKind::Superseded)
+    );
+}
