@@ -453,7 +453,7 @@ pub fn decode_region(bytes: &[u8], ip: u64) -> Vec<A64Instr> {
     let mut offset = 0usize;
     while offset + 4 <= bytes.len() {
         let word = &bytes[offset..offset + 4];
-        let cur_ip = ip + offset as u64;
+        let cur_ip = ip.wrapping_add(offset as u64);
         let mut reader = U8Reader::new(word);
         let bits = u32::from_le_bytes(word.try_into().unwrap());
         match decoder
@@ -500,25 +500,70 @@ fn branch_target(i: &A64Instr) -> Option<u64> {
     None
 }
 
+pub(super) fn zero_register_branch(i: &A64Instr) -> Option<bool> {
+    if !matches!(i.inst.operands[0], Operand::Register(_, 31)) {
+        return None;
+    }
+    match i.inst.opcode {
+        Opcode::CBZ | Opcode::TBZ => Some(true),
+        Opcode::CBNZ | Opcode::TBNZ => Some(false),
+        _ => None,
+    }
+}
+
 pub fn control_flow(i: &A64Instr) -> ControlFlow {
     if !i.valid {
         return ControlFlow::invalid();
     }
 
+    if let Some(taken) = zero_register_branch(i) {
+        return if taken {
+            branch_target(i)
+                .map(ControlFlow::direct_branch)
+                .unwrap_or_else(ControlFlow::indirect_branch)
+        } else {
+            ControlFlow::fallthrough()
+        };
+    }
+
     match i.inst.opcode {
-        Opcode::B => branch_target(i)
+        Opcode::B | Opcode::Bcc(14 | 15) | Opcode::BCcc(14 | 15) => branch_target(i)
             .map(ControlFlow::direct_branch)
             .unwrap_or_else(ControlFlow::indirect_branch),
-        Opcode::Bcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => {
-            branch_target(i)
-                .map(ControlFlow::cond_branch)
-                .unwrap_or_else(ControlFlow::fallthrough)
-        }
+        Opcode::Bcc(_)
+        | Opcode::BCcc(_)
+        | Opcode::CBZ
+        | Opcode::CBNZ
+        | Opcode::TBZ
+        | Opcode::TBNZ => branch_target(i)
+            .map(ControlFlow::cond_branch)
+            .unwrap_or_else(ControlFlow::fallthrough),
         Opcode::BL => ControlFlow::call(branch_target(i)),
-        Opcode::BLR => ControlFlow::call(None),
-        Opcode::BR => ControlFlow::indirect_branch(),
-        Opcode::RET => ControlFlow::ret(),
-        Opcode::Invalid => ControlFlow::invalid(),
+        Opcode::BLR | Opcode::BLRAA | Opcode::BLRAAZ | Opcode::BLRAB | Opcode::BLRABZ => {
+            ControlFlow::call(None)
+        }
+        Opcode::BR | Opcode::BRAA | Opcode::BRAAZ | Opcode::BRAB | Opcode::BRABZ => {
+            ControlFlow::indirect_branch()
+        }
+        Opcode::RET
+        | Opcode::RETAA
+        | Opcode::RETAB
+        | Opcode::RETAASPPC
+        | Opcode::RETABSPPC
+        | Opcode::RETAASPPCR
+        | Opcode::RETABSPPCR => ControlFlow::ret(),
+        // Returning from an exception or debug state branches to the saved PC.
+        Opcode::ERET | Opcode::ERETAA | Opcode::ERETAB | Opcode::DRPS => {
+            ControlFlow::indirect_branch()
+        }
+        Opcode::BRK
+        | Opcode::HLT
+        | Opcode::DCPS1
+        | Opcode::DCPS2
+        | Opcode::DCPS3
+        | Opcode::HVC
+        | Opcode::SMC
+        | Opcode::Invalid => ControlFlow::invalid(),
         _ => ControlFlow::fallthrough(),
     }
 }
@@ -530,7 +575,7 @@ pub fn instr_ip(i: &A64Instr) -> u64 {
 
 #[inline]
 pub fn instr_next_ip(i: &A64Instr) -> u64 {
-    i.ip + 4
+    i.ip.wrapping_add(4)
 }
 
 #[inline]

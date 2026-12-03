@@ -1,4 +1,7 @@
-use microlift::arch::aarch64::decode::decode_one;
+use microlift::arch::aarch64::decode::{decode_one, decode_region, instr_next_ip};
+use microlift::arch::aarch64::{Aarch64, context::Aarch64RegisterContext};
+use microlift::backend::CraneliftBackend;
+use microlift::core::{LifterConfig, lift_to_function};
 
 fn valid(word: u32) -> bool {
     decode_one(&word.to_le_bytes(), 0x1000).unwrap().valid
@@ -533,5 +536,411 @@ fn flag_conversion_aliases_have_no_immediate_operand() {
     ] {
         assert!(valid(good), "{good:#010x}");
         assert!(!valid(bad), "{bad:#010x}");
+    }
+}
+
+#[test]
+fn decode_across_the_last_aligned_address() {
+    let bytes = [0x1f, 0x20, 0x03, 0xd5].repeat(2); // two NOPs
+    let instructions = decode_region(&bytes, u64::MAX - 3);
+    assert_eq!(instructions[0].ip, u64::MAX - 3);
+    assert_eq!(instr_next_ip(&instructions[0]), 0);
+    assert_eq!(instructions[1].ip, 0);
+}
+
+#[test]
+fn exception_and_debug_returns_have_no_fallthrough() {
+    use microlift::arch::ControlFlowKind;
+    use microlift::arch::aarch64::decode::control_flow;
+    for word in [0xd69f_03e0u32, 0xd69f_0bff, 0xd69f_0fff, 0xd6bf_03e0] {
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(inst.valid);
+        assert_eq!(control_flow(&inst).kind, ControlFlowKind::IndirectBranch);
+    }
+}
+
+fn run(words: &[u32], mut ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ctx.image_base = 0x1000;
+    ctx.pc = 0x1000;
+    let func = lift_to_function::<Aarch64>(&code, ctx.pc, LifterConfig::default()).unwrap();
+    let mut backend = CraneliftBackend::new().unwrap();
+    let ptr = backend.compile(func).unwrap();
+    let execute: unsafe extern "C" fn(*mut Aarch64RegisterContext) =
+        unsafe { std::mem::transmute(ptr) };
+    unsafe { execute(&mut ctx) };
+    ctx
+}
+
+#[test]
+fn zero_register_branches_do_not_lift_unreachable_instructions() {
+    let ret = 0xd65f_03c0;
+    let unsupported = 0x4e20_8420; // add v0.16b, v1.16b, v0.16b
+    for branch in [0xb400_005f, 0x3600_005f] {
+        // cbz xzr, +8 / tbz wzr, #0, +8
+        assert_eq!(run(&[branch, unsupported, ret], Default::default()).pc, 0);
+    }
+    for branch in [0x3500_005f, 0xb700_005f] {
+        // cbnz wzr, +8 / tbnz xzr, #32, +8
+        assert_eq!(run(&[branch, ret, unsupported], Default::default()).pc, 0);
+    }
+}
+
+#[test]
+fn register_branch_delivers_the_target_without_modifying_lr() {
+    use microlift::context::ExitReason;
+    use microlift::core::exit::TransferKind;
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x9870;
+    ctx.x[30] = 42;
+    let out = run(&[0xd61f_0000], ctx); // br x0
+    assert_eq!((out.pc, out.x[30]), (0x9870, 42));
+    assert_eq!(out.exit_reason, ExitReason::UnknownJump as u32);
+    assert_eq!(out.exit_code, TransferKind::IndirectJump as u32);
+}
+
+#[test]
+fn breakpoint_reports_the_instruction_and_comment() {
+    let ctx = run(&[0xd280_0020, 0xd422_4680, 0xd280_0040], Default::default());
+    assert_eq!(ctx.x[0], 1);
+    assert_eq!(ctx.pc, 0x1004);
+    assert_eq!(
+        ctx.exit_reason,
+        microlift::context::ExitReason::Breakpoint as u32
+    );
+    assert_eq!(ctx.exit_code, 0x1234);
+}
+
+#[test]
+fn syscall_callback_receives_the_encoded_immediate() {
+    unsafe extern "C" fn syscall(ctx: *mut Aarch64RegisterContext) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = u64::from(ctx.exit_code);
+        ctx.x[1] = ctx.pc;
+    }
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.callbacks.handle_syscall = syscall;
+    let out = run(&[0xd403_5b61, 0xd65f_03c0], ctx); // svc #0x1adb
+    assert_eq!((out.x[0], out.x[1]), (0x1adb, 0x1004));
+}
+
+#[test]
+fn synchronous_debug_traps_terminate_static_control_flow() {
+    use microlift::arch::{ControlFlowKind, aarch64::decode::control_flow};
+    for word in [0xd420_0020u32, 0xd440_0040] {
+        // brk #1, hlt #2
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(inst.valid);
+        assert_eq!(control_flow(&inst).kind, ControlFlowKind::Invalid);
+    }
+}
+
+#[test]
+fn bics_updates_destination_and_all_four_flags() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x8000_0007;
+    ctx.x[1] = 3;
+    ctx.c = 1;
+    ctx.vf = 1;
+    let out = run(&[0x6a21_0402, 0xd65f_03c0], ctx); // bics w2,w0,w1,lsl #1
+    assert_eq!(out.x[2], 0x8000_0001);
+    assert_eq!((out.n, out.z, out.c, out.vf), (1, 0, 0, 0));
+}
+
+#[test]
+fn user_thread_pointer_is_readable_and_writable() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.tpidr_el0 = 0x1234;
+    ctx.x[1] = 0x1234_5678_9abc_def0;
+    let out = run(&[0xd53b_d040, 0xd51b_d041, 0xd53b_d042, 0xd65f_03c0], ctx);
+    assert_eq!(
+        (out.x[0], out.x[2], out.tpidr_el0),
+        (0x1234, ctx.x[1], ctx.x[1])
+    );
+}
+
+#[test]
+fn direct_branch_with_link_calls_locally_and_exits_to_an_external_callee() {
+    use microlift::core::exit::{ExitReason, TransferKind};
+    // bl +8; brk #0; add x0,x0,#1; ret
+    let out = run(
+        &[0x9400_0002, 0xd420_0000, 0x9100_0400, 0xd65f_03c0],
+        Default::default(),
+    );
+    assert_eq!((out.x[0], out.x[30], out.pc), (1, 0x1004, 0x1004));
+    assert_eq!(out.exit_reason, ExitReason::Breakpoint as u32);
+    let out = run(&[0x9400_0400], Default::default()); // bl +0x1000
+    assert_eq!(
+        (out.x[30], out.pc, out.imported_function_va),
+        (0x1004, 0x2000, 0x2000)
+    );
+    assert_eq!(
+        (out.exit_reason, out.exit_code),
+        (
+            ExitReason::UnknownJump as u32,
+            TransferKind::DirectCall as u32
+        )
+    );
+}
+
+#[test]
+fn nzcv_system_register_only_transfers_the_four_architectural_flag_bits() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.n = 1;
+    ctx.c = 1;
+    ctx.x[1] = 0xffff_ffff_5fff_ffff;
+    let out = run(&[0xd53b_4200, 0xd51b_4201, 0xd53b_4202, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[2]), (0xa000_0000, 0x5000_0000));
+    assert_eq!((out.n, out.z, out.c, out.vf), (0, 1, 0, 1));
+}
+
+#[test]
+fn cfinv_inverts_only_carry() {
+    for c in [0, 1] {
+        let mut ctx = Aarch64RegisterContext::default();
+        (ctx.n, ctx.z, ctx.c, ctx.vf) = (1, 0, c, 1);
+        let out = run(&[0xd500_401f, 0xd65f_03c0], ctx);
+        assert_eq!((out.n, out.z, out.c, out.vf), (1, 0, c ^ 1, 1));
+    }
+}
+
+#[test]
+fn unscaled_integer_memory_operands_use_signed_byte_offsets() {
+    let mut bytes = [0u8; 12];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x1122_3344_5566_7788;
+    ctx.x[1] = bytes.as_mut_ptr() as u64 + 2;
+    let out = run(&[0xf81f_f020, 0xf85f_f022, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[2], ctx.x[0]);
+    assert_eq!(&bytes[1..9], &ctx.x[0].to_le_bytes());
+    assert_eq!(out.x[1], ctx.x[1]);
+}
+
+#[test]
+fn non_temporal_pairs_keep_the_scaled_displacement_and_order() {
+    let mut words = [0u64; 4];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 17;
+    ctx.x[3] = 29;
+    ctx.x[2] = words.as_mut_ptr() as u64;
+    let out = run(&[0xa801_0c41, 0xa841_1444, 0xd65f_03c0], ctx);
+    assert_eq!(words, [0, 0, 17, 29]);
+    assert_eq!((out.x[4], out.x[5], out.x[2]), (17, 29, ctx.x[2]));
+}
+
+#[test]
+fn narrow_unsigned_loads_use_memory_width_and_zero_extend() {
+    let bytes = [0x01u8, 0xfe, 0, 0];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = u64::MAX;
+    ctx.x[1] = bytes.as_ptr() as u64;
+    let out = run(&[0x3940_0420, 0x7840_2422, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[2], out.x[1]), (254, 0xfe01, ctx.x[1] + 2));
+}
+
+#[test]
+fn narrow_stores_leave_adjacent_bytes_intact() {
+    let mut bytes = [0x81u8; 5];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = 0x1234_56ab;
+    ctx.x[2] = 0xaabb_ccdd;
+    ctx.x[1] = bytes.as_mut_ptr() as u64 + 1;
+    let out = run(&[0x7800_2422, 0x3900_0020, 0xd65f_03c0], ctx);
+    assert_eq!(bytes, [0x81, 0xdd, 0xcc, 0xab, 0x81]);
+    assert_eq!(out.x[1], ctx.x[1] + 2);
+}
+
+#[test]
+fn signed_byte_halfword_and_word_loads_respect_x_and_w_destinations() {
+    let bytes = [0x01u8, 0xfe, 0xff, 0x80];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = bytes.as_ptr() as u64;
+    let out = run(&[0x3980_0420, 0x78c0_0422, 0xb980_0023, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], (-2i64) as u64);
+    assert_eq!(out.x[2], 0xffff_fe01);
+    assert_eq!(out.x[3], 0xffff_ffff_80ff_fe01);
+}
+
+#[test]
+fn signed_word_pairs_use_adjacent_words_and_sign_extend_both() {
+    let words = [-9i32, i32::MIN, 19, 23];
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = words.as_ptr() as u64;
+    let out = run(&[0x6940_0820, 0xd65f_03c0], ctx);
+    assert_eq!(
+        (out.x[0], out.x[2]),
+        ((-9i64) as u64, i32::MIN as i64 as u64)
+    );
+}
+
+#[test]
+fn prefetch_hints_have_no_guest_register_or_flag_effect() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0;
+    ctx.c = 1;
+    let out = run(&[0xf980_0020, 0xf890_0020, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[1], out.c), (0, 1));
+}
+
+#[test]
+fn privileged_calls_and_debug_state_changes_terminate_guest_blocks() {
+    use microlift::arch::{ControlFlowKind, aarch64::decode::control_flow};
+    for word in [
+        0xd400_0022u32,
+        0xd400_0023,
+        0xd4a0_0021,
+        0xd4a0_0022,
+        0xd4a0_0023,
+    ] {
+        let inst = decode_one(&word.to_le_bytes(), 0x1000).unwrap();
+        assert!(inst.valid);
+        assert_eq!(control_flow(&inst).kind, ControlFlowKind::Invalid);
+    }
+}
+
+#[test]
+fn cls_excludes_the_sign_bit_and_uses_the_requested_width() {
+    for (input, w, x) in [(0, 31, 63), (u64::MAX, 31, 63), (0x8000_0000, 0, 31)] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = input;
+        let out = run(&[0x5ac0_1420, 0xdac0_1422, 0xd65f_03c0], ctx);
+        assert_eq!((out.x[0], out.x[2]), (w, x));
+    }
+}
+
+#[test]
+fn rev16_and_rev32_preserve_the_order_of_reversal_groups() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0x0123_4567_89ab_cdef;
+    let out = run(&[0xdac0_0420, 0xdac0_0822, 0x5ac0_0423, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], 0x2301_6745_ab89_efcd);
+    assert_eq!(out.x[2], 0x6745_2301_efcd_ab89);
+    assert_eq!(out.x[3], 0xab89_efcd);
+}
+
+#[test]
+fn extr_uses_both_inputs_at_the_encoded_register_width() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 3;
+    ctx.x[2] = 0xabcd_0000_8000_0018;
+    let out = run(&[0x93c2_0c20, 0x1382_7c23, 0x93c2_0024, 0xd65f_03c0], ctx);
+    assert_eq!(out.x[0], (3u64 << 61) | (ctx.x[2] >> 3));
+    assert_eq!(out.x[3], 7);
+    assert_eq!(out.x[4], ctx.x[2]);
+}
+
+#[test]
+fn high_multiplication_distinguishes_signed_from_unsigned_products() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = u64::MAX - 1;
+    ctx.x[2] = 3;
+    let out = run(&[0x9b42_7c20, 0x9bc2_7c23, 0xd65f_03c0], ctx);
+    assert_eq!((out.x[0], out.x[3]), (u64::MAX, 2));
+}
+
+#[test]
+fn long_multiply_uses_w_sources_and_x_accumulator_for_every_sign() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0x1234_5678_ffff_fffe;
+    ctx.x[2] = 3;
+    ctx.x[3] = 10;
+    let out = run(
+        &[
+            0x9b22_0c20,
+            0x9ba2_0c24,
+            0x9b22_8c25,
+            0x9ba2_8c26,
+            0xd65f_03c0,
+        ],
+        ctx,
+    );
+    assert_eq!((out.x[0], out.x[5]), (4, 16));
+    let product = u64::from(u32::MAX - 1) * 3;
+    assert_eq!(
+        (out.x[4], out.x[6]),
+        (10 + product, 10u64.wrapping_sub(product))
+    );
+}
+
+#[test]
+fn carry_arithmetic_handles_wrapped_equal_results_and_overflow() {
+    for (word, a, b, carry, result, flags) in [
+        (0xba02_0020, 0, u64::MAX, 1, 0, (0, 1, 1, 0)),
+        (0xba02_0020, i64::MAX as u64, 0, 1, 1 << 63, (1, 0, 0, 1)),
+        (0xfa02_0020, 4, 5, 0, u64::MAX - 1, (1, 0, 0, 0)),
+        (0x7a02_0020, 0x8000_0000, 1, 1, 0x7fff_ffff, (0, 0, 1, 1)),
+        (0x9a02_0020, 9, 3, 1, 13, (1, 1, 1, 1)),
+        (0xda02_0020, 9, 3, 0, 5, (1, 1, 0, 1)),
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = a;
+        ctx.x[2] = b;
+        (ctx.n, ctx.z, ctx.c, ctx.vf) = (1, 1, carry, 1);
+        let out = run(&[word, 0xd65f_03c0], ctx);
+        assert_eq!(out.x[0], result);
+        assert_eq!((out.n, out.z, out.c, out.vf), flags);
+    }
+}
+
+#[test]
+fn conditional_compares_use_the_original_condition_and_fallback_nibble() {
+    for (word, z, a, b, flags) in [
+        (0xfa42_0025, 0, 1, 0, (0, 1, 0, 1)), // literal #5
+        (0xfa42_0025, 1, 1, 1, (0, 1, 1, 0)),
+        (0xba42_0825, 1, i64::MAX as u64, 0, (1, 0, 0, 1)), // x1 + immediate 2
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        (ctx.z, ctx.x[1], ctx.x[2]) = (z, a, b);
+        let out = run(&[word, 0xd65f_03c0], ctx);
+        assert_eq!((out.n, out.z, out.c, out.vf), flags);
+    }
+}
+
+#[test]
+fn bitfield_moves_extract_sign_extend_and_preserve_unselected_destination_bits() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 0x8000_00da;
+    ctx.x[0] = 0x1234;
+    let out = run(
+        &[
+            0xb37c_0c20,
+            0xd344_1c22,
+            0x1304_1c23,
+            0x9340_7c24,
+            0x937c_0c25,
+            0xd65f_03c0,
+        ],
+        ctx,
+    );
+    assert_eq!(out.x[0], 0x12a4); // insert low four source bits at bit 4
+    assert_eq!(out.x[2], 13);
+    assert_eq!(out.x[3], 0xffff_fffd); // W write zeroes the high half
+    assert_eq!(out.x[4], 0xffff_ffff_8000_00da);
+    assert_eq!(out.x[5], (-96i64) as u64); // sign-extended low nibble shifted left 4
+}
+
+#[test]
+fn rmif_rotates_across_bit_zero_and_preserves_unmasked_flags() {
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[1] = 1u64 << 63;
+    (ctx.n, ctx.z, ctx.c, ctx.vf) = (1, 1, 0, 1);
+    // Rotate right 62: input bit 63 supplies C; mask 0b1010 also clears N.
+    let out = run(&[0xba1f_042a, 0xd65f_03c0], ctx);
+    assert_eq!((out.n, out.z, out.c, out.vf), (0, 1, 1, 1));
+}
+
+#[test]
+fn setf_uses_the_bit_above_the_narrow_result_for_overflow() {
+    for (word, value, n, z, v) in [
+        (0x3a00_082d, 0x100, 0, 1, 1),
+        (0x3a00_082d, 0x180, 1, 0, 0),
+        (0x3a00_482d, 0x8000, 1, 0, 1),
+        (0x3a00_482d, 0x20_0000, 0, 1, 0),
+    ] {
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[1] = value;
+        ctx.c = 1;
+        let out = run(&[word, 0xd65f_03c0], ctx);
+        assert_eq!((out.n, out.z, out.c, out.vf), (n, z, 1, v));
     }
 }
