@@ -431,15 +431,12 @@ fn test_register_value_set_join_merges_registers() {
 }
 
 #[test]
-fn test_register_value_set_join_preserves_unmodified_register() {
+fn test_register_value_set_join_drops_one_sided_register() {
     let mut a = RegisterValueSet::new();
     a.set(Register::RCX, ValueSet::Constant(99));
-    // b doesn't touch RCX
     let b = RegisterValueSet::new();
-    let joined = a.join(&b);
-    // RCX in a is Constant(99); b contributes Top -> join = Top.
-    // a has no entry from b, so only a's entries survive unchanged.
-    assert_eq!(joined.get(Register::RCX), ValueSet::Constant(99));
+    assert_eq!(a.join(&b).get(Register::RCX), ValueSet::Top);
+    assert_eq!(b.join(&a).get(Register::RCX), ValueSet::Top);
 }
 
 // ── Analyzer: basic dataflow ──────────────────────────────────────────────────
@@ -625,6 +622,21 @@ fn test_lea_with_no_base_register_is_top() {
 }
 
 // ── Analyzer: control flow ────────────────────────────────────────────────────
+
+#[test]
+fn test_conditional_assignment_leaves_jump_target_unknown() {
+    let bytes = [
+        0x74, 0x03, // je set_eax
+        0x90, // nop
+        0xEB, 0x05, // jmp join
+        0xB8, 42, 0, 0, 0, // set_eax: mov eax, 42
+        0xFF, 0xE0, // join: jmp rax
+    ];
+    let insts = decode_at(&bytes, 0x1000);
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&insts);
+    assert_eq!(vsa.indirect_targets(insts.last().unwrap()), None);
+}
 
 #[test]
 fn test_conditional_branch_propagates_to_both_successors() {
@@ -1129,4 +1141,95 @@ fn test_merge_widens_value_across_join_point() {
         }
         None => panic!("expected both targets to be resolved, got None"),
     }
+}
+
+#[test]
+fn interval_arithmetic_handles_signed_wrap() {
+    use ValueSet::{Constant, Interval, Top};
+    let high = Interval {
+        min: i64::MAX - 1,
+        max: i64::MAX,
+    };
+    assert_eq!(high.abstract_add(&Constant(1)), Top);
+    assert_eq!(Constant(-2).abstract_sub(&high), Top);
+    assert_eq!(
+        high.abstract_add(&Constant(2)),
+        Interval {
+            min: i64::MIN,
+            max: i64::MIN + 1
+        }
+    );
+    let all = Interval {
+        min: i64::MIN,
+        max: i64::MAX,
+    };
+    assert_eq!(all.abstract_add(&all), Top);
+}
+
+#[test]
+fn data_after_an_invalid_instruction_is_unreachable() {
+    // 0x60 is an invalid opcode in long mode.
+    let instructions = decode_at(&[0x60, 0xb8, 42, 0, 0, 0, 0xff, 0xe0], 0x1000);
+    assert!(instructions[0].is_invalid());
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&instructions);
+    assert!(instructions.len() > 1);
+    assert!(!vsa.value_sets.contains_key(&instructions[1].ip()));
+}
+
+#[test]
+fn a_writable_subrange_overrides_an_immutable_jump_slot_in_either_order() {
+    use microlift::context::MemorySegment;
+    let slot = MemorySegment::new(0x2000, 42u64.to_le_bytes().to_vec(), false);
+    let instructions = decode_at(&[0xff, 0x25, 0xfa, 0x0f, 0, 0], 0x1000);
+    for (at, expected) in [
+        (0x1fff, Some(vec![42])),
+        (0x2000, None),
+        (0x2007, None),
+        (0x2008, Some(vec![42])),
+    ] {
+        let writable = MemorySegment::new(at, vec![0], true);
+        for segments in [
+            vec![slot.clone(), writable.clone()],
+            vec![writable.clone(), slot.clone()],
+        ] {
+            let mut vsa = ValueSetAnalyzer::with_segments(segments);
+            vsa.analyze(&instructions);
+            assert_eq!(vsa.indirect_targets(&instructions[0]), expected);
+        }
+    }
+}
+
+#[test]
+fn a_relocation_inside_a_wider_load_invalidates_its_value() {
+    use microlift::context::MemorySegment;
+    let instructions = decode_at(&[0xff, 0x25, 0xfa, 0x0f, 0, 0], 0x1000); // jmp [0x2000]
+    let mut vsa = ValueSetAnalyzer::with_segments(vec![MemorySegment::new(
+        0x2000,
+        42u64.to_le_bytes().to_vec(),
+        false,
+    )])
+    .with_relocation_addresses([0x2004].into_iter().collect());
+    vsa.analyze(&instructions);
+    assert_eq!(vsa.indirect_targets(&instructions[0]), None);
+}
+
+#[test]
+fn additional_reanalysis_replaces_register_facts() {
+    let mut vsa = ValueSetAnalyzer::new();
+    for value in [1, 2] {
+        let instructions = decode_at(&[0xb8, value, 0, 0, 0, 0xff, 0xe0], 0x1000);
+        vsa.analyze(&instructions);
+        assert_eq!(
+            vsa.indirect_jump_targets(&instructions[1]),
+            Some(vec![u64::from(value)])
+        );
+    }
+}
+
+#[test]
+fn additional_external_successors_have_no_instruction_state() {
+    let mut vsa = ValueSetAnalyzer::new();
+    vsa.analyze(&decode_at(&[0xeb, 0x10], 0x1000));
+    assert!(!vsa.value_sets.contains_key(&0x1012));
 }

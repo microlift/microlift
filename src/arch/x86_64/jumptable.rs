@@ -294,7 +294,7 @@ fn read_targets(
         let addr = access
             .table
             .checked_add(i.checked_mul(access.entry_size as u64)?)?;
-        let raw = match read_ro(segments, addr, access.entry_size) {
+        let raw = match MemorySegment::read_immutable(segments, addr, access.entry_size) {
             Some(raw) => raw,
             // Bound runs off the segments: the match was wrong; do not guess.
             None if bound.is_some() => return None,
@@ -317,14 +317,6 @@ fn read_targets(
     }
 
     (!targets.is_empty()).then_some((targets, entries))
-}
-
-/// Reads `size` bytes from non-writable segments only (same rule as [`crate::vsa`]).
-fn read_ro(segments: &[MemorySegment], addr: u64, size: u8) -> Option<u64> {
-    segments
-        .iter()
-        .filter(|seg| !seg.writable)
-        .find_map(|seg| seg.read(addr, size as usize))
 }
 
 fn sign_extend(raw: u64, size: u8) -> i64 {

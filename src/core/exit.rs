@@ -245,7 +245,23 @@ impl MemorySegment {
     }
 
     pub fn contains(&self, addr: u64) -> bool {
-        addr.checked_sub(self.address).is_some_and(|offset| offset < self.data.len() as u64)
+        addr.checked_sub(self.address)
+            .is_some_and(|offset| offset < self.data.len() as u64)
+    }
+
+    /// Reads a constant only when no writable segment overlaps any byte of the operand.
+    pub(crate) fn read_immutable(segments: &[Self], addr: u64, size: u8) -> Option<u64> {
+        let last = addr.checked_add(u64::from(size.checked_sub(1)?))?;
+        if segments.iter().any(|s| {
+            s.writable
+                && !s.data.is_empty()
+                && (s.contains(addr) || (addr..=last).contains(&s.address))
+        }) {
+            return None;
+        }
+        segments
+            .iter()
+            .find_map(|s| s.read(addr, usize::from(size)))
     }
 
     pub fn read(&self, addr: u64, size: usize) -> Option<u64> {
