@@ -86,6 +86,20 @@ fn test_imul_one_operand() {
 }
 
 #[test]
+fn test_imul_one_operand_8_bit() {
+    for (al, ax, overflow) in [(0xfd, 0xfff4, 0), (0x40, 0x0100, 1)] {
+        let initial = RegisterContext {
+            rax: 0xabcd_0000 | al,
+            rcx: 4,
+            ..Default::default()
+        };
+        let ctx = run_test(&[0xf6, 0xe9, 0xc3], initial); // imul cl; ret
+        assert_eq!(ctx.rax, 0xabcd_0000 | ax);
+        assert_eq!((ctx.cf, ctx.of), (overflow, overflow));
+    }
+}
+
+#[test]
 fn test_imul_one_operand_overflow() {
     #[rustfmt::skip]
     let bytes = [
@@ -474,6 +488,27 @@ fn test_shrd_simple() {
     assert_eq!(ctx.rax, 1);
 }
 
+
+#[test]
+fn test_double_shift_word_by_width() {
+    let initial = RegisterContext {
+        rax: 0xabcd_f0f0,
+        rdx: 0x1234,
+        rcx: 48, // masked count = 16
+        ..Default::default()
+    };
+    let cases: &[(&[u8], u8)] = &[
+        (&[0x66, 0x0f, 0xa4, 0xd0, 16, 0xc3], 0), // shld ax, dx, 16
+        (&[0x66, 0x0f, 0xa5, 0xd0, 0xc3], 0),     // shld ax, dx, cl
+        (&[0x66, 0x0f, 0xac, 0xd0, 16, 0xc3], 1), // shrd ax, dx, 16
+        (&[0x66, 0x0f, 0xad, 0xd0, 0xc3], 1),     // shrd ax, dx, cl
+    ];
+    for &(bytes, carry) in cases {
+        let ctx = run_test(bytes, initial);
+        assert_eq!(ctx.rax, 0xabcd_1234);
+        assert_eq!(ctx.cf, carry);
+    }
+}
 
 #[test]
 fn test_bt_immediate() {

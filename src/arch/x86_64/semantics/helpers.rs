@@ -464,16 +464,41 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         _op_index: u32,
     ) -> crate::Result<Value> {
+        let offset = self.effective_address(instruction)?;
+        Ok(self.add_segment_base(offset, instruction.memory_segment()))
+    }
+
+    pub(super) fn add_segment_base(&mut self, offset: Value, segment: Register) -> Value {
+        let base = match segment {
+            Register::FS => self.get_fs_base(),
+            Register::GS => self.get_gs_base(),
+            _ => return offset,
+        };
+        self.builder.ins().iadd(base, offset)
+    }
+
+    /// The effective offset, before adding a segment base.
+    pub(super) fn effective_address(&mut self, instruction: &Instruction) -> crate::Result<Value> {
+        self.effective_address_with_offset(instruction, None)
+    }
+
+    pub(super) fn effective_address_with_offset(
+        &mut self,
+        instruction: &Instruction,
+        extra: Option<Value>,
+    ) -> crate::Result<Value> {
         let base_reg = instruction.memory_base();
         let index_reg = instruction.memory_index();
         let scale = instruction.memory_index_scale();
         let disp = instruction.memory_displacement64();
-        let segment = instruction.memory_segment();
 
         // A `0x67` prefix gives 32-bit base/index: compute in I64 and truncate the sum to 32 bits.
         let addr32 =
             (base_reg != Register::None && base_reg != Register::RIP && base_reg.size() == 4)
-                || (index_reg != Register::None && index_reg.size() == 4);
+                || (index_reg != Register::None && index_reg.size() == 4)
+                || (base_reg == Register::None
+                    && index_reg == Register::None
+                    && instruction.memory_displ_size() == 4);
         let widen64 = |lifter: &mut Self, v: Value| {
             if lifter.builder.func.dfg.value_type(v) == types::I64 {
                 v
@@ -482,8 +507,9 @@ impl<'a> Lifter<'a> {
             }
         };
 
-        let mut ptr = if base_reg == Register::RIP {
-            // RIP-relative: iced's `disp` is the absolute lift-time VA; materialize per `AddressMode`.
+        let ip_relative = instruction.is_ip_rel_memory_operand();
+        let mut ptr = if ip_relative {
+            // iced resolves RIP- and EIP-relative displacements to a lift-time address.
             self.runtime_addr(disp)
         } else if base_reg != Register::None {
             let v = self.get_reg_val(base_reg)?;
@@ -503,27 +529,18 @@ impl<'a> Lifter<'a> {
             ptr = self.builder.ins().iadd(ptr, scaled_index);
         }
 
-        // Add the displacement only if not RIP-relative (already in `ptr`).
-        if base_reg != Register::RIP && disp != 0 {
+        // An IP-relative displacement is already included in `ptr`.
+        if !ip_relative && disp != 0 {
             ptr = self.builder.ins().iadd_imm_s(ptr, disp as i64);
+        }
+
+        if let Some(extra) = extra {
+            ptr = self.builder.ins().iadd(ptr, extra);
         }
 
         // 32-bit addressing truncates the effective address before any segment base.
         if addr32 {
             ptr = self.builder.ins().band_imm_u(ptr, 0xFFFF_FFFF);
-        }
-
-        // Only FS and GS carry non-zero bases in long mode.
-        match segment {
-            Register::FS => {
-                let fs_base = self.get_fs_base();
-                ptr = self.builder.ins().iadd(fs_base, ptr);
-            }
-            Register::GS => {
-                let gs_base = self.get_gs_base();
-                ptr = self.builder.ins().iadd(gs_base, ptr);
-            }
-            _ => {}
         }
 
         Ok(ptr)

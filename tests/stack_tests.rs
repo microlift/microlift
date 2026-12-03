@@ -120,3 +120,29 @@ fn test_stack_data_integrity() {
     assert_eq!(ctx.rbx, 2);
     assert_eq!(ctx.rcx, 1);
 }
+
+#[test]
+fn word_pushf_popf_use_two_byte_stack_slots() {
+    let ctx = RegisterContext {
+        cf: 1,
+        zf: 1,
+        ..Default::default()
+    };
+    let ctx = run_stack_test(
+        &[
+            0x48, 0x89, 0xe1, // mov rcx, rsp
+            0x66, 0x9c, // pushfw
+            0x48, 0x89, 0xe2, // mov rdx, rsp
+            0x66, 0x58, // pop ax
+            0x66, 0x68, 0x12, 0x08, // pushw 0x812
+            0x66, 0x9d, // popfw
+            0x49, 0x89, 0xe0, // mov r8, rsp
+            0xc3,
+        ],
+        ctx,
+    );
+    assert_eq!(ctx.rcx - ctx.rdx, 2);
+    assert_eq!(ctx.r8, ctx.rcx);
+    assert_eq!(ctx.rax & 0x43, 0x43);
+    assert_eq!((ctx.cf, ctx.zf, ctx.af(), ctx.of), (0, 0, true, 1));
+}

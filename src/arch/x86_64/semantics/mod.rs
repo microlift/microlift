@@ -133,6 +133,7 @@ fn is_pcmpstr(mnemonic: Mnemonic) -> bool {
 fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
     let semantics: Semantics<'a> = match instruction.mnemonic() {
         // Memory / Data Movement
+        Mnemonic::Mov if is_system_register_move(instruction) => return None,
         Mnemonic::Mov => |this, i| this.handle_mov(i),
         Mnemonic::Movzx => |this, i| this.handle_movzx(i),
         Mnemonic::Movsx => |this, i| this.handle_movsx(i),
@@ -140,8 +141,8 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Lea => |this, i| this.handle_lea(i),
         Mnemonic::Push => |this, i| this.handle_push(i),
         Mnemonic::Pop => |this, i| this.handle_pop(i),
-        Mnemonic::Pushfq => |this, i| this.handle_pushfq(i),
-        Mnemonic::Popfq => |this, i| this.handle_popfq(i),
+        Mnemonic::Pushf | Mnemonic::Pushfq => |this, i| this.handle_pushf(i),
+        Mnemonic::Popf | Mnemonic::Popfq => |this, i| this.handle_popf(i),
         Mnemonic::Lahf => |this, i| this.handle_lahf(i),
         Mnemonic::Sahf => |this, i| this.handle_sahf(i),
         Mnemonic::Leave => |this, i| this.handle_leave(i),
@@ -637,7 +638,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Movsd => |this, i| {
             if matches!(
                 i.op0_kind(),
-                OpKind::MemoryESDI | OpKind::MemoryESRDI
+                OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI
             ) {
                 this.handle_movsd_mem(i)
             } else {
@@ -715,6 +716,9 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Bswap => |this, i| this.handle_bswap(i),
 
         // Unconditional Control Flow
+        // Far memory transfers also load CS and cannot use the near control-flow handlers.
+        Mnemonic::Jmp if instruction.is_jmp_far_indirect() => return None,
+        Mnemonic::Call if instruction.is_call_far_indirect() => return None,
         Mnemonic::Jmp => |this, i| this.handle_jmp(i),
         Mnemonic::Call => |this, i| this.handle_call(i),
         Mnemonic::Ret => |this, i| this.handle_ret(i),
@@ -740,7 +744,8 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Jno => |this, i| this.handle_jcc(i, Cond::No),
         Mnemonic::Jp => |this, i| this.handle_jcc(i, Cond::P),
         Mnemonic::Jnp => |this, i| this.handle_jcc(i, Cond::Np),
-        Mnemonic::Jrcxz => |this, i| this.handle_jrcxz(i),
+        Mnemonic::Jecxz => |this, i| this.branch_if_counter_zero(i, Register::ECX),
+        Mnemonic::Jrcxz => |this, i| this.branch_if_counter_zero(i, Register::RCX),
 
         // SETcc - set byte on condition
         Mnemonic::Sete => |this, i| this.handle_setcc(i, Cond::E),
@@ -779,7 +784,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Cmovnp => |this, i| this.handle_cmovcc(i, Cond::Np),
 
         // Traps / faults
-        Mnemonic::Ud2 => |this, i| this.handle_ud2(i),
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => |this, i| this.handle_undefined(i),
         Mnemonic::Int3 => |this, i| this.handle_int3(i),
         Mnemonic::Int => |this, i| this.handle_int(i),
         Mnemonic::Int1 => |this, i| this.handle_int1(i),
@@ -880,6 +885,12 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         _ => return None,
     };
     Some(semantics)
+}
+
+pub(super) fn is_system_register_move(instruction: &Instruction) -> bool {
+    instruction.mnemonic() == Mnemonic::Mov
+        && [instruction.op0_register(), instruction.op1_register()]
+            .iter().any(|reg| reg.is_cr() || reg.is_dr())
 }
 
 /// True when any operand names an MMX register (`MM0..MM7`).

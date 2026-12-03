@@ -4,6 +4,20 @@
 use microlift::testkit::prelude::*;
 
 #[test]
+fn lea_ignores_fs_and_gs_bases() {
+    for segment in [0x64, 0x65] {
+        let bytes = [segment, 0x48, 0x8D, 0x50, 8, 0xC3]; // lea rdx, [rax + 8]
+        let ctx = RegisterContext {
+            rax: 0x1000,
+            fs_base: 0x10000,
+            gs_base: 0x20000,
+            ..RegisterContext::default()
+        };
+        assert_eq!(run_test(&bytes, ctx).rdx, 0x1008);
+    }
+}
+
+#[test]
 fn test_fs_segment_read_via_reg() {
     // mov rax, qword ptr fs:[rcx]  ; 64 48 8B 01
     // ret                           ; C3
@@ -217,4 +231,40 @@ fn test_fs_gs_independent() {
     let ctx = run_test(&bytes, ctx);
     assert_eq!(ctx.rax, 0x1111_1111_1111_1111, "rax must hold fs_base");
     assert_eq!(ctx.rcx, 0x2222_2222_2222_2222, "rcx must hold gs_base");
+}
+
+#[test]
+fn read_segment_base_dword_zero_extends_the_result() {
+    let ctx = RegisterContext {
+        fs_base: 0x1234_aaaa_5555,
+        gs_base: 0x4567_bbbb_7777,
+        rax: u64::MAX,
+        rcx: u64::MAX,
+        ..Default::default()
+    };
+    let bytes = [
+        0xf3, 0x0f, 0xae, 0xc0, // rdfsbase eax
+        0xf3, 0x0f, 0xae, 0xc9, // rdgsbase ecx
+        0xc3,
+    ];
+    let ctx = run_test(&bytes, ctx);
+    assert_eq!((ctx.rax, ctx.rcx), (0xaaaa_5555, 0xbbbb_7777));
+}
+
+#[test]
+fn write_segment_base_dword_clears_the_high_base() {
+    let ctx = RegisterContext {
+        rax: 0x1234_aaaa_5555,
+        rcx: 0x4567_bbbb_7777,
+        fs_base: u64::MAX,
+        gs_base: u64::MAX,
+        ..Default::default()
+    };
+    let bytes = [
+        0xf3, 0x0f, 0xae, 0xd0, // wrfsbase eax
+        0xf3, 0x0f, 0xae, 0xd9, // wrgsbase ecx
+        0xc3,
+    ];
+    let ctx = run_test(&bytes, ctx);
+    assert_eq!((ctx.fs_base, ctx.gs_base), (0xaaaa_5555, 0xbbbb_7777));
 }

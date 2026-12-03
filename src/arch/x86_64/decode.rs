@@ -38,6 +38,7 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
     }
 
     match instruction.mnemonic() {
+        Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 => ControlFlow::invalid(),
         Mnemonic::Jmp => {
             // Only near-branch jumps have a static target; indirect ones would report a bogus 0.
             if matches!(
@@ -65,10 +66,13 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
         | Mnemonic::Jno
         | Mnemonic::Jp
         | Mnemonic::Jnp
+        | Mnemonic::Jecxz
         | Mnemonic::Jrcxz
         | Mnemonic::Loop
         | Mnemonic::Loope
         | Mnemonic::Loopne => ControlFlow::cond_branch(instruction.near_branch_target()),
+        Mnemonic::Xbegin => ControlFlow::cond_branch(instruction.near_branch_target()),
+        Mnemonic::Xabort => ControlFlow::indirect_branch(),
         Mnemonic::Call => {
             // Only direct calls have a static target.
             if matches!(
@@ -80,7 +84,11 @@ pub fn control_flow(instruction: &Instruction) -> ControlFlow {
                 ControlFlow::call(None)
             }
         }
+        // A host-interpreted system entry may transfer control before the next instruction.
+        _ if instruction.flow_control() == iced_x86::FlowControl::Call
+            && instruction.mnemonic() != Mnemonic::Syscall => ControlFlow::call(None),
         Mnemonic::Ret | Mnemonic::Retf => ControlFlow::ret(),
+        _ if instruction.flow_control() == iced_x86::FlowControl::Return => ControlFlow::ret(),
         _ => ControlFlow::fallthrough(),
     }
 }
@@ -153,12 +161,18 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
         }
     }
 
+    // iced has already folded the instruction pointer into its reported displacement.
+    if i.is_ip_rel_memory_operand() && (i.mnemonic() == Mnemonic::Lea || !info.used_memory().is_empty()) {
+        let pc = if i.memory_base() == Register::EIP { "eip" } else { "rip" };
+        push_unique(&mut reads, pc);
+    }
+
     // Status flags are folded in as pseudo-registers (`cf`, `zf`, ...).
     for (bit, name) in RFLAG_NAMES {
         if i.rflags_read() & bit != 0 {
             push_unique(&mut reads, name);
         }
-        if (i.rflags_written() | i.rflags_cleared() | i.rflags_set()) & bit != 0 {
+        if i.rflags_modified() & bit != 0 {
             push_unique(&mut writes, name);
         }
     }
@@ -166,6 +180,11 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
     let mut reads_memory = false;
     let mut writes_memory = false;
     for mem in info.used_memory() {
+        match mem.segment() {
+            Register::FS => push_unique(&mut reads, "fs_base"),
+            Register::GS => push_unique(&mut reads, "gs_base"),
+            _ => {}
+        }
         match mem.access() {
             OpAccess::Read | OpAccess::CondRead => reads_memory = true,
             OpAccess::Write | OpAccess::CondWrite => writes_memory = true,
@@ -175,6 +194,14 @@ pub fn instruction_effects(i: &Instruction) -> InstructionEffects {
             }
             OpAccess::None | OpAccess::NoMemAccess => {}
         }
+    }
+
+    match i.mnemonic() {
+        Mnemonic::Rdfsbase => push_unique(&mut reads, "fs_base"),
+        Mnemonic::Rdgsbase => push_unique(&mut reads, "gs_base"),
+        Mnemonic::Wrfsbase => push_unique(&mut writes, "fs_base"),
+        Mnemonic::Wrgsbase => push_unique(&mut writes, "gs_base"),
+        _ => {}
     }
 
     InstructionEffects {
@@ -192,7 +219,7 @@ fn push_unique(v: &mut Vec<String>, name: &str) {
 }
 
 /// Status-flag bit -> lower-case name, for [`InstructionEffects`].
-const RFLAG_NAMES: [(u32, &str); 8] = [
+const RFLAG_NAMES: [(u32, &str); 14] = [
     (RflagsBits::CF, "cf"),
     (RflagsBits::PF, "pf"),
     (RflagsBits::AF, "af"),
@@ -201,4 +228,10 @@ const RFLAG_NAMES: [(u32, &str); 8] = [
     (RflagsBits::OF, "of"),
     (RflagsBits::DF, "df"),
     (RflagsBits::IF, "if"),
+    (RflagsBits::AC, "ac"),
+    (RflagsBits::UIF, "uif"),
+    (RflagsBits::C0, "c0"),
+    (RflagsBits::C1, "c1"),
+    (RflagsBits::C2, "c2"),
+    (RflagsBits::C3, "c3"),
 ];

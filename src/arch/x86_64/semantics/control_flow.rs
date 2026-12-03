@@ -61,7 +61,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// `RETF`/`RETFQ` - far return: pops offset then CS, each an operand-size slot (2 for `RETFW`, 4 for `RETFD`, 8 for `RETFQ`).
-    /// The selector is discarded (flat address space); the rest is identical to a near `RET`.
+    /// The selector is published to the guest context in the flat address-space model.
     pub(super) fn handle_retf(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let operand_size = match instruction.code() {
             Code::Retfw | Code::Retfw_imm16 => 2,
@@ -72,7 +72,7 @@ impl<'a> Lifter<'a> {
         self.emit_return(instruction, operand_size, true)
     }
 
-    /// Shared `RET`/`RETF` emitter: `slot_size` is the popped slot width, `pop_cs` adds a discarded selector slot; `imm16` forms release argument bytes.
+    /// Shared `RET`/`RETF` emitter: `slot_size` is the popped slot width, `pop_cs` consumes a selector slot; `imm16` forms release argument bytes.
     fn emit_return(
         &mut self,
         instruction: &Instruction,
@@ -98,6 +98,12 @@ impl<'a> Lifter<'a> {
             self.builder.ins().uextend(types::I64, popped)
         };
 
+        if pop_cs {
+            let cs = self.builder.ins().load(types::I16, self.guest_flags, rsp, slot_size as i32);
+            let ctx = self.builder.use_var(self.state.context_ptr);
+            let offset = crate::arch::x86_64::regs::RegisterState::get_segment_offset(Register::CS)?;
+            self.ctx_store(cs, ctx, offset);
+        }
         let popped_bytes = if pop_cs { slot_size * 2 } else { slot_size };
         let mut new_rsp = self.builder.ins().iadd_imm_s(rsp, popped_bytes);
         if imm > 0 {
@@ -584,13 +590,12 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// JRCXZ / JECXZ / JCXZ - branch if CX/ECX/RCX == 0
-    pub(super) fn handle_jrcxz(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let counter = match instruction.code() {
-            Code::Jcxz_rel8_16 => self.get_reg_val(Register::CX)?,
-            Code::Jecxz_rel8_32 => self.get_reg_val(Register::ECX)?,
-            _ => self.get_reg_val(Register::RCX)?,
-        };
+    pub(super) fn branch_if_counter_zero(
+        &mut self,
+        instruction: &Instruction,
+        reg: Register,
+    ) -> crate::Result<()> {
+        let counter = self.get_reg_val(reg)?;
         let cond = self.builder.ins().icmp_imm_s(IntCC::Equal, counter, 0);
         self.handle_conditional_branch(instruction, cond)
     }

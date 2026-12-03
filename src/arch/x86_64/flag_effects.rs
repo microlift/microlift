@@ -34,6 +34,7 @@ pub fn flag_effects(i: &Instruction) -> Option<FlagEffects> {
         || i.has_rep_prefix()
         || i.has_repne_prefix()
         || uses_mmx_register(i)
+        || super::semantics::is_system_register_move(i)
         || i.is_invalid()
     {
         return None;
@@ -233,6 +234,7 @@ fn is_flag_free(m: Mnemonic) -> bool {
             | Mnemonic::Hsubpd
             | Mnemonic::Hsubps
             | Mnemonic::Insertps
+            | Mnemonic::Jecxz
             | Mnemonic::Jrcxz
             | Mnemonic::Lddqu
             | Mnemonic::Ldmxcsr
@@ -444,7 +446,7 @@ fn is_flag_free(m: Mnemonic) -> bool {
 }
 
 /// A `Jcc`, `SETcc` or `CMOVcc`: its only flag interaction is evaluating a condition.
-/// `JRCXZ`/`LOOP*` are absent: their handlers also decrement `RCX`, so they stay conservative.
+/// Counter branches test a register. Only the `LOOP*` forms decrement it.
 fn is_condition_consumer(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(

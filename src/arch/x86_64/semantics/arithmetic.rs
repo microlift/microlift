@@ -115,8 +115,7 @@ impl<'a> Lifter<'a> {
                         self.set_reg_val(Register::AX, ax16)?;
                         // CF/OF set if AH != sign extension of AL
                         let sign_ext = self.builder.ins().sshr_imm_u(lo, 7);
-                        let sign_ext8 = self.builder.ins().ireduce(types::I8, sign_ext);
-                        let of_cf = self.builder.ins().icmp(IntCC::NotEqual, sign_ext8, hi);
+                        let of_cf = self.builder.ins().icmp(IntCC::NotEqual, sign_ext, hi);
                         self.set_flag(crate::lifter::X86Flag::Carry, of_cf)?;
                         self.set_flag(crate::lifter::X86Flag::Overflow, of_cf)?;
                         return Ok(());

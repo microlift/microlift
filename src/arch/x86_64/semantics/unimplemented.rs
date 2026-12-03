@@ -1,7 +1,7 @@
 use crate::context::ExitReason;
 use crate::lifter::Lifter;
 use cranelift::prelude::*;
-use iced_x86::Instruction;
+use iced_x86::{Instruction, Mnemonic};
 
 impl<'a> Lifter<'a> {
     /// Hand an unlifted instruction to the host interpreter inline; the PC points *at* it.
@@ -15,10 +15,15 @@ impl<'a> Lifter<'a> {
         self.emit_interpreter_callback(Some(rip_at), Some(rip_after), 1)
     }
 
-    /// `UD2`: `Ud2` VM exit with RIP at the `UD2`.
-    pub(super) fn handle_ud2(&mut self, instruction: &Instruction) -> crate::Result<()> {
+    /// Explicit undefined instructions fault at their own RIP. UD2 has a dedicated host exit.
+    pub(super) fn handle_undefined(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let rip_at = self.rip_at(instruction);
-        self.sync_to_context(Some(rip_at), ExitReason::Ud2)?;
+        let reason = if instruction.mnemonic() == Mnemonic::Ud2 {
+            ExitReason::Ud2
+        } else {
+            ExitReason::InvalidInstruction
+        };
+        self.sync_to_context(Some(rip_at), reason)?;
         self.resumes_at(instruction.next_ip());
         self.emit_host_return();
         self.block_terminated = true;
