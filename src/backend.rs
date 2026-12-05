@@ -25,7 +25,8 @@ fn object_function_name(import: &HostImport) -> String {
 fn object_data_name(import: &DataImport) -> String {
     match &import.target {
         DataTarget::Host(symbol) => symbol.name.to_string(),
-        DataTarget::GuestSlide => GUEST_SLIDE_SYMBOL.to_string(),
+        DataTarget::GuestAddress(0) => GUEST_SLIDE_SYMBOL.to_string(),
+        DataTarget::GuestAddress(va) => format!("{GUEST_SLIDE_SYMBOL}+{va:#x}"),
     }
 }
 

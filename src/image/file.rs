@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 6;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -195,7 +195,8 @@ impl Header {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedEntry {
     Host(HostSymbol),
-    GuestSlide,
+    /// The image's slide plus a lift-time guest VA.
+    GuestAddress(u64),
     /// An offset into the code: a helper or a table.
     Text(u64),
 }
@@ -511,7 +512,7 @@ impl Writer {
         }
         let entry = match target {
             GotTarget::Host(symbol) => SharedEntry::Host(symbol.clone()),
-            GotTarget::GuestSlide => SharedEntry::GuestSlide,
+            GotTarget::GuestAddress(va) => SharedEntry::GuestAddress(*va),
             GotTarget::Helper(_) | GotTarget::Table(_) => {
                 SharedEntry::Text(*self.placed.get(target).ok_or_else(|| {
                     malformed("a helper or table is referenced before it is written")
@@ -614,7 +615,10 @@ fn encode_symbol(symbol: &HostSymbol, out: &mut Vec<u8>) {
 
 fn encode_shared(entry: &SharedEntry, out: &mut Vec<u8>) {
     match entry {
-        SharedEntry::GuestSlide => out.push(0),
+        SharedEntry::GuestAddress(va) => {
+            out.push(0);
+            varint::put(out, *va);
+        }
         SharedEntry::Host(symbol) => encode_symbol(symbol, out),
         SharedEntry::Text(offset) => {
             out.push(4);
@@ -698,7 +702,7 @@ impl<'a> View<'a> {
                 }))
             };
             entries.push(match tag {
-                0 => SharedEntry::GuestSlide,
+                0 => SharedEntry::GuestAddress(r.get()?),
                 1 => {
                     let signature = r.str()?.into();
                     symbol(&mut r, HostSymbolKind::Function(signature))?

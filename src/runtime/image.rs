@@ -300,7 +300,7 @@ impl MappedImage {
         self.resolved = Vec::with_capacity(shared.len());
         for (slot, entry) in shared.iter().enumerate() {
             let value = match entry {
-                SharedEntry::GuestSlide => Some(self.slide),
+                SharedEntry::GuestAddress(va) => Some(self.slide.wrapping_add(*va)),
                 SharedEntry::Text(offset) => Some(self.text as u64 + offset),
                 SharedEntry::Host(symbol) => resolver.resolve(symbol).map(|a| a as u64),
             };

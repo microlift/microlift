@@ -196,7 +196,7 @@ fn an_image_holds_no_host_or_guest_run_time_address() {
         .iter()
         .filter_map(|t| match t {
             GotTarget::Host(host) => Some(format!("{}`{}", host.provider, host.name)),
-            GotTarget::GuestSlide => Some("slide".into()),
+            GotTarget::GuestAddress(_) => Some("slide".into()),
             _ => None,
         })
         .collect();
@@ -616,7 +616,10 @@ fn a_jit_body_stays_aligned_after_an_odd_number_of_got_slots() {
     let bytes = [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]; // lea rax,[rip]; ret
     let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config.clone()).unwrap();
     let object = jit.compiler().compile(code).unwrap();
-    assert_eq!(object.code.targets, [GotTarget::GuestSlide]);
+    assert_eq!(
+        object.code.targets,
+        [GotTarget::GuestAddress(DEFAULT_LIFT_BASE)]
+    );
     let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config).unwrap();
     let region = jit.compile(code).unwrap().region;
     assert!((region.link_target as u64).is_multiple_of(microlift::image::TEXT_ALIGN));

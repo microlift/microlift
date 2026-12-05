@@ -25,8 +25,8 @@ pub const TEXT_ALIGN: u64 = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GotTarget {
     Host(HostSymbol),
-    /// See [`DataTarget::GuestSlide`](crate::core::symbol::DataTarget::GuestSlide).
-    GuestSlide,
+    /// See [`DataTarget::GuestAddress`](crate::core::symbol::DataTarget::GuestAddress).
+    GuestAddress(u64),
     /// The region's own link-cell array.
     Cells,
     /// The region's own body, which a pinned entry thunk tail-calls.

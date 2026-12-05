@@ -85,7 +85,7 @@ impl JitCompiler {
         for import in &code.data_imports {
             let target = match &import.target {
                 DataTarget::Host(symbol) => GotTarget::Host(symbol.clone()),
-                DataTarget::GuestSlide => GotTarget::GuestSlide,
+                DataTarget::GuestAddress(va) => GotTarget::GuestAddress(*va),
             };
             addresses.insert(target, import.address);
         }

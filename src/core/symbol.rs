@@ -86,9 +86,9 @@ pub struct HostImport {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DataTarget {
     Host(HostSymbol),
-    /// The run-time minus lift-time distance of the lifted image
+    /// The run-time address of a lift-time guest VA: the image's slide plus the VA
     /// ([`AddressMode::Relocated`](crate::core::AddressMode::Relocated)).
-    GuestSlide,
+    GuestAddress(u64),
 }
 
 /// A data address the lift references, after its link cells and constant tables in

@@ -70,7 +70,7 @@ impl PicCompiler {
                     .get(index - cells - code.data_objects.len())
                     .map(|import| match &import.target {
                         DataTarget::Host(symbol) => GotTarget::Host(symbol.clone()),
-                        DataTarget::GuestSlide => GotTarget::GuestSlide,
+                        DataTarget::GuestAddress(va) => GotTarget::GuestAddress(*va),
                     }),
                 _ => None,
             };
