@@ -383,6 +383,26 @@ fn a_region_naming_a_missing_symbol_is_refused() {
 }
 
 #[test]
+fn a_region_keeps_its_guest_code_map_through_a_file() {
+    // top: add rax, rbx; dec rcx; jnz top; lea rdx, [rip]; ret
+    let bytes = [
+        0x48, 0x01, 0xD8, 0x48, 0xFF, 0xC9, 0x75, 0xF8, 0x48, 0x8D, 0x15, 0, 0, 0, 0, 0xC3,
+    ];
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        ..LifterConfig::default()
+    };
+    let code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config.clone()).unwrap();
+    let compiled = PicCompiler::new(pic_isa()).unwrap().compile(code).unwrap();
+    assert!(compiled.meta.map.ranges().len() > 1);
+
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let image = load(&file, &Resolver { slide: 0 });
+    let region = region_at(&image, DEFAULT_LIFT_BASE).expect("a region");
+    assert_eq!(region.map, compiled.meta.map);
+}
+
+#[test]
 fn helpers_are_emitted_once_per_image() {
     // fld tbyte [rsi]; fld tbyte [rdx]; faddp; fstp tbyte [rcx]; ret
     let bytes = [0xDB, 0x2E, 0xDB, 0x2A, 0xDE, 0xC1, 0xDB, 0x39, 0xC3];
