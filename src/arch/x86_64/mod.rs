@@ -6,6 +6,7 @@ pub mod context;
 pub mod decode;
 pub mod flag_effects;
 pub mod jumptable;
+pub mod lazy_flags;
 pub mod pin;
 pub mod regs;
 pub mod semantics;
@@ -96,7 +97,7 @@ impl GuestArch for X86_64 {
         })
     }
 
-    /// `I64` for a GPR, `I64X2` for an XMM; XMM is `None` without
+    /// `I64` for a GPR or a [`pin::LAZY_FLAGS`] slot, `I64X2` for an XMM; XMM is `None` without
     /// [`LifterConfig::use_vector_xmm`](crate::core::LifterConfig::use_vector_xmm) (scalar mode
     /// splits it in two). Out-of-range indices are `None`.
     fn pinned_slot_type(
@@ -105,7 +106,7 @@ impl GuestArch for X86_64 {
     ) -> Option<cranelift::prelude::Type> {
         use crate::core::pin::RegClass;
         match reg.class {
-            RegClass::Gpr => (reg.index < 16).then_some(types::I64),
+            RegClass::Gpr => (reg.index < 16 || pin::LAZY_FLAGS.contains(&reg)).then_some(types::I64),
             RegClass::Vector => (config.use_vector_xmm && reg.index < 16).then_some(types::I64X2),
         }
     }
@@ -115,6 +116,10 @@ impl GuestArch for X86_64 {
         reg: crate::core::pin::PinnedReg,
     ) -> Option<Variable> {
         use crate::core::pin::RegClass;
+        if let Some(slot) = pin::LAZY_FLAGS.iter().position(|&r| r == reg) {
+            let vars = state.lazy_flags?;
+            return Some([vars.kc, vars.a, vars.b][slot]);
+        }
         match reg.class {
             RegClass::Gpr => regs::GPR_ORDER
                 .get(reg.index as usize)
@@ -123,6 +128,67 @@ impl GuestArch for X86_64 {
             RegClass::Vector if reg.index < 16 => state.xmms_vec.get(&(reg.index as u8)).copied(),
             RegClass::Vector => None,
         }
+    }
+
+    /// The flag slots go together: any one alone would encode nothing.
+    fn pinned_abi_supported(abi: &crate::core::pin::PinnedAbi) -> bool {
+        let pinned = pin::LAZY_FLAGS.iter().filter(|&&r| abi.contains(r)).count();
+        pinned == 0 || pinned == pin::LAZY_FLAGS.len()
+    }
+
+    fn load_unplaced_pinned(
+        builder: &mut FunctionBuilder,
+        ctx_ptr: Value,
+        flags: MemFlagsData,
+        reg: crate::core::pin::PinnedReg,
+    ) -> Value {
+        let slot = pin::LAZY_FLAGS
+            .iter()
+            .position(|&r| r == reg)
+            .expect("the flag slots are this guest's only unplaced ones");
+        lazy_flags::load_slot(builder, ctx_ptr, flags, slot)
+    }
+
+    fn store_unplaced_pinned(
+        builder: &mut FunctionBuilder,
+        ctx_ptr: Value,
+        flags: MemFlagsData,
+        slots: &[(crate::core::pin::PinnedReg, Value)],
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        let value = |reg| {
+            slots
+                .iter()
+                .find(|&&(r, _)| r == reg)
+                .map(|&(_, v)| v)
+                .expect("the flag slots are pinned together")
+        };
+        lazy_flags::store(builder, ctx_ptr, flags, pin::LAZY_FLAGS.map(value));
+    }
+
+    fn publish_unplaced_pinned(lifter: &mut Lifter<'_>) -> crate::Result<()> {
+        if lifter.lazy_flags().is_some() {
+            lifter.store_encoded_flags()?;
+        }
+        Ok(())
+    }
+
+    fn reload_unplaced_pinned(lifter: &mut Lifter<'_>) -> crate::Result<()> {
+        if lifter.lazy_flags().is_some() {
+            lifter.load_encoded_flags()?;
+            lifter.reencode_lazy_flags();
+        }
+        Ok(())
+    }
+
+    fn settle_pinned(lifter: &mut Lifter<'_>) {
+        lifter.settle_lazy_flags();
+    }
+
+    fn block_started(lifter: &mut Lifter<'_>) {
+        lifter.state.unsettled = lazy_flags::Unsettled::None;
     }
 
     fn pinned_slot_offset(reg: crate::core::pin::PinnedReg) -> Option<i32> {

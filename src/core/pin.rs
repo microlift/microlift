@@ -11,8 +11,9 @@ use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
 use target_lexicon::Architecture;
 
-/// Most slots a [`PinnedAbi`] holds (keeps it `Copy`): a whole x86-64 integer and XMM file.
-pub const MAX_PINNED_SLOTS: usize = 32;
+/// Most slots a [`PinnedAbi`] holds (keeps it `Copy`): a whole x86-64 integer and XMM file,
+/// and the encoded flags.
+pub const MAX_PINNED_SLOTS: usize = 40;
 
 /// Register bank of a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

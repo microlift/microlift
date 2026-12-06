@@ -459,7 +459,8 @@ impl<'a> Lifter<'a> {
         }
 
         // Pinned registers must be in the context while host code runs; it may read the stack or re-enter guest code.
-        self.publish_pinned()?;
+        // Not the flags: a fast import reads none, and x86 calls do not preserve them for re-entered code.
+        self.publish_pinned_registers()?;
 
         let call = self.builder.ins().call(target, &call_args);
 

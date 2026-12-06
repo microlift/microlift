@@ -34,8 +34,9 @@ impl<'a> Lifter<'a> {
         let va_offset = <X86_64 as GuestArch>::imported_function_va_offset();
         self.ctx_store(callee, ctx_ptr, va_offset);
 
+        // The masked sync already published any flags the bridge reads.
         self.sync_regs_masked(reads)?;
-        self.publish_pinned()?;
+        self.publish_pinned_registers()?;
         self.flush_rip_and_reason(pc, reason)?;
 
         let call = self.emit_bridge_invoke(bridge, &[ctx_ptr, callee])?;

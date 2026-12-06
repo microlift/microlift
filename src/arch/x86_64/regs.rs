@@ -2,6 +2,8 @@
 
 use crate::MicroliftError;
 use crate::arch::x86_64::context::RegisterContext;
+use crate::arch::x86_64::lazy_flags::{LazyFlagVars, Unsettled};
+use crate::arch::x86_64::pin::LAZY_FLAGS;
 use crate::arch::x86_64::semantics::flags::FlagOrigin;
 use crate::core::LifterConfig;
 use cranelift::prelude::*;
@@ -176,6 +178,9 @@ pub struct RegisterState {
     pub gs_base: Variable,
     /// What the current flags were computed from, valid only in the block that recorded it.
     pub flag_origin: Option<(Block, FlagOrigin)>,
+    /// The flags' encoding across links, when the pinned ABI carries it.
+    pub lazy_flags: Option<LazyFlagVars>,
+    pub unsettled: Unsettled,
 }
 
 impl RegisterState {
@@ -215,11 +220,19 @@ impl RegisterState {
             fs_base,
             gs_base,
             flag_origin: None,
+            lazy_flags: None,
+            unsettled: Unsettled::None,
         }
     }
 
     pub fn from_config(builder: &mut FunctionBuilder, config: &LifterConfig) -> Self {
-        Self::new(builder, config.use_vector_xmm)
+        let mut state = Self::new(builder, config.use_vector_xmm);
+        let lazy = crate::core::pinned_abi_for::<crate::arch::x86_64::X86_64>(config)
+            .is_some_and(|abi| abi.contains(LAZY_FLAGS[0]));
+        if lazy {
+            state.lazy_flags = Some(LazyFlagVars::declare(builder));
+        }
+        state
     }
 
     pub fn get_gpr_offset(reg: Register) -> crate::Result<i32> {

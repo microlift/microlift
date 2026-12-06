@@ -1,6 +1,7 @@
 //! x86-64 context sync: inherent methods on `Lifter<'a>` that the `GuestArch` impl delegates to.
 
 use crate::arch::x86_64::Lifter;
+use crate::arch::x86_64::lazy_flags;
 use crate::arch::x86_64::regs::{FLAG_ORDER, GPR_ORDER, RegisterState};
 use crate::core::bridge::RegMask;
 use crate::core::exit::ExitReason;
@@ -92,6 +93,7 @@ impl<'a> Lifter<'a> {
                 self.builder.def_var(var, val);
                 self.mark_written(RegSlot::Flag(i as u8));
             }
+            self.reencode_lazy_flags();
         }
 
         for i in 0u8..16 {
@@ -162,7 +164,12 @@ impl<'a> Lifter<'a> {
             self.ctx_store_reg(RegSlot::Gpr(i as u8), val, ctx_ptr, offset);
         }
 
+        let lazy = self.lazy_flags().is_some();
         for (i, &flag) in FLAG_ORDER.iter().enumerate() {
+            // Encoded in pinned slots; the thunk writes them back decoded.
+            if lazy && lazy_flags::ENCODED.contains(&flag) {
+                continue;
+            }
             let var = self.state.flags[&flag];
             let val = self.builder.use_var(var);
             let offset = RegisterState::get_flag_offset(flag)?;
@@ -211,6 +218,30 @@ impl<'a> Lifter<'a> {
         self.flush_rip_and_reason(pc, reason)
     }
 
+    /// Store the flags the lazy encoding covers, as their variables hold them, for host code.
+    pub(crate) fn store_encoded_flags(&mut self) -> crate::Result<()> {
+        let ctx_ptr = self.builder.use_var(self.state.context_ptr);
+        for flag in lazy_flags::ENCODED {
+            let val = self.builder.use_var(self.state.flags[&flag]);
+            let offset = RegisterState::get_flag_offset(flag)?;
+            self.ctx_store(val, ctx_ptr, offset);
+        }
+        Ok(())
+    }
+
+    /// Other half of [`Self::store_encoded_flags`]: host code may have changed them.
+    pub(crate) fn load_encoded_flags(&mut self) -> crate::Result<()> {
+        let ctx_ptr = self.builder.use_var(self.state.context_ptr);
+        self.state.flag_origin = None;
+        for flag in lazy_flags::ENCODED {
+            let offset = RegisterState::get_flag_offset(flag)?;
+            let val = self.ctx_load(types::I8, ctx_ptr, offset);
+            self.builder.def_var(self.state.flags[&flag], val);
+            self.mark_written(RegSlot::Flag(flag as u8));
+        }
+        Ok(())
+    }
+
     /// Loads the region's entry state; pinned registers arrive as parameters and are skipped.
     pub fn load_state_from_context(&mut self) -> crate::Result<()> {
         let ctx_ptr = self.builder.use_var(self.state.context_ptr);
@@ -227,11 +258,18 @@ impl<'a> Lifter<'a> {
         }
 
         self.state.flag_origin = None;
+        let lazy = self.lazy_flags();
         for &flag in &FLAG_ORDER {
+            if lazy.is_some() && lazy_flags::ENCODED.contains(&flag) {
+                continue;
+            }
             let var = self.state.flags[&flag];
             let offset = RegisterState::get_flag_offset(flag)?;
             let val = self.ctx_load_reg(types::I8, ctx_ptr, offset);
             self.builder.def_var(var, val);
+        }
+        if let Some(vars) = lazy {
+            self.decode_lazy_flags(vars);
         }
 
         let image_base_val = self.image_base_at_entry(ctx_ptr);

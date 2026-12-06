@@ -311,6 +311,10 @@ name = "pinned_link_tests"
 required-features = ["testkit"]
 
 [[test]]
+name = "lazy_flags_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "direct_entry_tests"
 required-features = ["testkit"]
 

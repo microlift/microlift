@@ -108,10 +108,54 @@ pub trait GuestArch: Sized {
         None
     }
 
-    /// Context offset the entry thunk loads and stores pinned `reg` at.
+    /// Context offset the entry thunk loads and stores pinned `reg` at, or `None` for a
+    /// slot that encodes state the context holds in another form (see the `*_unplaced_*` hooks).
     fn pinned_slot_offset(_reg: PinnedReg) -> Option<i32> {
         None
     }
+
+    /// Whether this guest can run under `abi` as a whole; `false` disables pinning.
+    fn pinned_abi_supported(_abi: &PinnedAbi) -> bool {
+        true
+    }
+
+    /// Entry thunk: the value of unplaced pinned `reg`, built from the context.
+    fn load_unplaced_pinned(
+        _builder: &mut FunctionBuilder,
+        _ctx_ptr: Value,
+        _flags: MemFlagsData,
+        reg: PinnedReg,
+    ) -> Value {
+        unreachable!("{reg:?} has no context offset and no unplaced encoding")
+    }
+
+    /// Entry thunk: write the unplaced pinned slots back into the context, all at once.
+    fn store_unplaced_pinned(
+        _builder: &mut FunctionBuilder,
+        _ctx_ptr: Value,
+        _flags: MemFlagsData,
+        slots: &[(PinnedReg, Value)],
+    ) {
+        assert!(slots.is_empty(), "unplaced pinned slots need a guest encoding");
+    }
+
+    /// [`LiftEngine::publish_pinned`]'s half for unplaced slots.
+    fn publish_unplaced_pinned(_lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// [`LiftEngine::reload_pinned`]'s half for unplaced slots.
+    fn reload_unplaced_pinned(_lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    /// Bring pinned slots that the frontend updates lazily up to date before they are read.
+    /// Called before pinned values leave the region and at the end of every instruction.
+    fn settle_pinned(_lifter: &mut LiftEngine<'_, Self>) {}
+
+    /// A guest block starts; whatever the previous one left unsettled ended in an exit,
+    /// which settled on its own path ([`Self::settle_pinned`]).
+    fn block_started(_lifter: &mut LiftEngine<'_, Self>) {}
 
     fn context_ptr_var(state: &Self::RegState) -> Variable;
     fn image_base_var(state: &Self::RegState) -> Variable;
@@ -367,10 +411,12 @@ pub fn pinned_abi_for<A: GuestArch>(config: &LifterConfig) -> Option<PinnedAbi> 
     }
     A::block_link_offsets()?;
     let abi = config.block_link?.pinned_abi()?;
-    abi.slots()
-        .iter()
-        .all(|&reg| A::pinned_slot_type(reg, config).is_some())
-        .then_some(abi)
+    (A::pinned_abi_supported(&abi)
+        && abi
+            .slots()
+            .iter()
+            .all(|&reg| A::pinned_slot_type(reg, config).is_some()))
+    .then_some(abi)
 }
 
 fn pinned_slot_types<A: GuestArch>(abi: &PinnedAbi, config: &LifterConfig) -> Vec<types::Type> {
@@ -447,9 +493,11 @@ fn build_entry_thunk<A: GuestArch>(
     }
     let mut args = vec![ctx_ptr];
     for (&reg, &ty) in abi.slots().iter().zip(slot_types) {
-        let offset =
-            A::pinned_slot_offset(reg).expect("a guest that types a pinned slot must place it");
-        args.push(builder.ins().load(ty, flags, ctx_ptr, offset));
+        let value = match A::pinned_slot_offset(reg) {
+            Some(offset) => builder.ins().load(ty, flags, ctx_ptr, offset),
+            None => A::load_unplaced_pinned(&mut builder, ctx_ptr, flags, reg),
+        };
+        args.push(value);
     }
 
     // The pinned register is the host's outside the region.
@@ -469,10 +517,16 @@ fn build_entry_thunk<A: GuestArch>(
         builder.ins().store(flags, top, ctx_ptr, offsets.top);
         builder.ins().set_pinned_reg(hosts);
     }
+    let mut unplaced = Vec::new();
     for (&reg, value) in abi.slots().iter().zip(results) {
-        let offset = A::pinned_slot_offset(reg).expect("placed above");
-        builder.ins().store(flags, value, ctx_ptr, offset);
+        match A::pinned_slot_offset(reg) {
+            Some(offset) => {
+                builder.ins().store(flags, value, ctx_ptr, offset);
+            }
+            None => unplaced.push((reg, value)),
+        }
     }
+    A::store_unplaced_pinned(&mut builder, ctx_ptr, flags, &unplaced);
     builder.ins().return_(&[]);
     // Only stack-map layout consults this; the thunk has none.
     builder.finalize(isa::TargetFrontendConfig {
@@ -1686,6 +1740,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if self.pinned_slots.is_empty() {
             return Vec::new();
         }
+        A::settle_pinned(self);
         let mut args = Vec::with_capacity(self.pinned_slots.len() + 1);
         args.push(self.builder.use_var(A::context_ptr_var(&self.state)));
         let vars: Vec<Variable> = self.pinned_slots.iter().map(|&(_, v, _)| v).collect();
@@ -1709,13 +1764,23 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// Invariant: a pinned register is in the context whenever host code executes.
     /// No-op when unpinned.
     pub fn publish_pinned(&mut self) -> crate::Result<()> {
+        self.publish_pinned_registers()?;
+        A::publish_unplaced_pinned(self)
+    }
+
+    /// [`Self::publish_pinned`] without the unplaced slots, for host code that by contract
+    /// reads none of the state they encode (a fast import, or a bridge whose masked sync
+    /// already published what it reads).
+    pub fn publish_pinned_registers(&mut self) -> crate::Result<()> {
         if self.pinned_slots.is_empty() {
             return Ok(());
         }
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let slots = self.pinned_slots.clone();
         for (reg, var, _) in slots {
-            let offset = A::pinned_slot_offset(reg).expect("a pinned slot has a context offset");
+            let Some(offset) = A::pinned_slot_offset(reg) else {
+                continue;
+            };
             let val = self.builder.use_var(var);
             self.ctx_store(val, ctx_ptr, offset);
         }
@@ -1734,12 +1799,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let slots = self.pinned_slots.clone();
         for (reg, var, ty) in slots {
-            let offset = A::pinned_slot_offset(reg).expect("a pinned slot has a context offset");
+            let Some(offset) = A::pinned_slot_offset(reg) else {
+                continue;
+            };
             let val = self.ctx_load(ty, ctx_ptr, offset);
             self.builder.def_var(var, val);
         }
         self.reload_side_stack();
-        Ok(())
+        A::reload_unplaced_pinned(self)
     }
 
     /// Imported signature of a pinned region, for the probe's indirect tail call.
@@ -3688,6 +3755,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.builder.switch_to_block(block);
             self.visited_blocks.insert(block);
             self.block_terminated = false;
+            A::block_started(self);
 
             let mut cur = leader;
             let mut first = true;
@@ -3748,6 +3816,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                     if self.block_terminated {
                         break;
                     }
+                    A::settle_pinned(self);
                     cur = end;
                     continue;
                 }
@@ -3761,6 +3830,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 if self.block_terminated {
                     break;
                 }
+                A::settle_pinned(self);
                 cur = next_ip;
             }
         }

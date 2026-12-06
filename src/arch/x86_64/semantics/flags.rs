@@ -2,6 +2,7 @@
 //!
 //! PF and AF are stored as source bytes and folded into booleans at their readers.
 
+use crate::arch::x86_64::lazy_flags::Op;
 use crate::arch::x86_64::semantics::bitops::ShiftCount;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::prelude::*;
@@ -213,6 +214,7 @@ impl<'a> Lifter<'a> {
             }
         };
         self.note_flag_origin(FlagOrigin::Result { res });
+        self.note_lazy_op(Op::Add, lhs, rhs, size);
         Ok(res)
     }
 
@@ -230,6 +232,7 @@ impl<'a> Lifter<'a> {
             }
         };
         self.note_flag_origin(FlagOrigin::Sub { lhs, rhs, res });
+        self.note_lazy_op(Op::Sub, lhs, rhs, size);
         Ok(res)
     }
 
@@ -257,6 +260,8 @@ impl<'a> Lifter<'a> {
             }
         };
         self.note_flag_origin(FlagOrigin::Result { res });
+        let op = if is_add { Op::Add } else { Op::Sub };
+        self.note_lazy_op(op, lhs, rhs, size);
         Ok(res)
     }
 
@@ -387,6 +392,10 @@ impl<'a> Lifter<'a> {
         }
 
         self.note_flag_origin(FlagOrigin::Logical { res });
+        // `res + 0` has CF, OF and AF clear and ZF, SF and PF from `res`, as a logical operation.
+        let res_type = self.builder.func.dfg.value_type(res);
+        let zero = self.builder.ins().iconst(res_type, 0);
+        self.note_lazy_op(Op::Add, res, zero, size);
         Ok(())
     }
 

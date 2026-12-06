@@ -23,6 +23,10 @@ pub const R13: PinnedReg = PinnedReg::gpr(13);
 pub const R14: PinnedReg = PinnedReg::gpr(14);
 pub const R15: PinnedReg = PinnedReg::gpr(15);
 
+/// The three slots that carry the flags as an operation ([`crate::arch::x86_64::lazy_flags`]);
+/// pinned all together or not at all. Integer slots past the 16 GPRs.
+pub const LAZY_FLAGS: [PinnedReg; 3] = [PinnedReg::gpr(16), PinnedReg::gpr(17), PinnedReg::gpr(18)];
+
 /// `XMM<n>`; pinnable only with
 /// [`LifterConfig::use_vector_xmm`](crate::core::LifterConfig::use_vector_xmm), else pinning is disabled for the whole lift.
 pub const fn xmm(n: u16) -> PinnedReg {
