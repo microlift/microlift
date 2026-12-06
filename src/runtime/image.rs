@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::CompiledRegion;
 use crate::core::link::{BlockLinkEntry, LinkSite};
-use crate::core::srcloc::GuestCodeMap;
+use crate::core::srcloc::{GuestCodeMap, GuestCodeRange};
 use crate::core::symbol::{HostSymbol, ImportDecision};
 use crate::image::file::{GOT_SPAN, Header, PAGE, REGION_SLOTS, SharedEntry, View};
 use crate::runtime::{CodeOwner, Translation};
@@ -351,6 +351,16 @@ impl MappedImage {
 
         let slide = self.slide;
         let slid = |va: u64| va.wrapping_add(slide);
+        let map = GuestCodeMap::from_ranges(
+            meta.map
+                .ranges()
+                .iter()
+                .map(|r| GuestCodeRange {
+                    guest_va: slid(r.guest_va),
+                    ..*r
+                })
+                .collect(),
+        );
         // SAFETY: `View::record` and `View::meta` checked the offsets are inside the region's code.
         let region = unsafe {
             CompiledRegion {
@@ -382,7 +392,7 @@ impl MappedImage {
         );
         Ok(Some(LoadedRegion {
             translation,
-            map: meta.map,
+            map,
             import_decisions: meta
                 .import_decisions
                 .into_iter()

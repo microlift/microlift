@@ -403,6 +403,27 @@ fn a_region_keeps_its_guest_code_map_through_a_file() {
 }
 
 #[test]
+fn a_region_loaded_at_a_slide_maps_host_code_to_slid_guest_addresses() {
+    // top: add rax, rbx; dec rcx; jnz top; lea rdx, [rip]; ret
+    let bytes = [
+        0x48, 0x01, 0xD8, 0x48, 0xFF, 0xC9, 0x75, 0xF8, 0x48, 0x8D, 0x15, 0, 0, 0, 0, 0xC3,
+    ];
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        ..LifterConfig::default()
+    };
+    let file = image_file(config, &bytes, &[DEFAULT_LIFT_BASE]);
+    let slide = 0x5_0000_0000;
+    let unslid = region_at(&load(&file, &Resolver { slide: 0 }), DEFAULT_LIFT_BASE).unwrap();
+    let image = load(&file, &Resolver { slide });
+    let region = region_at(&image, DEFAULT_LIFT_BASE + slide).expect("a region");
+
+    let slid_vas: Vec<u64> = unslid.map.ranges().iter().map(|r| r.guest_va + slide).collect();
+    let vas: Vec<u64> = region.map.ranges().iter().map(|r| r.guest_va).collect();
+    assert_eq!(vas, slid_vas);
+}
+
+#[test]
 fn helpers_are_emitted_once_per_image() {
     // fld tbyte [rsi]; fld tbyte [rdx]; faddp; fstp tbyte [rcx]; ret
     let bytes = [0xDB, 0x2E, 0xDB, 0x2A, 0xDE, 0xC1, 0xDB, 0x39, 0xC3];
