@@ -16,7 +16,7 @@ const THIRD: u64 = 0x3000;
 /// Large enough that the three addresses land in different rows (256 rows, shift 4: `0x2000` and `0x3000` collide).
 const ROWS: u32 = 4096;
 
-/// Five integer slots plus the context pointer fill aarch64's tail convention ([`RegisterBudget`](microlift::core::pin::RegisterBudget)).
+/// Five integer slots plus the context pointer: within every host's [`RegisterBudget`](microlift::core::pin::RegisterBudget).
 fn abi() -> PinnedAbi {
     PinnedAbi::new()
         .with(pin::RSP)
@@ -354,4 +354,79 @@ fn an_indirect_call_links_both_ways_without_the_host() {
         entry_rsp + 8,
         "the return address the link pushed is the one the callee popped"
     );
+}
+
+/// Every integer and XMM register pinned, as many as aarch64's pinned convention carries.
+fn full_abi() -> PinnedAbi {
+    let gprs = [
+        pin::RSP,
+        pin::RDI,
+        pin::RAX,
+        pin::RBP,
+        pin::RSI,
+        pin::RDX,
+        pin::RCX,
+        pin::RBX,
+        pin::R8,
+        pin::R9,
+        pin::R10,
+        pin::R11,
+        pin::R12,
+        pin::R13,
+        pin::R14,
+        pin::R15,
+    ];
+    PinnedAbi::new()
+        .with_all(gprs)
+        .with_all((0..16).map(pin::xmm))
+}
+
+/// `R12`-`R15` and `XMM8`-`XMM15` travel in registers past AAPCS64's argument registers.
+#[test]
+fn a_full_register_file_flows_through_a_chain_of_links() {
+    let abi = full_abi();
+    if abi.check_host_budget().is_err() {
+        return;
+    }
+    let region = |bytes: &[u8], at: u64| {
+        LiftTest::new(bytes)
+            .at(at)
+            .image_base(at)
+            .with_config(|c| {
+                c.use_vector_xmm = true;
+                c.block_link = Some(BlockLinkConfig::new(ROWS).pinned(abi));
+            })
+            .compile()
+            .expect("the region compiles")
+    };
+    #[rustfmt::skip]
+    let mut first = region(&[
+        0x49, 0xC7, 0xC4, 0x01, 0x00, 0x00, 0x00, // mov r12, 1
+        0x49, 0xC7, 0xC7, 0x02, 0x00, 0x00, 0x00, // mov r15, 2
+        0x66, 0x4D, 0x0F, 0x6E, 0xFC,             // movq xmm15, r12
+        0xC3,                                     // ret
+    ], DEFAULT_LIFT_BASE);
+    #[rustfmt::skip]
+    let second = region(&[
+        0x4D, 0x01, 0xE7,                         // add r15, r12
+        0x66, 0x45, 0x0F, 0xD4, 0xFF,             // paddq xmm15, xmm15
+        0xC3,                                     // ret
+    ], SECOND);
+    #[rustfmt::skip]
+    let third = region(&[
+        0x4D, 0x01, 0xFC,                         // add r12, r15
+        0xC3,                                     // ret
+    ], THIRD);
+    let mut table = table();
+    publish(&mut table, SECOND, &second, SECOND);
+    publish(&mut table, THIRD, &third, THIRD);
+
+    ret_chain(&mut first, &[SECOND, THIRD]);
+    first.ctx.link_table = table.as_mut_ptr();
+    let exit = first.enter();
+
+    assert_eq!(exit, ExitReason::Return);
+    assert_eq!(first.ctx.r15, 3);
+    assert_eq!(first.ctx.r12, 4);
+    assert_eq!(first.ctx.xmm[15], [2, 0]);
 }

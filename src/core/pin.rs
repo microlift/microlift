@@ -11,8 +11,8 @@ use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
 use target_lexicon::Architecture;
 
-/// Most slots a [`PinnedAbi`] holds (keeps it `Copy`).
-pub const MAX_PINNED_SLOTS: usize = 16;
+/// Most slots a [`PinnedAbi`] holds (keeps it `Copy`): a whole x86-64 integer and XMM file.
+pub const MAX_PINNED_SLOTS: usize = 32;
 
 /// Register bank of a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,7 +146,8 @@ impl PinnedAbi {
     }
 }
 
-/// What a target passes in registers under the tail convention, counting the context pointer.
+/// What a target passes in registers under the pinned conventions (`tail_preserve_none`,
+/// `tail_linked`), counting the context pointer.
 ///
 /// A lint mirroring Cranelift's `compute_arg_locs`; overflow is silent for arguments, an error for results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,11 +162,12 @@ impl RegisterBudget {
     /// `None` for targets not recorded here (nothing is linted).
     pub fn for_arch(arch: Architecture) -> Option<Self> {
         match arch {
-            // x0/x1 reserved, x8 skipped: x2-x7, x9-x15 (the fork widens `tail` past AAPCS64's eight).
+            // x2-x7, x9-x15, x19, x20, x22-x28 and v0-v15: the fork passes in the callee-saved
+            // registers too, since these conventions save nothing.
             Architecture::Aarch64(_) => Some(Self {
-                gpr: 13,
-                vector: 8,
-                total: 24,
+                gpr: 22,
+                vector: 16,
+                total: 38,
             }),
             // r11 and r15 are reserved as scratch.
             Architecture::X86_64 => Some(Self {
