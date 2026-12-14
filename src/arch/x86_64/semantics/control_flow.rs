@@ -441,7 +441,11 @@ impl<'a> Lifter<'a> {
             target,
             arg_types,
             abi,
+            aggregate,
         } = fast_call;
+        if let Some(plan) = aggregate {
+            return self.emit_aggregate_call(target, &abi, &plan);
+        }
 
         let placement = abi.place_args(&arg_types).ok_or_else(|| {
             // Registration demotes such imports to slow; a short arg list would fail the verifier.
@@ -475,7 +479,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// Read one fast-call argument of type `ty` from `loc`, converted to the callee's declared type.
-    fn load_fast_call_arg(
+    pub(super) fn load_fast_call_arg(
         &mut self,
         ty: FunctionArgumentType,
         loc: ArgLocation,
@@ -527,7 +531,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// Write a fast call's return value to the ABI's guest register, widened to 64 bits.
-    fn store_fast_call_result(
+    pub(super) fn store_fast_call_result(
         &mut self,
         ty: FunctionArgumentType,
         loc: ArgLocation,

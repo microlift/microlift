@@ -134,10 +134,20 @@ impl ImportDecision {
             Some(ImportKind::Fast(import)) => Self::Fast {
                 provider: import.provider.to_string(),
                 name: import.symbol.name.to_string(),
-                abi: format!(
-                    "{:?} {:?} variadic={}",
-                    import.symbol.arg_types, import.abi.cache_layout(), import.symbol.is_ellipsis_function
-                ),
+                abi: match import.aggregate_signature() {
+                    Some(plan) => format!(
+                        "aggregate {:?} {:?} variadic={}",
+                        plan.shapes(),
+                        import.abi.cache_layout(),
+                        import.symbol.is_ellipsis_function
+                    ),
+                    None => format!(
+                        "{:?} {:?} variadic={}",
+                        import.symbol.arg_types,
+                        import.abi.cache_layout(),
+                        import.symbol.is_ellipsis_function
+                    ),
+                },
             },
             Some(ImportKind::Bridge(bridge)) => Self::ConfiguredBridge {
                 name: bridge.name.to_string(),

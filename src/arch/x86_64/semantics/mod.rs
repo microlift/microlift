@@ -3,6 +3,7 @@
 //! Dispatch hub; implementations live in the category sub-modules.
 
 pub mod aes;
+mod aggregate;
 pub mod arith_spec;
 pub mod arithmetic;
 pub mod atomics;

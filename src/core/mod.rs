@@ -2,6 +2,7 @@
 //! Guests plug in through [`GuestArch`]; `Lifter<'a>` is `LiftEngine<'a, X86_64>`.
 
 pub mod abi;
+pub mod aggregate;
 pub mod alias;
 pub mod align;
 pub mod bridge;
@@ -867,7 +868,11 @@ fn build_fast_call<A: GuestArch>(
     import: &FastImport,
 ) -> Option<FastCall> {
     let sym = &import.symbol;
-    if sym.is_ellipsis_function || !import.abi.can_fast_call(&sym.arg_types) {
+    let supported = match &import.aggregate {
+        Some(_) => import.abi == CallAbi::sysv_amd64(),
+        None => import.abi.can_fast_call(&sym.arg_types),
+    };
+    if sym.is_ellipsis_function || !supported {
         return None;
     }
     let sig = import.host_signature();
@@ -877,6 +882,7 @@ fn build_fast_call<A: GuestArch>(
         target,
         arg_types: sym.arg_types.clone(),
         abi: import.abi.clone(),
+        aggregate: import.aggregate.clone(),
     })
 }
 
@@ -885,8 +891,10 @@ fn build_fast_call<A: GuestArch>(
 pub struct FastImport {
     /// The library that binds the site; with the name and signature, the callee's identity.
     pub provider: Arc<str>,
+    /// Scalar imports use `arg_types`. For struct calls see [`Self::aggregate_signature`].
     pub symbol: DynamicSymbol,
     pub abi: CallAbi,
+    pub(crate) aggregate: Option<Arc<aggregate::AggregateSignature>>,
 }
 
 impl FastImport {
@@ -895,11 +903,40 @@ impl FastImport {
             provider: provider.into(),
             symbol,
             abi,
+            aggregate: None,
         }
+    }
+
+    /// A native C function with a checked SysV AMD64 aggregate signature.
+    pub fn aggregate(
+        provider: &str,
+        name: &'static str,
+        address: usize,
+        signature: Arc<aggregate::AggregateSignature>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            symbol: DynamicSymbol {
+                name,
+                value: address as *mut _,
+                arg_types: Vec::new(),
+                is_ellipsis_function: false,
+                has_execution_side_effects: false,
+            },
+            abi: CallAbi::sysv_amd64(),
+            aggregate: Some(signature),
+        }
+    }
+
+    pub fn aggregate_signature(&self) -> Option<&aggregate::AggregateSignature> {
+        self.aggregate.as_deref()
     }
 
     /// The host signature the callee is called with; the ABI is where the guest left arguments.
     pub fn host_signature(&self) -> Signature {
+        if let Some(plan) = &self.aggregate {
+            return plan.signature.clone();
+        }
         let host_cc = self
             .abi
             .host_call_conv
@@ -917,9 +954,10 @@ impl FastImport {
 pub struct FastCall {
     /// A declared external, so both backends see a named relocation rather than an address.
     pub target: FuncRef,
-    /// `[0]` is the return type; `[1..]` the parameter types.
+    /// Scalar calls only, return type first.
     pub arg_types: Vec<FunctionArgumentType>,
     pub abi: CallAbi,
+    pub(crate) aggregate: Option<Arc<aggregate::AggregateSignature>>,
 }
 
 /// Selects nothing: every host reference is a relocation in every mode ([`crate::core::symbol`]).
@@ -1197,8 +1235,12 @@ impl LifterConfig {
         symbol: DynamicSymbol,
         abi: CallAbi,
     ) {
-        Arc::make_mut(&mut self.imports)
-            .insert(va, ImportKind::Fast(FastImport::new(provider, symbol, abi)));
+        self.register_fast(va, FastImport::new(provider, symbol, abi));
+    }
+
+    /// Register a complete fast import, including any aggregate metadata.
+    pub fn register_fast(&mut self, va: u64, import: FastImport) {
+        Arc::make_mut(&mut self.imports).insert(va, ImportKind::Fast(import));
     }
 
     /// Register an import that always takes an `ImportedFunctionCall` VM exit.

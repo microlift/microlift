@@ -676,3 +676,228 @@ fn a_fast_import_cannot_pass_or_return_the_internal_xmm_scratch_slot() {
         assert!(lift_to_code::<X86_64>(&bytes, LIFT_BASE, config).is_err());
     }
 }
+
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    not(target_os = "windows")
+))]
+mod aggregates {
+    use super::IMPORT_VA;
+    use microlift::core::FastImport;
+    use microlift::core::aggregate::{Aggregate, AggregateSignature, Shape, Shape::Scalar};
+    use microlift::core::bridge::ImportKind;
+    use microlift::core::symbol::ImportDecision;
+    use microlift::function_traits::FunctionArgumentType::{
+        self as T, DoublePrecisionFp as D, SinglePrecisionFp as F, UnsignedDoubleword as U,
+    };
+    use microlift::testkit::prelude::*;
+
+    const CALL: &[u8] = &[0xe8, 0xfb, 0x0f, 0, 0, 0xc3];
+    const TAIL: &[u8] = &[0xe9, 0xfb, 0x0f, 0, 0];
+
+    fn structure(fields: &[T]) -> Shape {
+        Shape::Struct(Aggregate::from_fields(fields))
+    }
+
+    fn import(address: *const (), shapes: &[Shape]) -> FastImport {
+        FastImport::aggregate(
+            "test",
+            "native",
+            address as usize,
+            AggregateSignature::new(shapes).unwrap().into(),
+        )
+    }
+
+    #[test]
+    fn packs_and_unpacks_float_pairs_without_rounding() {
+        #[repr(C)]
+        struct Triple(f32, f32, f32);
+        extern "C" fn rotate(t: Triple) -> Triple {
+            Triple(t.1, t.2, t.0)
+        }
+        let ty = structure(&[F; 3]);
+        for vector in [true, false] {
+            let out = LiftTest::new(CALL)
+                .no_unicorn()
+                .vector_xmm(vector)
+                .opt(Opt::Speed)
+                .with_config(|c| {
+                    c.register_fast(
+                        IMPORT_VA,
+                        import(rotate as *const (), &[ty.clone(), ty.clone()]),
+                    )
+                })
+                .reg(|c| {
+                    c.xmm[0][0] = 0x80000000_7fc12345;
+                    c.xmm[1][0] = 0x3f800000;
+                })
+                .run();
+            assert_eq!(out.exit, ExitReason::Return);
+            assert_eq!(out.ctx.xmm[0], [0x3f800000_80000000, 0]);
+            assert_eq!(out.ctx.xmm[1][0] as u32, 0x7fc12345);
+        }
+    }
+
+    #[test]
+    fn mixed_eightbytes_use_independent_register_banks() {
+        #[repr(C)]
+        struct Pair(f64, u64);
+        extern "C" fn adjust(i: u64, p: Pair, d: f64) -> Pair {
+            Pair(p.0 + d, p.1 + i)
+        }
+        let pair = structure(&[D, U]);
+        let out = LiftTest::new(CALL)
+            .no_unicorn()
+            .with_config(|c| {
+                c.register_fast(
+                    IMPORT_VA,
+                    import(
+                        adjust as *const (),
+                        &[pair.clone(), Scalar(U), pair, Scalar(D)],
+                    ),
+                )
+            })
+            .reg(|c| {
+                c.rdi = 7;
+                c.rsi = 11;
+                c.xmm[0][0] = 2f64.to_bits();
+                c.xmm[1][0] = 4f64.to_bits();
+            })
+            .run();
+        assert_eq!(out.exit, ExitReason::Return);
+        assert_eq!(out.ctx.rax, 18);
+        assert_eq!(out.ctx.xmm[0][0], 6f64.to_bits());
+    }
+
+    #[test]
+    fn tail_call_moves_stack_hfa_to_the_guest_result_buffer() {
+        #[repr(C)]
+        struct Rect([f64; 4]);
+        extern "C" fn translate(mut rect: Rect, n: u64, delta: f64) -> Rect {
+            rect.0[0] += n as f64;
+            rect.0[3] -= delta;
+            rect
+        }
+        let rect = structure(&[D; 4]);
+        let mut stack = [
+            0,
+            1f64.to_bits(),
+            2f64.to_bits(),
+            3f64.to_bits(),
+            4f64.to_bits(),
+        ];
+        let mut dest = [0f64; 4];
+        let out = LiftTest::new(TAIL)
+            .no_unicorn()
+            .opt(Opt::Speed)
+            .with_config(|c| {
+                c.register_fast(
+                    IMPORT_VA,
+                    import(
+                        translate as *const (),
+                        &[rect.clone(), rect, Scalar(U), Scalar(D)],
+                    ),
+                )
+            })
+            .reg(|c| {
+                c.rsp = stack.as_mut_ptr() as u64;
+                c.rdi = dest.as_mut_ptr() as u64;
+                c.rsi = 5;
+                c.xmm[0][0] = 0.5f64.to_bits();
+            })
+            .run();
+        assert_eq!(out.exit, ExitReason::Return);
+        assert_eq!(out.ctx.rax, dest.as_ptr() as u64);
+        assert_eq!(dest, [6., 2., 3., 3.5]);
+    }
+
+    #[test]
+    fn indirect_argument_is_a_private_copy_and_sret_preserves_the_first_argument() {
+        #[repr(C)]
+        struct Large([u64; 3]);
+        extern "C" fn change(mut x: Large, n: u64) -> Large {
+            unsafe { std::ptr::write_volatile(&mut x.0[1], n) };
+            x
+        }
+        let ty = structure(&[U; 3]);
+        let mut stack = [0u64, 10, 20, 30];
+        let mut dest = [0u64; 3];
+        let out = LiftTest::new(TAIL)
+            .no_unicorn()
+            .opt(Opt::Speed)
+            .with_config(|c| {
+                c.register_fast(
+                    IMPORT_VA,
+                    import(change as *const (), &[ty.clone(), ty, Scalar(U)]),
+                )
+            })
+            .reg(|c| {
+                c.rsp = stack.as_mut_ptr() as u64;
+                c.rdi = dest.as_mut_ptr() as u64;
+                c.rsi = 42;
+            })
+            .run();
+        assert_eq!(out.exit, ExitReason::Return);
+        assert_eq!(out.ctx.rax, dest.as_ptr() as u64);
+        assert_eq!(dest, [10, 42, 30]);
+        assert_eq!(stack[2], 20);
+    }
+
+    #[test]
+    fn spilled_pair_leaves_the_last_integer_register_for_the_next_argument() {
+        #[repr(C)]
+        struct Pair(u64, u64);
+        extern "C" fn add(a: u64, b: u64, c: u64, d: u64, e: u64, x: Pair, f: u64) -> Pair {
+            Pair(a + b + c + d + e + x.0, f + x.1)
+        }
+        let pair = structure(&[U; 2]);
+        let mut shapes = vec![pair.clone()];
+        shapes.extend([
+            Scalar(U),
+            Scalar(U),
+            Scalar(U),
+            Scalar(U),
+            Scalar(U),
+            pair,
+            Scalar(U),
+        ]);
+        let mut stack = [0u64, 10, 20];
+        let out = LiftTest::new(TAIL)
+            .no_unicorn()
+            .with_config(|c| c.register_fast(IMPORT_VA, import(add as *const (), &shapes)))
+            .reg(|c| {
+                c.rsp = stack.as_mut_ptr() as u64;
+                c.rdi = 3;
+                c.r9 = 4;
+            })
+            .run();
+        assert_eq!(out.exit, ExitReason::Return);
+        assert_eq!((out.ctx.rax, out.ctx.rdx), (13, 24));
+    }
+
+    #[test]
+    fn cache_decisions_distinguish_layouts_with_the_same_host_signature() {
+        let key = |ty| ImportDecision::of(Some(&ImportKind::Fast(import(std::ptr::null(), &[ty]))));
+        assert_ne!(
+            key(structure(&[U; 2])),
+            key(structure(&[T::UnsignedWord; 4]))
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_partially_spilled_hfa_is_not_split_across_registers_and_stack() {
+        let mut shapes = vec![Scalar(T::None)];
+        shapes.extend(vec![Scalar(D);7]);
+        shapes.push(structure(&[D;2]));
+        assert!(AggregateSignature::new(&shapes).is_none());
+    }
+
+    #[test]
+    fn malformed_and_variadic_shapes_are_rejected() {
+        let mut bad = Aggregate::from_fields(&[U; 2]);
+        bad.leaves[1].offset = 3;
+        assert!(AggregateSignature::new(&[Shape::Struct(bad)]).is_none());
+        assert!(AggregateSignature::new(&[structure(&[F; 2]), Scalar(T::VariadicList)]).is_none());
+    }
+}
