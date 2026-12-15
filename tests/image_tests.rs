@@ -744,3 +744,115 @@ fn a_supersede_flag_survives_the_file_and_the_slide() {
         Ok(TransferKind::Superseded)
     );
 }
+
+#[test]
+fn shared_entry_code_checks_each_regions_own_pc() {
+    use microlift::arch::x86_64::pin;
+    use microlift::core::link::BlockLinkConfig;
+    use microlift::core::pin::PinnedAbi;
+    use microlift::core::split::SplitConfig;
+
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        block_link: Some(BlockLinkConfig::new(1024).pinned(PinnedAbi::new().with(pin::RSP))),
+        direct_entries: Some(SplitConfig { max_shared: 16 }),
+        strict_resume: true,
+        exit_trampoline_address: Some(EXIT_TRAMPOLINE),
+        ..LifterConfig::default()
+    };
+    let first = DEFAULT_LIFT_BASE;
+    let second = first + 0x1000;
+    let slide = 0x5000;
+    let file = image_file(config, &[0xc3], &[first, second]);
+    let image = load(&file, &Resolver { slide });
+    let second_entry = region_at(&image, second + slide).unwrap().translation.entry;
+    assert_eq!(
+        run(second_entry, second + slide, 0).exit_reason,
+        ExitReason::Return as u32
+    );
+    assert_eq!(
+        run(second_entry, first + slide, 0).exit_reason,
+        ExitReason::UnknownJump as u32
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn xmm_state_survives_links_through_a_scalar_host_import() {
+    use microlift::arch::x86_64::pin;
+    use microlift::core::link::{BlockLinkConfig, BlockLinkEntry};
+    use microlift::core::pin::PinnedAbi;
+
+    // No other slot keeps the scalar body pinned.
+    let abi = PinnedAbi::new()
+        .with_all((0..16).map(pin::xmm))
+        .with_lazy_vectors();
+    let links = BlockLinkConfig::new(1024).pinned(abi);
+    let mut config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        use_vector_xmm: true,
+        block_link: Some(links),
+        exit_trampoline_address: Some(EXIT_TRAMPOLINE),
+        ..LifterConfig::default()
+    };
+    let vector = DEFAULT_LIFT_BASE;
+    let scalar = vector + 0x100;
+    let leaf = scalar + 0x100;
+    config.register_fast_import_from(
+        FAST_VA,
+        "libone.dylib",
+        DynamicSymbol::new("_add_one", add_one as unsafe extern "C" fn(u64) -> u64),
+        CallAbi::sysv_amd64(),
+    );
+    // paddq xmm15, xmm0; ret
+    let simd = [0x66, 0x44, 0x0f, 0xd4, 0xf8, 0xc3];
+    let mut call = vec![0xe8];
+    call.extend_from_slice(&((FAST_VA as i64 - scalar as i64 - 5) as i32).to_le_bytes());
+    call.push(0xc3);
+    let body = lift_to_code::<X86_64>(&call, scalar, config.clone())
+        .unwrap()
+        .func;
+    assert!(
+        body.signature
+            .params
+            .iter()
+            .all(|p| !p.value_type.is_vector())
+    );
+    let vector_file = image_file(config.clone(), &simd, &[vector]);
+    let scalar_file = image_file(config.clone(), &call, &[scalar]);
+    let leaf_file = image_file(config, &[0xc3], &[leaf]);
+    let images =
+        [&vector_file, &scalar_file, &leaf_file].map(|file| load(file, &Resolver { slide: 0 }));
+    let mut rows = vec![BlockLinkEntry::default(); links.entries as usize];
+    for (pc, image) in [vector, scalar, leaf].into_iter().zip(&images) {
+        rows[links.slot(pc)] = region_at(image, pc).unwrap().translation.row(pc);
+    }
+    for (start, returns, additions) in [
+        (vector, [leaf, scalar, EXIT_TRAMPOLINE], 1),
+        (scalar, [vector, leaf, EXIT_TRAMPOLINE], 1),
+        (vector, [scalar, vector, EXIT_TRAMPOLINE], 2),
+    ] {
+        let mut stack = returns;
+        let mut ctx = RegisterContext {
+            rsp: stack.as_mut_ptr() as u64,
+            rip: start,
+            rdi: 41,
+            link_table: rows.as_mut_ptr(),
+            ..RegisterContext::default()
+        };
+        let mut expected = std::array::from_fn::<_, 16, _>(|i| [i as u64 + 1, 99 - i as u64]);
+        ctx.xmm.0 = expected;
+        for lane in 0..2 {
+            expected[15][lane] += additions * expected[0][lane];
+        }
+        let entry = region_at(&images[usize::from(start == scalar)], start)
+            .unwrap()
+            .translation
+            .entry;
+        let run: unsafe extern "C" fn(*mut RegisterContext) = unsafe { std::mem::transmute(entry) };
+        unsafe { run(&mut ctx) };
+        assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+        assert_eq!(ctx.rax, 42);
+        assert_eq!(ctx.xmm.0, expected);
+    }
+}

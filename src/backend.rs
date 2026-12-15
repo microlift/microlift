@@ -69,6 +69,15 @@ fn declare_externals<M: Module>(
 
 /// Refuses what would otherwise be miscompiled.
 pub(crate) fn check(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Result<()> {
+    if code.lazy_vectors.is_some() {
+        return Err(crate::MicroliftError::CraneliftError(
+            "lazy vector links require the AArch64 PIC compiler".into(),
+        ));
+    }
+    check_pic(code, isa)
+}
+
+pub(crate) fn check_pic(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Result<()> {
     crate::core::sidestack::check_isa(code, isa)?;
     check_names(code)
 }

@@ -120,6 +120,11 @@ pub trait GuestArch: Sized {
         true
     }
 
+    /// Explicit vector operands, used only to estimate pinning benefit.
+    fn vector_operands(_inst: &Self::Instr) -> u16 {
+        0
+    }
+
     /// Entry thunk: the value of unplaced pinned `reg`, built from the context.
     fn load_unplaced_pinned(
         _builder: &mut FunctionBuilder,
@@ -364,6 +369,8 @@ pub struct LiftedCode {
     pub(crate) live_immediates: Vec<Range<u64>>,
     /// `func` has no dispatch and runs from `lift_base` whatever the PC.
     pub(crate) sole_entry: bool,
+    /// Context offset of the bank the PIC entry prefix manages.
+    pub(crate) lazy_vectors: Option<i32>,
 }
 
 impl LiftedCode {
@@ -390,6 +397,7 @@ impl LiftedCode {
             data_objects: Vec::new(),
             live_immediates: Vec::new(),
             sole_entry: false,
+            lazy_vectors: None,
         }
     }
 
@@ -429,6 +437,34 @@ fn pinned_slot_types<A: GuestArch>(abi: &PinnedAbi, config: &LifterConfig) -> Ve
         .collect()
 }
 
+fn vector_bank_offset<A: GuestArch>(abi: PinnedAbi, config: &LifterConfig) -> crate::Result<i32> {
+    let invalid = || {
+        crate::MicroliftError::CraneliftError(
+            "lazy vector links require 16 consecutive, ordered 128-bit vectors and no host frames"
+                .into(),
+        )
+    };
+    let base = A::pinned_slot_offset(PinnedReg::vector(0)).ok_or_else(invalid)?;
+    let vectors = abi
+        .slots()
+        .iter()
+        .copied()
+        .filter(|r| r.class == pin::RegClass::Vector);
+    if config.host_call_frames.is_some() || !vectors.eq((0..16).map(PinnedReg::vector)) {
+        return Err(invalid());
+    }
+    for i in 0..16 {
+        let reg = PinnedReg::vector(i);
+        if A::pinned_slot_type(reg, config) != Some(types::I64X2)
+            || A::pinned_slot_offset(reg)
+                != Some(base.checked_add(16 * i32::from(i)).ok_or_else(invalid)?)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(base)
+}
+
 /// Entry thunk for a pinned region: loads pinned registers from the context, calls the
 /// body, stores the results back. `body_index` follows the imports and helpers.
 ///
@@ -436,7 +472,7 @@ fn pinned_slot_types<A: GuestArch>(abi: &PinnedAbi, config: &LifterConfig) -> Ve
 fn build_entry_thunk<A: GuestArch>(
     abi: &PinnedAbi,
     slot_types: &[types::Type],
-    body_sig: Signature,
+    mut body_sig: Signature,
     body_index: u32,
     sole_entry: Option<SoleEntry>,
     side_stack: Option<sidestack::SideStackOffsets>,
@@ -453,6 +489,10 @@ fn build_entry_thunk<A: GuestArch>(
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut func, &mut builder_ctx);
 
+    // The host always enters with the bank in memory. Either mode can return.
+    if abi.lazy_vectors() {
+        body_sig.params.retain(|p| !p.value_type.is_vector());
+    }
     let sig_ref = builder.import_signature(body_sig);
     let callee = builder.import_function(ExtFuncData {
         name: ExternalName::user(name_ref),
@@ -494,6 +534,9 @@ fn build_entry_thunk<A: GuestArch>(
     }
     let mut args = vec![ctx_ptr];
     for (&reg, &ty) in abi.slots().iter().zip(slot_types) {
+        if abi.lazy_vectors() && reg.class == pin::RegClass::Vector {
+            continue;
+        }
         let value = match A::pinned_slot_offset(reg) {
             Some(offset) => builder.ins().load(ty, flags, ctx_ptr, offset),
             None => A::load_unplaced_pinned(&mut builder, ctx_ptr, flags, reg),
@@ -501,6 +544,9 @@ fn build_entry_thunk<A: GuestArch>(
         args.push(value);
     }
 
+    if abi.lazy_vectors() {
+        args.push(builder.ins().iconst(types::I64, 0));
+    }
     // The pinned register is the host's outside the region.
     let hosts = side_stack.map(|offsets| {
         let hosts = builder.ins().get_pinned_reg(types::I64);
@@ -519,7 +565,14 @@ fn build_entry_thunk<A: GuestArch>(
         builder.ins().set_pinned_reg(hosts);
     }
     let mut unplaced = Vec::new();
+    let mut results = results.into_iter();
+    let live = abi.lazy_vectors().then(|| results.next_back().unwrap());
+    let mut vectors = Vec::new();
     for (&reg, value) in abi.slots().iter().zip(results) {
+        if live.is_some() && reg.class == pin::RegClass::Vector {
+            vectors.push((reg, value));
+            continue;
+        }
         match A::pinned_slot_offset(reg) {
             Some(offset) => {
                 builder.ins().store(flags, value, ctx_ptr, offset);
@@ -528,6 +581,21 @@ fn build_entry_thunk<A: GuestArch>(
         }
     }
     A::store_unplaced_pinned(&mut builder, ctx_ptr, flags, &unplaced);
+    if let Some(live) = live {
+        let store = builder.create_block();
+        let done = builder.create_block();
+        builder.ins().brif(live, store, &[], done, &[]);
+        builder.switch_to_block(store);
+        builder.seal_block(store);
+        for (reg, value) in vectors {
+            builder
+                .ins()
+                .store(flags, value, ctx_ptr, A::pinned_slot_offset(reg).unwrap());
+        }
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+    }
     builder.ins().return_(&[]);
     // Only stack-map layout consults this; the thunk has none.
     builder.finalize(isa::TargetFrontendConfig {
@@ -611,9 +679,16 @@ pub fn lift_to_code<A: GuestArch>(
 ) -> crate::Result<LiftedCode> {
     // Pinned regions are `tail` functions taking the pinned registers; both start with the context pointer.
     let pinned = pinned_abi_for::<A>(&config);
-    let slot_types = pinned
+    let mut slot_types = pinned
         .map(|abi| pinned_slot_types::<A>(&abi, &config))
         .unwrap_or_default();
+    let lazy_vectors = pinned
+        .filter(PinnedAbi::lazy_vectors)
+        .map(|abi| vector_bank_offset::<A>(abi, &config))
+        .transpose()?;
+    if lazy_vectors.is_some() {
+        slot_types.push(types::I64);
+    }
     let side_stack = sidestack::active::<A>(&config);
     let signature = match pinned {
         Some(_) => pin::pinned_signature(&slot_types, side_stack.is_some()),
@@ -652,6 +727,7 @@ pub fn lift_to_code<A: GuestArch>(
             side_stack.map(|(_, offsets)| offsets),
         )
     });
+    code.lazy_vectors = lazy_vectors;
     sidestack::add_pads::<A>(&mut code, &config);
     Ok(code)
 }
@@ -1427,10 +1503,11 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     /// a switch per transfer site grows as sites times blocks. Its parameter is the run-time target.
     region_dispatch: [Option<Block>; 2],
     /// Pinned register file from [`pinned_abi_for`], with each slot's variable and type.
-    /// Empty when unpinned, making the unpinned shape the degenerate case.
+    /// A memory-backed body can have only the implicit vector tag.
     pinned_slots: Vec<(PinnedReg, Variable, types::Type)>,
     /// Pinned-region signature shared by the link probe and tail calls.
     pinned_sig: Option<SigRef>,
+    lazy_vectors: bool,
     /// This region's own signature, for nested host calls ([`crate::core::hostframe`]).
     region_sig: Option<SigRef>,
 
@@ -1525,7 +1602,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     pub fn with_config(builder: FunctionBuilder<'a>, config: LifterConfig) -> Self {
         let mut builder = builder;
         let state = A::new_state(&mut builder, &config);
-        let pinned_slots: Vec<(PinnedReg, Variable, types::Type)> = pinned_abi_for::<A>(&config)
+        let abi = pinned_abi_for::<A>(&config);
+        let lazy_vectors = abi.is_some_and(|abi| abi.lazy_vectors());
+        let pinned_slots: Vec<(PinnedReg, Variable, types::Type)> = abi
             .map(|abi| {
                 abi.slots()
                     .iter()
@@ -1607,6 +1686,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             region_dispatch: [None; 2],
             pinned_slots,
             pinned_sig: None,
+            lazy_vectors,
             region_sig: None,
             ctx_flags,
             x87_flags,
@@ -1774,20 +1854,31 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     pub fn pinned(&self) -> bool {
-        !self.pinned_slots.is_empty()
+        self.lazy_vectors || !self.pinned_slots.is_empty()
     }
 
     /// Context pointer then every pinned slot in ABI order; empty when unpinned.
     fn pinned_call_args(&mut self) -> Vec<Value> {
-        if self.pinned_slots.is_empty() {
+        if !self.pinned() {
             return Vec::new();
         }
         A::settle_pinned(self);
-        let mut args = Vec::with_capacity(self.pinned_slots.len() + 1);
+        let mut args =
+            Vec::with_capacity(self.pinned_slots.len() + 1 + usize::from(self.lazy_vectors));
         args.push(self.builder.use_var(A::context_ptr_var(&self.state)));
         let vars: Vec<Variable> = self.pinned_slots.iter().map(|&(_, v, _)| v).collect();
         for var in vars {
             args.push(self.builder.use_var(var));
+        }
+        if self.lazy_vectors {
+            // Materialize zero at the exit so fastalloc never spills it across a call.
+            let live = if self.is_pinned(PinnedReg::vector(0)) {
+                let entry = self.builder.func.layout.entry_block().unwrap();
+                self.builder.block_params(entry)[args.len()]
+            } else {
+                self.builder.ins().iconst(types::I64, 0)
+            };
+            args.push(live);
         }
         args
     }
@@ -1801,9 +1892,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.builder.ins().return_(&args);
     }
 
-    /// Store every pinned register into the context **before host code runs inline**.
+    /// Store every pinned register before a host callback that can inspect the context.
     ///
-    /// Invariant: a pinned register is in the context whenever host code executes.
     /// No-op when unpinned.
     pub fn publish_pinned(&mut self) -> crate::Result<()> {
         self.publish_pinned_registers()?;
@@ -1811,10 +1901,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     /// [`Self::publish_pinned`] without the unplaced slots, for host code that by contract
-    /// reads none of the state they encode (a fast import, or a bridge whose masked sync
-    /// already published what it reads).
+    /// reads none of the state they encode or has already received it via a masked sync.
     pub fn publish_pinned_registers(&mut self) -> crate::Result<()> {
-        if self.pinned_slots.is_empty() {
+        if !self.pinned() {
             return Ok(());
         }
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
@@ -1835,7 +1924,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// Other half of [`Self::publish_pinned`]; needed where the host writes guest registers
     /// through the context, e.g. a bridge's exiting path. Untouched registers reload what was published.
     pub fn reload_pinned(&mut self) -> crate::Result<()> {
-        if self.pinned_slots.is_empty() {
+        if !self.pinned() {
             return Ok(());
         }
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
@@ -1856,8 +1945,12 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         match self.pinned_sig {
             Some(sig) => sig,
             None => {
-                let types: Vec<types::Type> =
-                    self.pinned_slots.iter().map(|&(_, _, ty)| ty).collect();
+                let types: Vec<types::Type> = self
+                    .pinned_slots
+                    .iter()
+                    .map(|&(_, _, ty)| ty)
+                    .chain(self.lazy_vectors.then_some(types::I64))
+                    .collect();
                 let signature = pin::pinned_signature(&types, self.uses_side_stack());
                 let sig = self.builder.import_signature(signature);
                 self.pinned_sig = Some(sig);
@@ -2922,9 +3015,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// **Not [`Self::pinned_call_args`]**, which is empty when unpinned because its
     /// callers are `return_` sites; a *call* still passes the context pointer.
     fn region_call_args(&mut self) -> Vec<Value> {
-        match self.pinned_slots.is_empty() {
-            true => vec![self.builder.use_var(A::context_ptr_var(&self.state))],
-            false => self.pinned_call_args(),
+        match self.pinned() {
+            true => self.pinned_call_args(),
+            false => vec![self.builder.use_var(A::context_ptr_var(&self.state))],
         }
     }
 
@@ -3741,10 +3834,32 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let params: Vec<Value> = self.builder.block_params(entry_block).to_vec();
         let ctx_ptr_var = A::context_ptr_var(&self.state);
         self.builder.def_var(ctx_ptr_var, params[0]);
-        // Parameters `1 + i`; the frontend's state load skips these.
-        for (i, (_, var, _)) in self.pinned_slots.clone().into_iter().enumerate() {
-            self.builder.def_var(var, params[1 + i]);
+        for (&(_, var, _), &value) in self.pinned_slots.iter().zip(&params[1..]) {
+            self.builder.def_var(var, value);
         }
+    }
+
+    // Leaves can forward the bank untouched. Host calls would spill it.
+    fn keep_vectors(&self, decoded: &HashMap<u64, A::Instr>) -> bool {
+        let mut returns = false;
+        let mut calls = false;
+        let mut vectors = 0u16;
+        for inst in decoded.values() {
+            match A::control_flow(inst).kind {
+                ControlFlowKind::Ret => returns = true,
+                ControlFlowKind::Call { .. } => calls = true,
+                _ => vectors |= A::vector_operands(inst),
+            }
+        }
+        if returns && !calls && vectors == 0 {
+            return true;
+        }
+        // Moving one register seldom pays for a whole-bank transition.
+        vectors.count_ones() > 1
+            && (!calls
+                || !decoded
+                    .values()
+                    .any(|inst| A::called_import(self, inst).is_some()))
     }
 
     /// Phases 2 and 3.
@@ -3755,6 +3870,13 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             call_entries,
         } = discovery;
         let ip = self.lift_base;
+        if self.lazy_vectors && !self.keep_vectors(&decoded) {
+            self.pinned_slots
+                .retain(|(r, _, _)| r.class != pin::RegClass::Vector);
+            let sig = &mut self.builder.func.signature;
+            sig.params.retain(|arg| !arg.value_type.is_vector());
+            sig.returns.clone_from(&sig.params);
+        }
         self.open_function();
         self.emit_supersede_check();
         A::load_state_from_context(self)?;

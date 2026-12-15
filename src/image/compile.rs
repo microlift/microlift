@@ -1,10 +1,13 @@
 //! Compiling a lift to position-independent code.
 
+mod vectors;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::function::{FunctionParameters, FunctionStencil};
 use cranelift_codegen::ir::{ExternalName, Function, UserExternalName};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{MachReloc, RelocTarget};
@@ -21,6 +24,13 @@ use crate::core::{HelperFunction, LiftedCode};
 pub struct PicCompiler {
     isa: Arc<dyn TargetIsa>,
     helpers: Mutex<HashMap<&'static str, Arc<CodeObject>>>,
+    thunks: [Mutex<Option<Arc<CompiledThunk>>>; 2],
+}
+
+struct CompiledThunk {
+    stencil: FunctionStencil,
+    text: Vec<u8>,
+    relocs: Vec<MachReloc>,
 }
 
 impl PicCompiler {
@@ -33,6 +43,7 @@ impl PicCompiler {
         Ok(Self {
             isa,
             helpers: Mutex::default(),
+            thunks: Default::default(),
         })
     }
 
@@ -42,7 +53,17 @@ impl PicCompiler {
 
     /// Compiles `code`: the body at offset 0, then its parts, then the entry thunk.
     pub fn compile(&self, code: LiftedCode) -> crate::Result<RegionObject> {
-        crate::backend::check(&code, self.isa())?;
+        crate::backend::check_pic(&code, self.isa())?;
+        if code.lazy_vectors.is_some()
+            && !matches!(
+                self.isa.triple().architecture,
+                target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64)
+            )
+        {
+            return Err(crate::MicroliftError::CraneliftError(
+                "lazy vector links require AArch64".into(),
+            ));
+        }
         let helpers: Vec<(&'static str, Arc<CodeObject>)> = code
             .helpers
             .into_iter()
@@ -87,6 +108,16 @@ impl PicCompiler {
         let mut starts = Vec::new();
         for func in std::iter::once(code.func).chain(code.parts) {
             let start = aligned_end(&object);
+            if let Some(offset) = code.lazy_vectors {
+                object.text.resize(start as usize, 0);
+                vectors::emit(
+                    &mut object.text,
+                    &func,
+                    offset,
+                    self.isa.is_branch_protection_enabled(),
+                )?;
+            }
+            let body = aligned_end(&object);
             let map = self.compile_into(
                 &mut object,
                 &mut branches,
@@ -95,8 +126,8 @@ impl PicCompiler {
                 &names,
             )?;
             ranges.extend(map.ranges().iter().map(|range| GuestCodeRange {
-                start: start + range.start,
-                end: start + range.end,
+                start: body + range.start,
+                end: body + range.end,
                 ..*range
             }));
             starts.push(start);
@@ -118,7 +149,17 @@ impl PicCompiler {
         let entry = match code.entry_thunk {
             Some(thunk) => {
                 let at = aligned_end(&object);
-                self.compile_into(&mut object, &mut Vec::new(), thunk, None, &names)?;
+                let compiled = self.thunk(&thunk, code.sole_entry)?;
+                object.text.resize(at as usize, 0);
+                object.text.extend_from_slice(&compiled.text);
+                Self::relocate(
+                    &mut object,
+                    at,
+                    &mut Vec::new(),
+                    &thunk.params,
+                    &compiled.relocs,
+                    &names,
+                )?;
                 at
             }
             None => 0,
@@ -160,6 +201,26 @@ impl PicCompiler {
         Ok(Arc::clone(self.lock().entry(helper.name).or_insert(object)))
     }
 
+    fn thunk(&self, func: &Function, sole_entry: bool) -> crate::Result<Arc<CompiledThunk>> {
+        // Keep one template per entry shape. The body and guest PC are relocated per region.
+        let slot = &self.thunks[usize::from(sole_entry)];
+        let lock = || slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = lock().as_ref().filter(|t| t.stencil == func.stencil) {
+            return Ok(Arc::clone(hit));
+        }
+        let mut ctx = cranelift_codegen::Context::for_function(func.clone());
+        let compiled = ctx
+            .compile(&*self.isa, &mut ControlPlane::default())
+            .map_err(|e| crate::MicroliftError::CraneliftError(format!("{:?}", e.inner)))?;
+        let thunk = Arc::new(CompiledThunk {
+            stencil: func.stencil.clone(),
+            text: compiled.code_buffer().to_vec(),
+            relocs: compiled.buffer.relocs().to_vec(),
+        });
+        *lock() = Some(Arc::clone(&thunk));
+        Ok(thunk)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Arc<CodeObject>>> {
         self.helpers.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -185,11 +246,23 @@ impl PicCompiler {
         let map = source_map
             .map(|source_map| GuestCodeMap::from_compiled(compiled, source_map))
             .unwrap_or_default();
-        let relocs: Vec<MachReloc> = compiled.buffer.relocs().to_vec();
+        let relocs = compiled.buffer.relocs().to_vec();
+        Self::relocate(object, start, branches, &ctx.func.params, &relocs, names)?;
+        Ok(map)
+    }
+
+    fn relocate(
+        object: &mut CodeObject,
+        start: u32,
+        branches: &mut Vec<Branch>,
+        params: &FunctionParameters,
+        relocs: &[MachReloc],
+        names: &dyn Fn(UserExternalName) -> crate::Result<GotTarget>,
+    ) -> crate::Result<()> {
         for (index, reloc) in relocs.iter().enumerate() {
             if let Some(kind) = BranchKind::of(reloc.kind)
                 && let RelocTarget::ExternalName(ExternalName::User(user)) = &reloc.target
-                && let name = &ctx.func.params.user_named_funcs()[*user]
+                && let name = &params.user_named_funcs()[*user]
                 && name.namespace == 0
             {
                 branches.push(Branch {
@@ -225,9 +298,7 @@ impl PicCompiler {
                 ));
             };
             let target = match name {
-                ExternalName::User(user) => {
-                    names(ctx.func.params.user_named_funcs()[*user].clone())?
-                }
+                ExternalName::User(user) => names(params.user_named_funcs()[*user].clone())?,
                 ExternalName::LibCall(libcall) => GotTarget::Host(HostSymbol::libcall(
                     &(cranelift_module::default_libcall_names())(*libcall),
                 )),
@@ -247,7 +318,7 @@ impl PicCompiler {
                 addend,
             });
         }
-        Ok(map)
+        Ok(())
     }
 }
 

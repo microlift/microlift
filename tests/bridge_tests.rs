@@ -380,3 +380,34 @@ fn fast_import_tail_jump_calls_inline_then_returns() {
     assert_eq!(out.ctx.rax, 42);
     assert_eq!(out.ctx.rsp, out.initial_rsp + 8);
 }
+
+#[test]
+fn a_fast_import_preserves_pinned_vectors_and_returns_in_rax() {
+    use microlift::arch::x86_64::pin;
+    use microlift::core::link::BlockLinkConfig;
+    use microlift::core::pin::PinnedAbi;
+
+    let abi = PinnedAbi::new()
+        .with(pin::RSP)
+        .with(pin::RAX)
+        .with(pin::xmm(0))
+        .with(pin::xmm(15));
+    let out = LiftTest::new(&CALL_IMPORT_RET)
+        .no_unicorn()
+        .reg(|c| {
+            c.rdi = 21;
+            c.xmm[0] = [1, 2];
+            c.xmm[15] = [3, 4];
+        })
+        .with_config(|c| {
+            c.use_vector_xmm = true;
+            c.block_link = Some(BlockLinkConfig::new(1024).pinned(abi));
+            c.set_import_registry(std::sync::Arc::new(FastRegistry));
+        })
+        .run();
+
+    assert_eq!(out.exit, ExitReason::Return);
+    assert_eq!(out.ctx.rax, 42);
+    assert_eq!(out.ctx.xmm[0], [1, 2]);
+    assert_eq!(out.ctx.xmm[15], [3, 4]);
+}

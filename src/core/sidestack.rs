@@ -15,8 +15,8 @@
 //!   does a `CALL` to the next instruction, which only reads the PC. A far `RET` pops like a
 //!   near one, though the far `CALL` before it pushed nothing.
 //! - The top pair's address is in Cranelift's pinned register, so the ISA needs
-//!   `enable_pinned_reg`. It is in the context whenever host code runs, like a pinned guest
-//!   register ([`crate::core::pin`]). The entry thunk gives the host its register back.
+//!   `enable_pinned_reg`. It is in the context whenever host code runs.
+//!   The entry thunk gives the host its register back.
 //! - Nothing is on the host stack across a guest call. Regions are `tail_linked` functions,
 //!   whose own return address is on the stack, as each linked call overwrites the link register.
 //! - The stack wraps: deep recursion overwrites the oldest pairs, whose `RET`s then miss.
@@ -169,7 +169,7 @@ impl<A: GuestArch> LiftEngine<'_, A> {
     }
 
     /// Store the top in the context, for host code about to run.
-    pub(super) fn publish_side_stack(&mut self) {
+    pub(crate) fn publish_side_stack(&mut self) {
         if let Some((_, offsets)) = self.side_stack() {
             let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
             let top = self.builder.ins().get_pinned_reg(types::I64);

@@ -2,11 +2,12 @@ use crate::MicroliftError;
 use crate::arch::x86_64::X86_64;
 use crate::arch::x86_64::abi::x86_reg;
 use crate::arch::x86_64::decode::pointer_slot;
+use crate::arch::x86_64::pin;
 use crate::arch::x86_64::semantics::helpers::size_to_type;
 use crate::context::{ExitReason, TransferKind};
 use crate::core::GuestArch;
 use crate::core::abi::ArgLocation;
-use crate::core::bridge::ImportKind;
+use crate::core::bridge::{ImportKind, RegMask};
 use crate::core::{FastCall, LinkableExit, RegionDispatch, fat_to_cl_type};
 use crate::function_traits::FunctionArgumentType;
 use crate::lifter::Lifter;
@@ -433,7 +434,7 @@ impl<'a> Lifter<'a> {
     /// # A fast import must not touch the `RegisterContext`
     ///
     /// Reading or writing it, directly or by re-entering guest code against it, is **undefined behaviour**:
-    /// nothing is published or reloaded, and the region overwrites whatever the callee left there.
+    /// guest state stays live in SSA across the call.
     /// Use a [bridge](crate::core::bridge) or a slow import instead. The rule also underwrites [`crate::core::regsync`]:
     /// a register the region never defined still holds its entry value past a fast call.
     fn emit_fast_import_call(&mut self, fast_call: FastCall) -> crate::Result<()> {
@@ -462,10 +463,7 @@ impl<'a> Lifter<'a> {
             call_args.push(self.load_fast_call_arg(ty, loc)?);
         }
 
-        // Pinned registers must be in the context while host code runs; it may read the stack or re-enter guest code.
-        // Not the flags: a fast import reads none, and x86 calls do not preserve them for re-entered code.
-        self.publish_pinned_registers()?;
-
+        self.publish_fast_call_stack()?;
         let call = self.builder.ins().call(target, &call_args);
 
         let results: Vec<Value> = self.builder.inst_results(call).to_vec();
@@ -475,6 +473,15 @@ impl<'a> Lifter<'a> {
             self.store_fast_call_result(ret_ty, loc, ret_val)?;
         }
 
+        Ok(())
+    }
+
+    pub(super) fn publish_fast_call_stack(&mut self) -> crate::Result<()> {
+        // Keep the stack visible to the host. Fast imports cannot inspect guest registers.
+        if self.is_pinned(pin::RSP) {
+            self.sync_regs_masked(RegMask::gpr(pin::RSP.index as u8))?;
+        }
+        self.publish_side_stack();
         Ok(())
     }
 

@@ -330,6 +330,17 @@ impl GuestArch for X86_64 {
         decode::control_flow(i)
     }
 
+    fn vector_operands(inst: &Instruction) -> u16 {
+        let mut mask = 0;
+        for i in 0..inst.op_count() {
+            let reg = inst.op_register(i);
+            if reg.is_xmm() && reg.number() < 16 {
+                mask |= 1 << reg.number();
+            }
+        }
+        mask
+    }
+
     fn instruction_effects(i: &Self::Instr) -> Option<crate::arch::InstructionEffects> {
         Some(decode::instruction_effects(i))
     }

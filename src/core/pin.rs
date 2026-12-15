@@ -6,6 +6,8 @@
 //!   the host keeps once per entry rather than every link saving it again.
 //! - Every region sharing a link table must use the **same** [`PinnedAbi`]; nothing checks at run time.
 //! - Full `sync_to_context` skips pinned slots; masked syncs never do.
+//! - With lazy vectors, a final integer argument says whether v0-v15 hold guest state.
+//!   The PIC entry prefix reconciles the incoming state with each body's signature.
 
 use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
@@ -51,6 +53,7 @@ impl PinnedReg {
 pub struct PinnedAbi {
     slots: [PinnedReg; MAX_PINNED_SLOTS],
     len: u8,
+    lazy_vectors: bool,
 }
 
 impl Default for PinnedAbi {
@@ -65,6 +68,7 @@ impl PinnedAbi {
         Self {
             slots: [PinnedReg::gpr(0); MAX_PINNED_SLOTS],
             len: 0,
+            lazy_vectors: false,
         }
     }
 
@@ -92,6 +96,18 @@ impl PinnedAbi {
             self = self.with(reg);
         }
         self
+    }
+
+    /// AArch64 PIC links with all 16 vectors in order and no host call frames.
+    /// The final GPR carries the location of the vector bank across links.
+    #[must_use]
+    pub fn with_lazy_vectors(mut self) -> Self {
+        self.lazy_vectors = true;
+        self
+    }
+
+    pub fn lazy_vectors(&self) -> bool {
+        self.lazy_vectors
     }
 
     pub fn slots(&self) -> &[PinnedReg] {
@@ -130,7 +146,7 @@ impl PinnedAbi {
             return Ok(());
         };
         // The context pointer takes a GPR slot.
-        let gprs = self.count(RegClass::Gpr) + 1;
+        let gprs = self.count(RegClass::Gpr) + 1 + usize::from(self.lazy_vectors);
         let vectors = self.count(RegClass::Vector);
         if gprs > budget.gpr as usize
             || vectors > budget.vector as usize
@@ -159,6 +175,10 @@ pub struct RegisterBudget {
     pub total: u8,
 }
 
+pub(crate) const AARCH64_TAIL_GPRS: &[u8] = &[
+    2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 19, 20, 22, 23, 24, 25, 26, 27, 28,
+];
+
 impl RegisterBudget {
     /// `None` for targets not recorded here (nothing is linted).
     pub fn for_arch(arch: Architecture) -> Option<Self> {
@@ -166,7 +186,7 @@ impl RegisterBudget {
             // x2-x7, x9-x15, x19, x20, x22-x28 and v0-v15: the fork passes in the callee-saved
             // registers too, since these conventions save nothing.
             Architecture::Aarch64(_) => Some(Self {
-                gpr: 22,
+                gpr: AARCH64_TAIL_GPRS.len() as u8,
                 vector: 16,
                 total: 38,
             }),
@@ -257,6 +277,7 @@ mod tests {
         let gpr = RegisterBudget::for_arch(arch).expect("aarch64 has a budget").gpr;
         let full = PinnedAbi::new().with_all((0..u16::from(gpr) - 1).map(PinnedReg::gpr));
         assert!(full.check_budget(arch).is_ok(), "{gpr} slots counting the context pointer");
+        assert!(full.with_lazy_vectors().check_budget(arch).is_err());
         let one_too_many = full.with(PinnedReg::gpr(u16::from(gpr) - 1));
         assert!(one_too_many.check_budget(arch).is_err());
     }

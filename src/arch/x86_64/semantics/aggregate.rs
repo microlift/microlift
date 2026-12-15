@@ -55,7 +55,7 @@ impl Lifter<'_> {
                 _ => unreachable!(),
             }
         }
-        self.publish_pinned_registers()?;
+        self.publish_fast_call_stack()?;
         let call = self.builder.ins().call(target, &args);
         let results = self.builder.inst_results(call).to_vec();
         match (&plan.result, &plan.guest_result) {

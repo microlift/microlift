@@ -36,7 +36,11 @@ impl<'a> Lifter<'a> {
 
         // The masked sync already published any flags the bridge reads.
         self.sync_regs_masked(reads)?;
-        self.publish_pinned_registers()?;
+        if reads == RegMask::ALL {
+            self.publish_side_stack();
+        } else {
+            self.publish_pinned_registers()?;
+        }
         self.flush_rip_and_reason(pc, reason)?;
 
         let call = self.emit_bridge_invoke(bridge, &[ctx_ptr, callee])?;
