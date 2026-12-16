@@ -2,8 +2,11 @@
 //!
 //! Byte-at-a-time table algorithm over [`CRC32C_TABLE`], emitted as a read-only [`DataObject`](crate::core::DataObject).
 //! Each width is outlined into a shared helper ([`Crc32Kernel`]); the table base is a parameter, not a symbol.
+//! Under [`Spec::Crc32c`] it is the `x86_crc32` opcode instead.
 
+use super::helpers::size_to_type;
 use crate::MicroliftError;
+use crate::core::specialize::Spec;
 use crate::lifter::Lifter;
 use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
@@ -167,17 +170,22 @@ impl<'a> Lifter<'a> {
         })?;
 
         let src = self.read_operand(instruction, 1, src_size)?;
-        let src64 = if self.builder.func.dfg.value_type(src) == types::I64 {
-            src
-        } else {
-            self.builder.ins().uextend(types::I64, src)
-        };
 
         let dst_reg = self.operand_register(instruction, 0);
         let dst = self.get_reg_val(dst_reg)?;
         let crc = self.narrow_to(types::I32, dst);
 
-        let result = self.crc32_kernel(kernel, crc, src64);
+        let result = if self.specialized(Spec::Crc32c) {
+            let data = self.narrow_to(size_to_type(src_size), src);
+            self.builder.ins().x86_crc32(crc, data)
+        } else {
+            let src64 = if self.builder.func.dfg.value_type(src) == types::I64 {
+                src
+            } else {
+                self.builder.ins().uextend(types::I64, src)
+            };
+            self.crc32_kernel(kernel, crc, src64)
+        };
 
         if dst_reg.size() == 8 {
             let wide = self.builder.ins().uextend(types::I64, result);

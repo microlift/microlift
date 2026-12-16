@@ -731,7 +731,7 @@ pub fn run_test(bytes: &[u8], ctx: RegisterContext) -> RegisterContext {
 pub mod prelude {
     pub use super::{Harness, LiftTest, Opt, RetAddr, RunOutcome, TestError, run_test};
     pub use crate::context::{ExitReason, RegisterContext};
-    pub use crate::core::specialize::{Spec, SpecTarget, Specialization};
+    pub use crate::core::specialize::{IsaFeatures, Spec, SpecTarget, Specialization};
     pub use crate::core::{AddressMode, Atomic128Mode, GeneratedNan, VmResumptionPoints};
 }
 

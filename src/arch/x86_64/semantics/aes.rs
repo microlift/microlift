@@ -2,8 +2,10 @@
 //!
 //! Table-driven: S-box, inverse and `xtime` tables are `const fn`-built and emitted as one read-only [`DataObject`](crate::core::DataObject).
 //! Not constant-time: load addresses depend on the state.
-//! Each instruction is an outlined [`AesKernel`].
+//! Each instruction is an outlined [`AesKernel`], except under [`Spec::Aes`], where all but
+//! `AESKEYGENASSIST` (no single Arm instruction) are their `x86_aes*` opcodes.
 
+use crate::core::specialize::Spec;
 use crate::lifter::Lifter;
 use cranelift::prelude::*;
 use cranelift_codegen::isa::CallConv;
@@ -356,6 +358,13 @@ impl<'a> Lifter<'a> {
         kernel: AesKernel,
     ) -> crate::Result<()> {
         let dst = self.xmm_operand_index(instruction, 0, kernel.symbol())?;
+        if self.specialized(Spec::Aes) {
+            let state = self.get_xmm_vec(dst);
+            let key = self.read_xmm_src_vec(instruction, 1)?;
+            let result = self.native_aes(kernel, state, Some(key));
+            self.set_xmm_vec(dst, result);
+            return Ok(());
+        }
         let (key_lo, key_hi) = self.read_xmm_src(instruction, 1)?;
         let lo = self.get_xmm_lo(dst);
         let hi = self.get_xmm_hi(dst);
@@ -369,6 +378,12 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_aesimc(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let kernel = AesKernel::InvMixColumns;
         let dst = self.xmm_operand_index(instruction, 0, kernel.symbol())?;
+        if self.specialized(Spec::Aes) {
+            let src = self.read_xmm_src_vec(instruction, 1)?;
+            let result = self.native_aes(kernel, src, None);
+            self.set_xmm_vec(dst, result);
+            return Ok(());
+        }
         let (lo, hi) = self.read_xmm_src(instruction, 1)?;
         let (res_lo, res_hi) = self.aes_kernel(kernel, &[lo, hi]);
         self.set_xmm_lo(dst, res_lo);
@@ -390,6 +405,22 @@ impl<'a> Lifter<'a> {
         self.set_xmm_lo(dst, res_lo);
         self.set_xmm_hi(dst, res_hi);
         Ok(())
+    }
+
+    /// A round, given its `key`, or `AESIMC` as its CLIF opcode, over `I64X2` registers.
+    fn native_aes(&mut self, kernel: AesKernel, x: Value, key: Option<Value>) -> Value {
+        let x = self.vec_bitcast(x, types::I8X16);
+        let key = key.map(|key| self.vec_bitcast(key, types::I8X16));
+        let ins = self.builder.ins();
+        let result = match (kernel, key) {
+            (AesKernel::Enc, Some(key)) => ins.x86_aesenc(x, key),
+            (AesKernel::EncLast, Some(key)) => ins.x86_aesenclast(x, key),
+            (AesKernel::Dec, Some(key)) => ins.x86_aesdec(x, key),
+            (AesKernel::DecLast, Some(key)) => ins.x86_aesdeclast(x, key),
+            (AesKernel::InvMixColumns, None) => ins.x86_aesimc(x),
+            _ => unreachable!("{kernel:?} has no opcode with these operands"),
+        };
+        self.vec_bitcast(result, types::I64X2)
     }
 
     /// Emit one AES kernel as a call to the shared helper, or inline when outlining is off.
