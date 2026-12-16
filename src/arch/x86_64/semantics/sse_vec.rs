@@ -4,7 +4,7 @@
 //! handlers call [`Lifter::vec_mode`] and emit a native `I64X2` sequence instead.
 //! [`Lifter::vec_shuffle`] is the key primitive: most shuffles/unpacks are a lift-time constant permutation of two inputs.
 
-use super::sse::{F32_INDEFINITE, F64_INDEFINITE};
+use super::sse::{F32_INDEFINITE, F64_INDEFINITE, Rounding, round_before_conversion};
 use crate::core::GeneratedNan;
 use crate::lifter::Lifter;
 use cranelift::codegen::ir::ConstantData;
@@ -160,13 +160,9 @@ impl<'a> Lifter<'a> {
 
     /// Convert a float vector to signed integer lanes with x86's out-of-range behaviour; twin of [`Lifter::fp_to_sint_x86`](super::sse).
     /// Saturation already gives `INT_MIN`; only NaN or too-positive lanes are patched to the indefinite.
-    pub(super) fn vec_fp_to_sint_x86(&mut self, x: Value, ity: Type, truncate: bool) -> Value {
+    pub(super) fn vec_fp_to_sint_x86(&mut self, x: Value, ity: Type, rounding: Rounding) -> Value {
         let fty = self.builder.func.dfg.value_type(x);
-        let x = if truncate {
-            x
-        } else {
-            self.builder.ins().nearest(x)
-        };
+        let x = round_before_conversion(&mut self.builder, rounding, x);
         let sat = self.builder.ins().fcvt_to_sint_sat(ity, x);
 
         let limit = if fty.lane_type() == types::F32 {

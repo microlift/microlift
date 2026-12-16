@@ -43,7 +43,7 @@ fn cases() -> Vec<Case> {
         });
     };
 
-    // ROUNDPS/ROUNDPD imm8[2:0] selects the mode (bit 2 = MXCSR -> nearest); sweep all eight.
+    // ROUNDPS/ROUNDPD imm8[2:0] selects the mode (bit 2 = MXCSR.RC); sweep all eight.
     for imm in 0..8u8 {
         let m = Spec::PackedFpRound;
         push(

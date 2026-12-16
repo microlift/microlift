@@ -429,6 +429,177 @@ fn test_feholdexcept_shape() {
     assert_eq!(out.mxcsr, 0x1F80, "and the live one is masked and cleared");
 }
 
+// --------------------------------------------------------- Rounding control --
+
+/// `MXCSR` with `RC` set to each of nearest, down, up and toward zero.
+const RC_MODES: [u32; 4] = [
+    MXCSR_RESET,
+    MXCSR_RESET | 1 << 13,
+    MXCSR_RESET | 2 << 13,
+    MXCSR_RESET | 3 << 13,
+];
+
+/// Run `bytes` once per `RC`, with `setup` filling the context, and collect `read` from each.
+fn per_rc<T>(
+    bytes: &[u8],
+    vector: bool,
+    setup: impl Fn(&mut RegisterContext),
+    read: impl Fn(&RegisterContext) -> T,
+) -> [T; 4] {
+    RC_MODES.map(|mxcsr| {
+        let mut ctx = RegisterContext::default();
+        ctx.mxcsr = mxcsr;
+        setup(&mut ctx);
+        read(&LiftTest::new(bytes).ctx(ctx).vector_xmm(vector).run().ctx)
+    })
+}
+
+#[test]
+fn cvtsd2si_rounds_per_mxcsr_rc() {
+    // cvtsd2si rax, xmm0 ; ret
+    let bytes = [0xF2, 0x48, 0x0F, 0x2D, 0xC0, 0xC3];
+    for (x, want) in [(2.5f64, [2i64, 2, 3, 2]), (-2.5, [-2, -3, -2, -2])] {
+        let got = per_rc(
+            &bytes,
+            false,
+            |c| c.xmm[0][0] = x.to_bits(),
+            |c| c.rax as i64,
+        );
+        assert_eq!(got, want, "cvtsd2si {x}");
+    }
+}
+
+/// The x86bench `fp_mxcsr_switch` shape: the `LDMXCSR` and the conversion share a region.
+#[test]
+fn cvtsd2si_sees_an_ldmxcsr_earlier_in_the_region() {
+    let (mut buf, va) = scratch();
+    buf[0..4].copy_from_slice(&(MXCSR_RESET | 2 << 13).to_le_bytes());
+    // ldmxcsr [rsi] ; cvtsd2si rax, xmm0 ; ret
+    let bytes = [0x0F, 0xAE, 0x16, 0xF2, 0x48, 0x0F, 0x2D, 0xC0, 0xC3];
+    let mut ctx = RegisterContext::default();
+    ctx.rsi = va;
+    ctx.xmm[0][0] = 2.25f64.to_bits();
+    assert_eq!(run_test(&bytes, ctx).rax, 3);
+}
+
+#[test]
+fn cvttsd2si_truncates_whatever_the_rc() {
+    // cvttsd2si rax, xmm0 ; ret
+    let bytes = [0xF2, 0x48, 0x0F, 0x2C, 0xC0, 0xC3];
+    let got = per_rc(
+        &bytes,
+        false,
+        |c| c.xmm[0][0] = (-2.75f64).to_bits(),
+        |c| c.rax as i64,
+    );
+    assert_eq!(got, [-2; 4]);
+}
+
+#[test]
+fn cvtps2dq_rounds_per_mxcsr_rc_in_both_xmm_modes() {
+    // cvtps2dq xmm0, xmm0 ; ret
+    let bytes = [0x66, 0x0F, 0x5B, 0xC0, 0xC3];
+    let lanes = [1.5f32, -1.5, 2.5, -0.5];
+    let pack = |a: f32, b: f32| u64::from(a.to_bits()) | u64::from(b.to_bits()) << 32;
+    let want = [[2, -2, 2, 0], [1, -2, 2, -1], [2, -1, 3, 0], [1, -1, 2, 0]];
+    for vector in [false, true] {
+        let got = per_rc(
+            &bytes,
+            vector,
+            |c| c.xmm[0] = [pack(lanes[0], lanes[1]), pack(lanes[2], lanes[3])],
+            |c| {
+                let [lo, hi] = c.xmm[0];
+                [lo as i32, (lo >> 32) as i32, hi as i32, (hi >> 32) as i32]
+            },
+        );
+        assert_eq!(got, want, "vector_xmm {vector}");
+    }
+}
+
+#[test]
+fn roundsd_imm_bit_2_uses_mxcsr_rc() {
+    // roundsd xmm0, xmm0, 0b0100 ; ret
+    let bytes = [0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x04, 0xC3];
+    let got = per_rc(
+        &bytes,
+        false,
+        |c| c.xmm[0][0] = (-1.5f64).to_bits(),
+        |c| f64::from_bits(c.xmm[0][0]),
+    );
+    assert_eq!(got, [-2.0, -2.0, -1.0, -1.0]);
+}
+
+#[test]
+fn cvtsi2sd_rounds_an_inexact_quadword_per_mxcsr_rc() {
+    // cvtsi2sd xmm0, rax ; ret
+    let bytes = [0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0xC3];
+    let two_53 = 2f64.powi(53);
+    let cases = [
+        (1i64 << 53 | 1, [two_53, two_53, two_53 + 2.0, two_53]),
+        (
+            -(1i64 << 53 | 1),
+            [-two_53, -two_53 - 2.0, -two_53, -two_53],
+        ),
+        // Nearest overflows to 2^63, which no i64 reaches.
+        (
+            i64::MAX,
+            [
+                2f64.powi(63),
+                2f64.powi(63) - 1024.0,
+                2f64.powi(63),
+                2f64.powi(63) - 1024.0,
+            ],
+        ),
+    ];
+    for (x, want) in cases {
+        let got = per_rc(
+            &bytes,
+            false,
+            |c| c.rax = x as u64,
+            |c| f64::from_bits(c.xmm[0][0]),
+        );
+        assert_eq!(got, want, "cvtsi2sd {x}");
+    }
+}
+
+#[test]
+fn cvtsi2ss_and_cvtdq2ps_round_per_mxcsr_rc() {
+    let x = (1 << 24) + 1;
+    let want = [16777216.0f32, 16777216.0, 16777218.0, 16777216.0];
+    // cvtsi2ss xmm0, eax ; ret
+    let scalar = [0xF3, 0x0F, 0x2A, 0xC0, 0xC3];
+    let got = per_rc(
+        &scalar,
+        false,
+        |c| c.rax = x as u64,
+        |c| f32::from_bits(c.xmm[0][0] as u32),
+    );
+    assert_eq!(got, want, "cvtsi2ss");
+    // cvtdq2ps xmm0, xmm0 ; ret
+    let packed = [0x0F, 0x5B, 0xC0, 0xC3];
+    let neg = (-x) as u32 as u64;
+    for vector in [false, true] {
+        let got = per_rc(
+            &packed,
+            vector,
+            |c| c.xmm[0] = [x as u64 | neg << 32, 0],
+            |c| {
+                [
+                    f32::from_bits(c.xmm[0][0] as u32),
+                    f32::from_bits((c.xmm[0][0] >> 32) as u32),
+                ]
+            },
+        );
+        let want = [
+            [16777216.0, -16777216.0],
+            [16777216.0, -16777218.0],
+            [16777218.0, -16777216.0],
+            [16777216.0, -16777216.0],
+        ];
+        assert_eq!(got, want, "cvtdq2ps vector_xmm {vector}");
+    }
+}
+
 // ------------------------------------------------------ Unicorn differential --
 
 /// `MXCSR` is moved through EAX since `CpuState` lacks it.

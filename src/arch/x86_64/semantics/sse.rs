@@ -5,7 +5,7 @@
 //! vector mode takes fast paths from [`sse_vec`](super::sse_vec). Lane access: [`crate::lifter::Lifter::get_xmm_lo`]/`get_xmm_hi`.
 
 use crate::MicroliftError;
-use crate::arch::x86_64::context::{MXCSR_MASK, RegisterContext};
+use crate::arch::x86_64::context::{MXCSR_MASK, MXCSR_RC_BITS, MXCSR_RC_SHIFT, RegisterContext};
 use crate::arch::x86_64::semantics::helpers::xmm_register_index;
 use crate::arch::x86_64::semantics::sse_vec::{B, PackedFpOp};
 use crate::core::GeneratedNan;
@@ -90,26 +90,36 @@ pub(super) fn fdiv_x86<'a>(
     move |b, x, y| fp_arith_x86(nan, b, x, y, |b, x, y| b.ins().fdiv(x, y))
 }
 
-/// The rounding a `ROUND*` instruction's `imm8` selects.
+/// A rounding direction, numbered as `MXCSR.RC` and `ROUND*`'s `imm8[1:0]` encode it.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum RoundMode {
     /// Ties to even - the IEEE default, and x86's reset MXCSR mode.
-    Nearest,
+    Nearest = 0b00,
     /// Toward negative infinity.
-    Floor,
+    Floor = 0b01,
     /// Toward positive infinity.
-    Ceil,
+    Ceil = 0b10,
     /// Toward zero.
-    Trunc,
+    Trunc = 0b11,
 }
 
-/// Decode `imm8[2:0]` of a `ROUND*` instruction.
-/// Bit 2 ("use MXCSR") resolves to nearest-even since no arithmetic consults MXCSR; bit 3 (precision exception) is unobservable.
-pub(super) fn round_mode(imm: u8) -> RoundMode {
-    if imm & 0b100 != 0 {
-        return RoundMode::Nearest;
-    }
-    match imm & 0b11 {
+/// Where a rounding takes its direction from.
+#[derive(Copy, Clone)]
+pub(super) enum Rounding {
+    Fixed(RoundMode),
+    /// `MXCSR.RC` read at run time, an `I32` holding a [`RoundMode`] discriminant.
+    Mxcsr(Value),
+}
+
+/// `ROUND*` `imm8` bit 2: take the direction from `MXCSR.RC`, not `imm8[1:0]`.
+const ROUND_IMM_USE_MXCSR: u8 = 0b100;
+
+/// `ROUND*` `imm8[1:0]`: the direction when bit 2 is clear.
+const ROUND_IMM_MODE: u8 = 0b11;
+
+/// Decode `imm8[1:0]` of a `ROUND*` instruction; bit 3 (precision exception) is unobservable.
+fn imm_round_mode(imm: u8) -> RoundMode {
+    match imm & ROUND_IMM_MODE {
         0b00 => RoundMode::Nearest,
         0b01 => RoundMode::Floor,
         0b10 => RoundMode::Ceil,
@@ -124,6 +134,42 @@ pub(super) fn apply_round(b: &mut FunctionBuilder, mode: RoundMode, x: Value) ->
         RoundMode::Floor => b.ins().floor(x),
         RoundMode::Ceil => b.ins().ceil(x),
         RoundMode::Trunc => b.ins().trunc(x),
+    }
+}
+
+/// Round a float (scalar or vector) to an integral value per `rounding`.
+pub(super) fn apply_rounding(b: &mut FunctionBuilder, rounding: Rounding, x: Value) -> Value {
+    let rc = match rounding {
+        Rounding::Fixed(mode) => return apply_round(b, mode, x),
+        Rounding::Mxcsr(rc) => rc,
+    };
+    let mut r = apply_round(b, RoundMode::Nearest, x);
+    for mode in [RoundMode::Floor, RoundMode::Ceil, RoundMode::Trunc] {
+        let chosen = b.ins().icmp_imm_u(IntCC::Equal, rc, mode as i64);
+        let rounded = apply_round(b, mode, x);
+        r = b.ins().select(chosen, rounded, r);
+    }
+    r
+}
+
+/// Significand bits, implicit bit included, of `fty`'s lanes: the widest integer magnitude converted exactly.
+fn float_digits(fty: Type) -> u32 {
+    if fty.lane_type() == types::F32 {
+        f32::MANTISSA_DIGITS
+    } else {
+        f64::MANTISSA_DIGITS
+    }
+}
+
+/// Round `x` for a float-to-integer conversion, whose `fcvt_to_sint_sat` truncates anyway.
+pub(super) fn round_before_conversion(
+    b: &mut FunctionBuilder,
+    rounding: Rounding,
+    x: Value,
+) -> Value {
+    match rounding {
+        Rounding::Fixed(RoundMode::Trunc) => x,
+        rounding => apply_rounding(b, rounding, x),
     }
 }
 
@@ -1771,7 +1817,7 @@ impl<'a> Lifter<'a> {
         self.packed_single_arith(instruction, "mulps", fmul_x86(nan))
     }
 
-    /// CVTSI2SS - convert a signed integer to a scalar single-precision float.
+    /// CVTSI2SS - convert a signed integer to a scalar single-precision float, rounding per `MXCSR.RC`.
     ///
     /// - `CVTSI2SS xmm, r/m32`: `dst[31:0] = (f32)(i32)src`
     /// - `CVTSI2SS xmm, r/m64` (REX.W): `dst[31:0] = (f32)(i64)src`
@@ -1780,7 +1826,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsi2ss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2ss")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2ss")?;
-        let f = self.builder.ins().fcvt_from_sint(types::F32, src);
+        let f = self.sint_to_fp_x86(src, types::F32);
         let bits32 = self
             .builder
             .ins()
@@ -1790,7 +1836,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// CVTSS2SI / CVTTSS2SI - convert a scalar single-precision float to a
-    /// signed integer, rounding to nearest-even (`CVTSS2SI`) or truncating
+    /// signed integer, rounding per `MXCSR.RC` (`CVTSS2SI`) or truncating
     /// toward zero (`CVTTSS2SI`).
     ///
     /// - `CVT[T]SS2SI r32, xmm/m32`: `dst = (i32)round(src)`
@@ -2505,17 +2551,17 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with the mode chosen by `imm8`, not MXCSR;
-    /// scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
+    /// ROUNDSD / ROUNDSS / ROUNDPD / ROUNDPS - SSE4.1 rounding with the mode chosen by `imm8` (or by `MXCSR.RC`
+    /// when bit 2 is set); scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
-        let mode = round_mode(instruction.immediate8());
+        let rounding = self.imm_rounding(instruction.immediate8());
         let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = apply_rounding(&mut self.builder, rounding, x);
         let bits = self
             .builder
             .ins()
@@ -2527,13 +2573,13 @@ impl<'a> Lifter<'a> {
     /// ROUNDSS - see [`Self::handle_roundsd`]; bits[127:32] are preserved.
     pub(super) fn handle_roundss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundss")?;
-        let mode = round_mode(instruction.immediate8());
+        let rounding = self.imm_rounding(instruction.immediate8());
         let src_bits = self.read_scalar_f32_bits(instruction, 1, "roundss")?;
         let x = self
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = apply_round(&mut self.builder, mode, x);
+        let r = apply_rounding(&mut self.builder, rounding, x);
         let bits = self
             .builder
             .ins()
@@ -2544,13 +2590,14 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPD - both 64-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundpd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let mode = round_mode(instruction.immediate8());
-        if self.try_packed_round_spec(instruction, "roundpd", false, mode)? {
+        let rounding = self.imm_rounding(instruction.immediate8());
+        if self.try_packed_round_spec(instruction, "roundpd", false, rounding)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundpd")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_round(b, mode, x);
+        let round =
+            |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_rounding(b, rounding, x);
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &round);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2560,13 +2607,14 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPS - all four 32-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundps(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let mode = round_mode(instruction.immediate8());
-        if self.try_packed_round_spec(instruction, "roundps", true, mode)? {
+        let rounding = self.imm_rounding(instruction.immediate8());
+        if self.try_packed_round_spec(instruction, "roundps", true, rounding)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
-        let round = |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_round(b, mode, x);
+        let round =
+            |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_rounding(b, rounding, x);
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &round);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2648,7 +2696,7 @@ impl<'a> Lifter<'a> {
         Ok(src)
     }
 
-    /// CVTSI2SD - convert a signed integer to a scalar double-precision float.
+    /// CVTSI2SD - convert a signed integer to a scalar double-precision float, rounding per `MXCSR.RC`.
     ///
     /// - `CVTSI2SD xmm, r/m32`: `dst[63:0] = (f64)(i32)src`
     /// - `CVTSI2SD xmm, r/m64` (REX.W): `dst[63:0] = (f64)(i64)src`
@@ -2657,7 +2705,7 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cvtsi2sd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2sd")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2sd")?;
-        let f = self.builder.ins().fcvt_from_sint(types::F64, src);
+        let f = self.sint_to_fp_x86(src, types::F64);
         let bits = self
             .builder
             .ins()
@@ -2667,7 +2715,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// CVTSD2SI / CVTTSD2SI - convert a scalar double-precision float to a
-    /// signed integer, rounding to nearest-even or truncating toward zero.
+    /// signed integer, rounding per `MXCSR.RC` or truncating toward zero.
     ///
     /// The double-precision twin of [`Self::handle_cvtss2si`].
     pub(super) fn handle_cvtsd2si(
@@ -2732,17 +2780,123 @@ impl<'a> Lifter<'a> {
         self.builder.ins().bor(d0, d1)
     }
 
+    /// Convert a signed integer (scalar or vector) to `fty`, rounding an inexact result per `MXCSR.RC`.
+    fn sint_to_fp_x86(&mut self, x: Value, fty: Type) -> Value {
+        let nearest = self.builder.ins().fcvt_from_sint(fty, x);
+        let ity = self.builder.func.dfg.value_type(x);
+        let magnitude_bits = ity.lane_bits() - 1;
+        if magnitude_bits <= float_digits(fty) {
+            return nearest;
+        }
+        // Converting back is exact except at the 2^(n-1) that only a positive overflow rounds to.
+        let back = self.builder.ins().fcvt_to_sint_sat(ity, nearest);
+        let limit = self.float_const(fty, (1u64 << magnitude_bits) as f64);
+        let overflowed = self
+            .builder
+            .ins()
+            .fcmp(FloatCC::GreaterThanOrEqual, nearest, limit);
+        let greater = self.builder.ins().icmp(IntCC::SignedGreaterThan, back, x);
+        let less = self.builder.ins().icmp(IntCC::SignedLessThan, back, x);
+        let zero = self.builder.ins().iconst(ity.lane_type(), 0);
+        let zero = self.splat_if_vector(ity, zero);
+        let negative = self.builder.ins().icmp(IntCC::SignedLessThan, x, zero);
+
+        let mask_ty = fty.as_int();
+        let overflowed = self.lane_mask(overflowed, mask_ty);
+        let greater = self.lane_mask(greater, mask_ty);
+        let above = self.builder.ins().bor(overflowed, greater);
+        let below = self.lane_mask(less, mask_ty);
+        let negative = self.lane_mask(negative, mask_ty);
+        let rc = self.mxcsr_rc();
+        self.redirect_rounding(nearest, rc, above, below, negative)
+    }
+
+    /// Move `nearest`, the round-to-nearest result of an inexact conversion, one unit in the last place in the
+    /// direction `rc` selects. `above`/`below` say where it lies from the exact value and `negative` that value's
+    /// sign, as lane masks; rounding to nearest keeps the sign, so the step never crosses zero.
+    fn redirect_rounding(
+        &mut self,
+        nearest: Value,
+        rc: Value,
+        above: Value,
+        below: Value,
+        negative: Value,
+    ) -> Value {
+        let fty = self.builder.func.dfg.value_type(nearest);
+        let ity = fty.as_int();
+        let selects = |this: &mut Self, mode: RoundMode| {
+            let chosen = this.builder.ins().icmp_imm_u(IntCC::Equal, rc, mode as i64);
+            this.lane_mask(chosen, ity)
+        };
+        let floor = selects(self, RoundMode::Floor);
+        let ceil = selects(self, RoundMode::Ceil);
+        let trunc = selects(self, RoundMode::Trunc);
+        let positive = self.builder.ins().bnot(negative);
+
+        let b = &mut self.builder;
+        let trunc_down = b.ins().band(trunc, positive);
+        let trunc_up = b.ins().band(trunc, negative);
+        let down = b.ins().bor(floor, trunc_down);
+        let up = b.ins().bor(ceil, trunc_up);
+        let step_down = b.ins().band(above, down);
+        let step_up = b.ins().band(below, up);
+        let down_away = b.ins().band(step_down, negative);
+        let up_away = b.ins().band(step_up, positive);
+        let away = b.ins().bor(down_away, up_away);
+        let down_toward = b.ins().band(step_down, positive);
+        let up_toward = b.ins().band(step_up, negative);
+        let toward = b.ins().bor(down_toward, up_toward);
+
+        let bits = self.reinterpret(nearest, ity);
+        // A set mask lane is -1, so subtracting it adds one to the magnitude.
+        let bits = self.builder.ins().isub(bits, away);
+        let bits = self.builder.ins().iadd(bits, toward);
+        self.reinterpret(bits, fty)
+    }
+
+    /// `cond` (a scalar `icmp`/`fcmp` result, or a vector one already shaped like `ity`) as all-ones/zero lanes of `ity`.
+    fn lane_mask(&mut self, cond: Value, ity: Type) -> Value {
+        if self.builder.func.dfg.value_type(cond) == ity {
+            return cond;
+        }
+        let lane = self.builder.ins().bmask(ity.lane_type(), cond);
+        self.splat_if_vector(ity, lane)
+    }
+
+    fn splat_if_vector(&mut self, ty: Type, lane: Value) -> Value {
+        if ty.is_vector() {
+            self.builder.ins().splat(ty, lane)
+        } else {
+            lane
+        }
+    }
+
+    /// `v` as an `fty` constant, splatted for a vector type.
+    fn float_const(&mut self, fty: Type, v: f64) -> Value {
+        let lane = if fty.lane_type() == types::F32 {
+            self.builder.ins().f32const(v as f32)
+        } else {
+            self.builder.ins().f64const(v)
+        };
+        self.splat_if_vector(fty, lane)
+    }
+
+    /// The same bits as type `ty`.
+    fn reinterpret(&mut self, v: Value, ty: Type) -> Value {
+        if ty.is_vector() {
+            self.vec_bitcast(v, ty)
+        } else {
+            self.builder.ins().bitcast(ty, MemFlagsData::new(), v)
+        }
+    }
+
     /// Convert one float (`F32`/`F64`) to a signed integer (`I32`/`I64`) with x86's out-of-range behaviour:
     /// NaN, infinity or out of range gives the *integer indefinite* (`INT_MIN`). `fcvt_to_sint_sat` already does so on the negative
     /// side, so only `UnorderedOrGreaterThanOrEqual` against `2^(width-1)` is patched.
-    /// `truncate` selects `CVTT*`; plain `CVT*` rounds per MXCSR.RC, whose reset value is the only mode modelled.
-    fn fp_to_sint_x86(&mut self, x: Value, ty: Type, truncate: bool) -> Value {
+    /// `rounding` comes from [`Self::conversion_rounding`].
+    fn fp_to_sint_x86(&mut self, x: Value, ty: Type, rounding: Rounding) -> Value {
         let src_ty = self.builder.func.dfg.value_type(x);
-        let x = if truncate {
-            x
-        } else {
-            self.builder.ins().nearest(x)
-        };
+        let x = round_before_conversion(&mut self.builder, rounding, x);
 
         let sat = self.builder.ins().fcvt_to_sint_sat(ty, x);
         let (limit_f, indefinite) = if ty == types::I32 {
@@ -2794,7 +2948,8 @@ impl<'a> Lifter<'a> {
             .ins()
             .bitcast(src_ty, MemFlagsData::new(), src_bits);
 
-        let res = self.fp_to_sint_x86(x, ty, truncate);
+        let rounding = self.conversion_rounding(truncate);
+        let res = self.fp_to_sint_x86(x, ty, rounding);
         self.set_reg_val(dst_reg, res)
     }
 
@@ -2911,14 +3066,14 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// CVTDQ2PS - convert four packed signed dwords to four singles.
+    /// CVTDQ2PS - convert four packed signed dwords to four singles, rounding per `MXCSR.RC`.
     pub(super) fn handle_cvtdq2ps(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtdq2ps")?;
 
         if self.vec_mode() {
             let src = self.read_xmm_src_vec(instruction, 1)?;
             let a = self.vec_bitcast(src, types::I32X4);
-            let f = self.builder.ins().fcvt_from_sint(types::F32X4, a);
+            let f = self.sint_to_fp_x86(a, types::F32X4);
             let r = self.vec_bitcast(f, types::I64X2);
             self.set_xmm_vec(dst_idx, r);
             return Ok(());
@@ -2941,14 +3096,14 @@ impl<'a> Lifter<'a> {
 
     /// Convert the signed `I32` in `v` to an `f32`, returning its `I32` bits.
     fn sint32_to_f32_bits(&mut self, v: Value) -> Value {
-        let f = self.builder.ins().fcvt_from_sint(types::F32, v);
+        let f = self.sint_to_fp_x86(v, types::F32);
         self.builder
             .ins()
             .bitcast(types::I32, MemFlagsData::new(), f)
     }
 
     /// CVTPS2DQ / CVTTPS2DQ - convert four packed singles to four signed dwords,
-    /// rounding to nearest-even or truncating toward zero.
+    /// rounding per `MXCSR.RC` or truncating toward zero.
     pub(super) fn handle_cvtps2dq(
         &mut self,
         instruction: &Instruction,
@@ -2957,10 +3112,11 @@ impl<'a> Lifter<'a> {
         let who = if truncate { "cvttps2dq" } else { "cvtps2dq" };
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
 
+        let rounding = self.conversion_rounding(truncate);
         if self.vec_mode() {
             let src = self.read_xmm_src_vec(instruction, 1)?;
             let x = self.vec_bitcast(src, types::F32X4);
-            let r = self.vec_fp_to_sint_x86(x, types::I32X4, truncate);
+            let r = self.vec_fp_to_sint_x86(x, types::I32X4, rounding);
             let r = self.vec_bitcast(r, types::I64X2);
             self.set_xmm_vec(dst_idx, r);
             return Ok(());
@@ -2971,8 +3127,8 @@ impl<'a> Lifter<'a> {
         let mut halves = [src_lo, src_hi];
         for half in &mut halves {
             let (a, b) = self.split_dwords(*half);
-            let a = self.f32_bits_to_sint32(a, truncate);
-            let b = self.f32_bits_to_sint32(b, truncate);
+            let a = self.f32_bits_to_sint32(a, rounding);
+            let b = self.f32_bits_to_sint32(b, rounding);
             *half = self.pack_dwords(a, b);
         }
 
@@ -2982,12 +3138,12 @@ impl<'a> Lifter<'a> {
     }
 
     /// Convert the `f32` bit pattern in `bits` (an `I32`) to a signed `I32`.
-    fn f32_bits_to_sint32(&mut self, bits: Value, truncate: bool) -> Value {
+    fn f32_bits_to_sint32(&mut self, bits: Value, rounding: Rounding) -> Value {
         let x = self
             .builder
             .ins()
             .bitcast(types::F32, MemFlagsData::new(), bits);
-        self.fp_to_sint_x86(x, types::I32, truncate)
+        self.fp_to_sint_x86(x, types::I32, rounding)
     }
 
     /// CVTDQ2PD - convert the two signed dwords in the source's low 64 bits
@@ -3023,7 +3179,7 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// CVTPD2DQ / CVTTPD2DQ - convert two packed doubles to two signed dwords in `dst[63:0]` (nearest-even / truncating);
+    /// CVTPD2DQ / CVTTPD2DQ - convert two packed doubles to two signed dwords in `dst[63:0]` (`MXCSR.RC` / truncating);
     /// bits[127:64] are zeroed, as in [`Self::handle_cvtpd2ps`].
     pub(super) fn handle_cvtpd2dq(
         &mut self,
@@ -3033,6 +3189,7 @@ impl<'a> Lifter<'a> {
         let who = if truncate { "cvttpd2dq" } else { "cvtpd2dq" };
         let dst_idx = self.xmm_operand_index(instruction, 0, who)?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
+        let rounding = self.conversion_rounding(truncate);
 
         let mut out = [src_lo, src_hi];
         for v in &mut out {
@@ -3040,7 +3197,7 @@ impl<'a> Lifter<'a> {
                 .builder
                 .ins()
                 .bitcast(types::F64, MemFlagsData::new(), *v);
-            *v = self.fp_to_sint_x86(x, types::I32, truncate);
+            *v = self.fp_to_sint_x86(x, types::I32, rounding);
         }
         let res_lo = self.pack_dwords(out[0], out[1]);
         let zero = self.builder.ins().iconst(types::I64, 0);
@@ -3328,6 +3485,38 @@ impl<'a> Lifter<'a> {
         let ptr = self.mxcsr_mem_ptr(instruction, "stmxcsr")?;
         self.builder.ins().store(self.guest_flags, mxcsr, ptr, 0);
         Ok(())
+    }
+
+    /// `MXCSR.RC`, an `I32` holding a [`RoundMode`] discriminant.
+    fn mxcsr_rc(&mut self) -> Value {
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
+        let mxcsr = self.ctx_load(types::I32, ctx, off);
+        let rc = self.builder.ins().ushr_imm_u(mxcsr, MXCSR_RC_SHIFT as i64);
+        self.builder.ins().band_imm_u(rc, MXCSR_RC_BITS as i64)
+    }
+
+    /// `MXCSR.RC` as the rounding of the instruction being lifted.
+    pub(super) fn mxcsr_rounding(&mut self) -> Rounding {
+        Rounding::Mxcsr(self.mxcsr_rc())
+    }
+
+    /// The rounding a `ROUND*` `imm8` selects.
+    fn imm_rounding(&mut self, imm: u8) -> Rounding {
+        if imm & ROUND_IMM_USE_MXCSR != 0 {
+            self.mxcsr_rounding()
+        } else {
+            Rounding::Fixed(imm_round_mode(imm))
+        }
+    }
+
+    /// The rounding of a float-to-integer conversion: `CVTT*` truncates, plain `CVT*` follows `MXCSR.RC`.
+    fn conversion_rounding(&mut self, truncate: bool) -> Rounding {
+        if truncate {
+            Rounding::Fixed(RoundMode::Trunc)
+        } else {
+            self.mxcsr_rounding()
+        }
     }
 
     /// LDMXCSR m32 (and AVX alias `VLDMXCSR`) - load `MXCSR` from memory; reserved bits 31:16 are dropped (no `#GP` modelled).

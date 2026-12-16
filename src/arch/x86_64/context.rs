@@ -10,6 +10,11 @@ pub const MXCSR_RESET: u32 = 0x0000_1F80;
 /// [`crate::arch::x86_64::Lifter::handle_ldmxcsr`].
 pub const MXCSR_MASK: u32 = 0x0000_FFFF;
 
+/// Lowest bit of `MXCSR.RC`, the two-bit rounding control: 0 nearest-even, 1 down, 2 up, 3 toward zero.
+pub const MXCSR_RC_SHIFT: u32 = 13;
+/// `MXCSR.RC` once shifted down by [`MXCSR_RC_SHIFT`].
+pub const MXCSR_RC_BITS: u32 = 0b11;
+
 /// x87 control word after `FNINIT`/reset: exceptions masked, 64-bit precision, round-nearest.
 pub const X87_CW_RESET: u16 = 0x037F;
 
@@ -108,6 +113,9 @@ pub struct RegisterContext {
     /// The full 2-bit tag word of `FNSTENV`/`FLDENV` is derived from it.
     pub fpu_tag: u16,
 
+    /// Only `RC` is a control input: it rounds float-to-integer, integer-to-float and `ROUND*` imm-bit-2
+    /// conversions. FIXME (ACCURACY): arithmetic and `CVTSD2SS`/`CVTPD2PS` always round to nearest; `FZ`, `DAZ`
+    /// and the exception bits do nothing.
     pub mxcsr: u32,
 
     pub cs: u16,
