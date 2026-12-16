@@ -3,7 +3,7 @@ use crate::arch::x86_64::semantics::helpers::size_to_type;
 use crate::context::ExitReason;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::prelude::*;
-use iced_x86::{Code, Instruction, OpKind, Register};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 
 /// Bytes a bulk string step moves at once.
 const BULK_BYTES: usize = 16;
@@ -342,7 +342,8 @@ impl<'a> Lifter<'a> {
     ///            if count != 0 { goto body } else { goto done }
     ///   done:    ...
     /// ```
-    /// The count is tested before each iteration.
+    /// The count is tested before each iteration; `REPE`/`REPNE` `CMPS`/`SCAS` also leave once ZF
+    /// stops matching the prefix, after the count is decremented.
     fn emit_string_op(
         &mut self,
         instruction: &Instruction,
@@ -387,16 +388,43 @@ impl<'a> Lifter<'a> {
         let cur = self.get_reg_val(count_reg)?;
         let dec = self.builder.ins().iadd_imm_s(cur, -1);
         self.set_reg_val(count_reg, dec)?;
-        let nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, dec, 0);
+        let mut more = self.builder.ins().icmp_imm_s(IntCC::NotEqual, dec, 0);
+        if let Some(zf_continues) = Self::repeat_while_zf(instruction) {
+            let zf = self.get_flag(X86Flag::Zero);
+            let cc = if zf_continues {
+                IntCC::NotEqual
+            } else {
+                IntCC::Equal
+            };
+            let zf_ok = self.builder.ins().icmp_imm_s(cc, zf, 0);
+            more = self.builder.ins().band(more, zf_ok);
+        }
         self.builder
             .ins()
-            .brif(nonzero, body_block, &[], done_block, &[]);
+            .brif(more, body_block, &[], done_block, &[]);
         self.builder.seal_block(body_block);
 
         self.builder.switch_to_block(done_block);
         self.builder.seal_block(done_block);
         self.block_terminated = false;
         Ok(())
+    }
+
+    /// The ZF that keeps a repeated `CMPS`/`SCAS` going: set for `REPE`, clear for `REPNE`. Other string
+    /// operations repeat on the count alone, whichever of the two prefixes they carry.
+    fn repeat_while_zf(instruction: &Instruction) -> Option<bool> {
+        let compares = matches!(
+            instruction.mnemonic(),
+            Mnemonic::Cmpsb
+                | Mnemonic::Cmpsw
+                | Mnemonic::Cmpsd
+                | Mnemonic::Cmpsq
+                | Mnemonic::Scasb
+                | Mnemonic::Scasw
+                | Mnemonic::Scasd
+                | Mnemonic::Scasq
+        );
+        compares.then(|| instruction.has_repe_prefix())
     }
 
     /// Run a forward `REP MOVS`/`REP STOS` 16 bytes at a time while at least that much is
@@ -580,6 +608,54 @@ impl<'a> Lifter<'a> {
         let val = self.builder.ins().load(ty, self.guest_flags, sptr, 0);
         self.set_reg_val(Self::string_acc_reg(size), val)?;
         self.string_advance(si, size)?;
+        Ok(())
+    }
+
+    /// CMPSB/W/D/Q - set the flags of `[seg:RSI] - ES:[RDI]` (a `CMP` of the two), advance both.
+    pub(super) fn handle_cmps(
+        &mut self,
+        instruction: &Instruction,
+        size: usize,
+    ) -> crate::Result<()> {
+        self.emit_string_op(instruction, size, Self::emit_cmps, None)
+    }
+
+    fn emit_cmps(&mut self, size: usize, addr_size: usize, segment: Register) -> crate::Result<()> {
+        let ty = size_to_type(size);
+        let (_, si, di) = Self::string_addr_regs(addr_size);
+        let offset = self.string_ptr(si)?;
+        let sptr = self.add_segment_base(offset, segment);
+        let src = self.builder.ins().load(ty, self.guest_flags, sptr, 0);
+        let dptr = self.string_ptr(di)?;
+        let dst = self.builder.ins().load(ty, self.guest_flags, dptr, 0);
+        self.sub_with_flags(src, dst, size)?;
+        self.string_advance(si, size)?;
+        self.string_advance(di, size)?;
+        Ok(())
+    }
+
+    /// SCASB/W/D/Q - set the flags of `AL/AX/EAX/RAX - ES:[RDI]`, advance RDI.
+    pub(super) fn handle_scas(
+        &mut self,
+        instruction: &Instruction,
+        size: usize,
+    ) -> crate::Result<()> {
+        self.emit_string_op(instruction, size, Self::emit_scas, None)
+    }
+
+    fn emit_scas(
+        &mut self,
+        size: usize,
+        addr_size: usize,
+        _segment: Register,
+    ) -> crate::Result<()> {
+        let ty = size_to_type(size);
+        let (_, _, di) = Self::string_addr_regs(addr_size);
+        let acc = self.get_reg_val(Self::string_acc_reg(size))?;
+        let dptr = self.string_ptr(di)?;
+        let elem = self.builder.ins().load(ty, self.guest_flags, dptr, 0);
+        self.sub_with_flags(acc, elem, size)?;
+        self.string_advance(di, size)?;
         Ok(())
     }
 

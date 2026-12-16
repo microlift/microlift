@@ -672,3 +672,83 @@ fn test_string_ops_sizes() {
     );
     assert_eq!(ctx_out.rdi, mem_ptr + 136);
 }
+
+/// A buffer the lifted code addresses directly (guest VA == host VA).
+fn string_buffer(bytes: &[u8]) -> (Vec<u8>, u64) {
+    let buf = bytes.to_vec();
+    let va = buf.as_ptr() as u64;
+    (buf, va)
+}
+
+#[test]
+fn cmpsb_sets_the_flags_of_source_minus_destination() {
+    let (_a, a) = string_buffer(&[1]);
+    let (_b, b) = string_buffer(&[2]);
+    let mut ctx = RegisterContext::default();
+    (ctx.rsi, ctx.rdi) = (a, b);
+    let out = run_test(&[0xA6, 0xC3], ctx); // cmpsb ; ret
+    assert_eq!((out.zf, out.cf, out.sf), (0, 1, 1), "1 - 2 borrows");
+    assert_eq!((out.rsi, out.rdi), (a + 1, b + 1));
+}
+
+#[test]
+fn repe_cmpsb_stops_after_the_first_difference() {
+    let (_a, a) = string_buffer(b"abcdXf");
+    let (_b, b) = string_buffer(b"abcdYf");
+    let mut ctx = RegisterContext::default();
+    (ctx.rsi, ctx.rdi, ctx.rcx) = (a, b, 6);
+    let out = run_test(&[0xF3, 0xA6, 0xC3], ctx); // repe cmpsb ; ret
+    assert_eq!(out.rcx, 1, "five elements compared");
+    assert_eq!((out.rsi, out.rdi), (a + 5, b + 5));
+    assert_eq!((out.zf, out.cf), (0, 1), "'X' < 'Y'");
+}
+
+#[test]
+fn repe_cmpsq_over_equal_strings_runs_out_the_count() {
+    let (_a, a) = string_buffer(&[7; 24]);
+    let (_b, b) = string_buffer(&[7; 24]);
+    let mut ctx = RegisterContext::default();
+    (ctx.rsi, ctx.rdi, ctx.rcx) = (a, b, 3);
+    let out = run_test(&[0xF3, 0x48, 0xA7, 0xC3], ctx); // repe cmpsq ; ret
+    assert_eq!((out.rcx, out.zf), (0, 1));
+    assert_eq!((out.rsi, out.rdi), (a + 24, b + 24));
+}
+
+#[test]
+fn repne_scasb_finds_the_terminator() {
+    let (_s, s) = string_buffer(b"hello\0");
+    let mut ctx = RegisterContext::default();
+    (ctx.rdi, ctx.rcx, ctx.rax) = (s, u64::MAX, 0x1234_5600);
+    let out = run_test(&[0xF2, 0xAE, 0xC3], ctx); // repne scasb ; ret
+    assert_eq!(out.rcx, u64::MAX - 6, "the NUL is the sixth element");
+    assert_eq!((out.rdi, out.zf), (s + 6, 1));
+    assert_eq!(out.rax, 0x1234_5600, "scas only reads the accumulator");
+}
+
+#[test]
+fn repne_scasd_without_a_match_runs_out_the_count() {
+    let (_s, s) = string_buffer(&[1, 0, 0, 0, 2, 0, 0, 0]);
+    let mut ctx = RegisterContext::default();
+    (ctx.rdi, ctx.rcx, ctx.rax) = (s, 2, 3);
+    let out = run_test(&[0xF2, 0xAF, 0xC3], ctx); // repne scasd ; ret
+    assert_eq!((out.rcx, out.rdi, out.zf), (0, s + 8, 0));
+    assert_eq!(out.cf, 0, "3 - 2 does not borrow");
+}
+
+#[test]
+fn a_repeated_compare_with_a_zero_count_leaves_the_flags() {
+    let mut ctx = RegisterContext::default();
+    (ctx.rdi, ctx.rsi, ctx.rcx, ctx.zf, ctx.cf) = (0, 0, 0, 1, 1);
+    let out = run_test(&[0xF3, 0xA6, 0xF2, 0xAE, 0xC3], ctx); // repe cmpsb ; repne scasb ; ret
+    assert_eq!((out.zf, out.cf, out.rsi, out.rdi), (1, 1, 0, 0));
+}
+
+#[test]
+fn scasb_walks_backward_under_df() {
+    let (_s, s) = string_buffer(b"xyz");
+    let mut ctx = RegisterContext::default();
+    (ctx.rdi, ctx.rcx, ctx.rax) = (s + 2, 3, u64::from(b'x'));
+    // std ; repne scasb ; cld ; ret
+    let out = run_test(&[0xFD, 0xF2, 0xAE, 0xFC, 0xC3], ctx);
+    assert_eq!((out.rcx, out.rdi, out.zf), (0, s - 1, 1));
+}

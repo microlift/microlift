@@ -326,6 +326,7 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Cmpsd if matches!(instruction.op0_kind(), OpKind::Register) => |this, i| {
             this.handle_cmpsd_sse(i)
         },
+        Mnemonic::Cmpsd => |this, i| this.handle_cmps(i, 4),
         Mnemonic::Shufps => |this, i| this.handle_shufps(i),
         Mnemonic::Shufpd => |this, i| this.handle_shufpd(i),
         Mnemonic::Pshuflw => |this, i| this.handle_pshuflhw(i, false),
@@ -655,6 +656,13 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Lodsw => |this, i| this.handle_lodsw(i),
         Mnemonic::Lodsd => |this, i| this.handle_lodsd(i),
         Mnemonic::Lodsq => |this, i| this.handle_lodsq(i),
+        Mnemonic::Cmpsb => |this, i| this.handle_cmps(i, 1),
+        Mnemonic::Cmpsw => |this, i| this.handle_cmps(i, 2),
+        Mnemonic::Cmpsq => |this, i| this.handle_cmps(i, 8),
+        Mnemonic::Scasb => |this, i| this.handle_scas(i, 1),
+        Mnemonic::Scasw => |this, i| this.handle_scas(i, 2),
+        Mnemonic::Scasd => |this, i| this.handle_scas(i, 4),
+        Mnemonic::Scasq => |this, i| this.handle_scas(i, 8),
         Mnemonic::Insb => |this, i| this.handle_insb(i),
         Mnemonic::Insw => |this, i| this.handle_insw(i),
         Mnemonic::Insd => |this, i| this.handle_insd(i),
