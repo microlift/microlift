@@ -822,3 +822,151 @@ fn test_fsin_full_80_bit_precision() {
         );
     }
 }
+
+/// A raw 80-bit value: significand, then sign and exponent.
+type F80 = (u64, u16);
+
+/// Run `op` over 80-bit operands pushed in order (the last ends up in `ST(0)`), returning `ST(0)` raw.
+fn x87_raw_op(operands: &[F80], op: [u8; 2]) -> F80 {
+    const LOAD: [[u8; 2]; 2] = [[0xDB, 0x29], [0xDB, 0x28]]; // fld tbyte [rcx] / [rax]
+    let mut bytes: Vec<u8> = LOAD[2 - operands.len()..].concat();
+    bytes.extend_from_slice(&op);
+    bytes.push(0xC3);
+    let mem: Vec<[u64; 2]> = operands.iter().map(|&(m, se)| [m, se as u64]).collect();
+    let mut ctx = RegisterContext::default();
+    match mem.as_slice() {
+        [x] => ctx.rax = x.as_ptr() as u64,
+        [y, x] => (ctx.rcx, ctx.rax) = (y.as_ptr() as u64, x.as_ptr() as u64),
+        _ => unreachable!("one or two operands"),
+    }
+    let ctx = run_test(&bytes, ctx);
+    let [m, se] = ctx.fpr[ctx.fpu_top as usize];
+    (m, se as u16)
+}
+
+const FYL2X: [u8; 2] = [0xD9, 0xF1];
+const F2XM1: [u8; 2] = [0xD9, 0xF0];
+const X87_INDEFINITE: F80 = (0xC000_0000_0000_0000, 0xFFFF);
+
+/// Faithful, not correctly rounded: the significand may be one unit off a correctly rounded `want`.
+fn assert_faithful(got: F80, want: F80, what: &str) {
+    assert_eq!(
+        got.1, want.1,
+        "{what}: sign/exponent {:#06x}, want {:#06x}",
+        got.1, want.1
+    );
+    let err = got.0.abs_diff(want.0);
+    assert!(
+        err <= 1,
+        "{what}: significand {:#018x}, want {:#018x}",
+        got.0,
+        want.0
+    );
+}
+
+#[test]
+fn fyl2x_is_faithful_to_80_bits() {
+    // ((x), (y), (y * log2 x correctly rounded)), from a 150-digit reference.
+    #[rustfmt::skip]
+    const CASES: &[(F80, F80, F80)] = &[
+        ((0x8000000000000000, 0x4000), (0x8000000000000000, 0x3fff), (0x8000000000000000, 0x3fff)),
+        ((0xa000000000000000, 0x4002), (0xc000000000000000, 0x4000), (0x9f73da38d9d4a83f, 0x4002)),
+        ((0x8000000000000001, 0x3fff), (0x8000000000000000, 0x3fff), (0xb8aa3b295c17f0bb, 0x3fc0)),
+        ((0xffffffffffffffff, 0x3ffe), (0x8000000000000000, 0x3fff), (0xb8aa3b295c17f0bc, 0xbfbf)),
+        ((0xc000000000000000, 0x3ffe), (0x8000000000000000, 0xbfff), (0xd47fcb8c0852f0c1, 0x3ffd)),
+        ((0xb504f333f9de6484, 0x3fff), (0x8000000000000000, 0x3fff), (0xffffffffffffffff, 0x3ffd)),
+        ((0xb504f333f9de6485, 0x3fff), (0x8000000000000000, 0x3fff), (0x8000000000000001, 0x3ffe)),
+        ((0x9e3779b97f4a7c15, 0x4020), (0xdeadbeefcafef00d, 0x3ffd), (0xe7c3dca543612df5, 0x4002)),
+        ((0x8000000000000000, 0x0001), (0x8000000000000000, 0x3fff), (0xfff8000000000000, 0xc00c)),
+        ((0xc90fdaa22168c235, 0x7ffe), (0xa000000000000000, 0x3ffa), (0x9fff20f52037e2af, 0x4008)),
+        ((0x8000000000000000, 0x3c17), (0x8000000000000000, 0x3fff), (0xfa00000000000000, 0xc008)),
+    ];
+    for &(x, y, want) in CASES {
+        let got = x87_raw_op(&[y, x], FYL2X);
+        assert_faithful(got, want, &format!("fyl2x(x={x:x?}, y={y:x?})"));
+    }
+}
+
+#[test]
+fn fyl2x_pops_and_leaves_the_product_in_st0() {
+    let bytes = [0xD9, 0xE8, 0xD9, 0xE8, 0xDD, 0x00, 0xD9, 0xF1, 0xC3]; // fld1 ; fld1 ; fld qword [rax] ; fyl2x ; ret
+    let v = 8.0f64;
+    let mut ctx = RegisterContext::default();
+    ctx.rax = &v as *const f64 as u64;
+    let ctx = run_test(&bytes, ctx);
+    assert_eq!(ctx.fpu_top, 6, "three pushes, one pop");
+    assert_eq!(st(&ctx, 0), 3.0);
+    assert_eq!(st(&ctx, 1), 1.0, "the first fld1 is untouched");
+}
+
+#[test]
+fn fyl2x_special_operands() {
+    const ONE: F80 = (0x8000_0000_0000_0000, 0x3FFF);
+    const MINUS_ONE: F80 = (0x8000_0000_0000_0000, 0xBFFF);
+    const HALF: F80 = (0x8000_0000_0000_0000, 0x3FFE);
+    const TWO: F80 = (0x8000_0000_0000_0000, 0x4000);
+    const ZERO: F80 = (0, 0);
+    const MINUS_ZERO: F80 = (0, 0x8000);
+    const INF: F80 = (0x8000_0000_0000_0000, 0x7FFF);
+    const MINUS_INF: F80 = (0x8000_0000_0000_0000, 0xFFFF);
+    // (x, y, want)
+    let cases = [
+        (ONE, MINUS_ONE, MINUS_ZERO),
+        (HALF, ZERO, MINUS_ZERO),
+        (HALF, INF, MINUS_INF),
+        (TWO, MINUS_INF, MINUS_INF),
+        (ZERO, ONE, MINUS_INF),
+        (MINUS_ZERO, MINUS_ONE, INF),
+        (INF, ONE, INF),
+        (MINUS_ONE, ONE, X87_INDEFINITE),
+        (ZERO, ZERO, X87_INDEFINITE),
+        (INF, ZERO, X87_INDEFINITE),
+        (ONE, INF, X87_INDEFINITE),
+    ];
+    for (x, y, want) in cases {
+        assert_eq!(
+            x87_raw_op(&[y, x], FYL2X),
+            want,
+            "fyl2x(x={x:x?}, y={y:x?})"
+        );
+    }
+}
+
+#[test]
+fn f2xm1_is_faithful_to_80_bits() {
+    // ((x), (2^x - 1 correctly rounded)), from a 150-digit reference.
+    #[rustfmt::skip]
+    const CASES: &[(F80, F80)] = &[
+        ((0x8000000000000000, 0x3ffe), (0xd413cccfe7799211, 0x3ffd)),
+        ((0x8000000000000000, 0xbffe), (0x95f619980c4336f7, 0xbffd)),
+        ((0x8000000000000000, 0x3fff), (0x8000000000000000, 0x3fff)),
+        ((0x8000000000000000, 0xbfff), (0x8000000000000000, 0xbffe)),
+        ((0xdbe6fecebdedd5bf, 0x3fdd), (0x986cb7a12110919d, 0x3fdd)),
+        ((0x8000000000000000, 0x3fb9), (0xb17217f7d1cf79ac, 0x3fb8)),
+        ((0xffbe76c8b4395810, 0x3ffe), (0xffa52de61c11f256, 0x3ffe)),
+        ((0x9999999999999800, 0xbffd), (0xc040e86635984ff4, 0xbffc)),
+        ((0xffffffffffffffff, 0x3ffe), (0xffffffffffffffff, 0x3ffe)),
+        ((0x8000000000000001, 0xbffe), (0x95f619980c4336f8, 0xbffd)),
+        ((0xc90fdaa22168c235, 0x3ffd), (0xa02d8430706ccb6e, 0x3ffd)),
+    ];
+    for &(x, want) in CASES {
+        assert_faithful(x87_raw_op(&[x], F2XM1), want, &format!("f2xm1({x:x?})"));
+    }
+}
+
+#[test]
+fn f2xm1_special_operands() {
+    // (x, want)
+    const INT_BIT: u64 = 0x8000_0000_0000_0000;
+    let cases = [
+        ((0, 0x8000), (0, 0x8000)),
+        ((INT_BIT, 0xFFFF), (INT_BIT, 0xBFFF)),
+        ((INT_BIT, 0x7FFF), (INT_BIT, 0x7FFF)),
+        // Outside [-1, 1] x87 leaves the result undefined.
+        ((INT_BIT, 0x4000), X87_INDEFINITE),
+        ((INT_BIT | 1, 0x3FFF), X87_INDEFINITE),
+    ];
+    for (x, want) in cases {
+        assert_eq!(x87_raw_op(&[x], F2XM1), want, "f2xm1({x:x?})");
+    }
+}

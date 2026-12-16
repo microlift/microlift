@@ -666,6 +666,8 @@ impl<'a> Lifter<'a> {
                 F80Kernel::Div => softfloat::emit_f80_div(b, args[0], args[1], args[2], args[3]),
                 F80Kernel::Sqrt => softfloat::emit_f80_sqrt(b, args[0], args[1]),
                 F80Kernel::Trig => softfloat::emit_f80_trig(b, args[0], args[1], args[2]),
+                F80Kernel::Yl2x => softfloat::emit_f80_yl2x(b, args[0], args[1], args[2], args[3]),
+                F80Kernel::Exp2m1 => softfloat::emit_f80_2xm1(b, args[0], args[1]),
                 F80Kernel::Cmp => {
                     let (unord, eq, lt) =
                         softfloat::emit_f80_cmp(b, args[0], args[1], args[2], args[3]);
@@ -738,6 +740,24 @@ impl<'a> Lifter<'a> {
         self.fpu_write_st_raw(0, rm, rse);
         Ok(())
     }
+    /// FYL2X - `ST(1) = ST(1) * log2(ST(0))`, then pop.
+    pub(super) fn handle_fyl2x(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        let (xm, xse) = self.fpu_read_st_raw(0);
+        let (ym, yse) = self.fpu_read_st_raw(1);
+        let (rm, rse) = self.f80_value_kernel(F80Kernel::Yl2x, &[xm, xse, ym, yse]);
+        self.fpu_write_st_raw(1, rm, rse);
+        self.fpu_pop();
+        Ok(())
+    }
+
+    /// F2XM1 - `ST(0) = 2^ST(0) - 1`.
+    pub(super) fn handle_f2xm1(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        let (m, se) = self.fpu_read_st_raw(0);
+        let (rm, rse) = self.f80_value_kernel(F80Kernel::Exp2m1, &[m, se]);
+        self.fpu_write_st_raw(0, rm, rse);
+        Ok(())
+    }
+
     // `FSIN`/`FCOS`/`FSINCOS`/`FPTAN` share one out-of-range protocol and kernel.
 
     /// The x87 trig range check: only `|ST(0)| < 2^63` is reduced. Outside that (finite arguments only; NaN/inf is invalid)

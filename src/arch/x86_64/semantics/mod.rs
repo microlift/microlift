@@ -841,6 +841,8 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fsqrt => |this, i| this.handle_fsqrt(i),
         Mnemonic::Fcos => |this, i| this.handle_fcos(i),
         Mnemonic::Fsin => |this, i| this.handle_fsin(i),
+        Mnemonic::Fyl2x => |this, i| this.handle_fyl2x(i),
+        Mnemonic::F2xm1 => |this, i| this.handle_f2xm1(i),
         Mnemonic::Fsincos => |this, i| this.handle_fsincos(i),
         Mnemonic::Fptan => |this, i| this.handle_fptan(i),
 
