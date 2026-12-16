@@ -194,8 +194,10 @@ fn order_vector_copies(func: &mut Function, cfg: &ControlFlowGraph, guest: Alias
         }
     }
 
-    // On Apple silicon, draining ordinary vector stores at the next DMB
-    // costs much more than an aligned LDXP/STLXP pair. Keep every fence.
+    // An aligned general-register STP is single-copy atomic under LSE2, as x86
+    // makes aligned 16-byte stores when it reports AVX. Not an exclusive or an
+    // atomic: Apple silicon faults on those in non-cacheable memory, such as a
+    // write-combined GPU buffer. Keep every fence.
     let mut c = FuncCursor::new(func);
     for inst in stores.into_iter().rev() {
         c.goto_inst(inst);
@@ -219,7 +221,7 @@ fn order_vector_copies(func: &mut Function, cfg: &ControlFlowGraph, guest: Alias
         let lo = c.ins().extractlane(value, 0);
         let hi = c.ins().extractlane(value, 1);
         let wide = c.ins().iconcat(lo, hi);
-        c.ins().atomic_store(flags, wide, addr);
+        c.ins().store(flags, wide, addr, 0);
         c.ins().jump(join, &[]);
         c.insert_block(slow);
         c.func.layout.set_cold(slow);

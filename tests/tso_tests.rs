@@ -84,7 +84,7 @@ mod across_blocks {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
-fn vector_copy_keeps_fences_and_a_full_width_unaligned_store() {
+fn vector_copy_keeps_fences_and_stores_full_width_without_atomics() {
     use cranelift_codegen::ir::{Opcode, types};
     let bytes = [
         0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0, [rsi]
@@ -107,15 +107,13 @@ fn vector_copy_keeps_fences_and_a_full_width_unaligned_store() {
                 f.dfg.alias_regions[r].user_id == microlift::core::alias::GUEST_MEMORY_ID
             })
         {
-            let ty = f.dfg.value_type(f.dfg.inst_args(inst)[0]);
-            assert_eq!(ty.bytes(), types::I128.bytes());
-            stores.push(op);
+            stores.push((op, f.dfg.value_type(f.dfg.inst_args(inst)[0])));
         }
     }
     assert!(fenced);
     assert_eq!(
         stores,
-        [Opcode::AtomicStore, Opcode::Store],
+        [(Opcode::Store, types::I128), (Opcode::Store, types::I64X2)],
         "{}",
         f.display()
     );
