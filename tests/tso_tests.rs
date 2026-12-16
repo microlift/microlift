@@ -82,4 +82,41 @@ mod across_blocks {
     }
 }
 
-
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn vector_copy_keeps_fences_and_a_full_width_unaligned_store() {
+    use cranelift_codegen::ir::{Opcode, types};
+    let bytes = [
+        0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0, [rsi]
+        0xf3, 0x0f, 0x7f, 0x07, // movdqu [rdi], xmm0
+        0x48, 0xff, 0xc9, 0x75, 0xf3, 0xcc, // dec rcx; jnz; int3
+    ];
+    let config = LifterConfig {
+        total_store_order: true,
+        use_vector_xmm: true,
+        ..LifterConfig::default()
+    };
+    let f = lift_to_function::<X86_64>(&bytes, 0x1000, config).unwrap();
+    let mut stores = Vec::new();
+    let mut fenced = false;
+    for inst in f.layout.blocks().flat_map(|b| f.layout.block_insts(b)) {
+        let op = f.dfg.insts[inst].opcode();
+        fenced |= op == Opcode::Fence;
+        if matches!(op, Opcode::Store | Opcode::AtomicStore)
+            && f.dfg.insts[inst].alias_region(&f.dfg).is_some_and(|r| {
+                f.dfg.alias_regions[r].user_id == microlift::core::alias::GUEST_MEMORY_ID
+            })
+        {
+            let ty = f.dfg.value_type(f.dfg.inst_args(inst)[0]);
+            assert_eq!(ty.bytes(), types::I128.bytes());
+            stores.push(op);
+        }
+    }
+    assert!(fenced);
+    assert_eq!(
+        stores,
+        [Opcode::AtomicStore, Opcode::Store],
+        "{}",
+        f.display()
+    );
+}

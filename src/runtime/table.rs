@@ -94,6 +94,7 @@ impl LinkTable {
         self.rows.fill(BlockLinkEntry::default());
     }
 
+    #[inline]
     pub fn get(&self, pc: u64) -> Option<&BlockLinkEntry> {
         if pc == 0 {
             return None;
@@ -227,5 +228,4 @@ mod tests {
         assert_eq!(table.occupancy(), 0);
         assert_eq!(table.get(0), None);
     }
-
 }

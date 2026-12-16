@@ -148,4 +148,83 @@ pub fn insert_fences(func: &mut Function, guest: Option<AliasRegion>) {
             }
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    order_vector_copies(func, &cfg, guest);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn order_vector_copies(func: &mut Function, cfg: &ControlFlowGraph, guest: AliasRegion) {
+    use cranelift_codegen::ir::types;
+
+    let mut stores = Vec::new();
+    for block in func.layout.blocks() {
+        if !cfg.succ_iter(block).any(|succ| {
+            succ == block || {
+                let mut edge = func.layout.block_insts(succ);
+                edge.next()
+                    .is_some_and(|i| func.dfg.insts[i].opcode() == Opcode::Jump)
+                    && edge.next().is_none()
+                    && cfg.succ_iter(succ).next() == Some(block)
+            }
+        }) {
+            continue;
+        }
+        let mut load = None;
+        for inst in func.layout.block_insts(block) {
+            let data = &func.dfg.insts[inst];
+            if data.alias_region(&func.dfg) != Some(guest) {
+                continue;
+            }
+            if data.opcode() == Opcode::Load {
+                load = Some(inst);
+            } else if data.opcode() == Opcode::Store
+                && let Some(src) = load.take()
+            {
+                let value = func.dfg.inst_args(inst)[0];
+                // Leave a single instruction's internal loop (REP MOVS) alone.
+                if value == func.dfg.first_result(src)
+                    && func.dfg.value_type(value) == types::I64X2
+                    && func.srcloc(inst) != func.srcloc(src)
+                {
+                    stores.push(inst);
+                }
+            } else {
+                load = None;
+            }
+        }
+    }
+
+    // On Apple silicon, draining ordinary vector stores at the next DMB
+    // costs much more than an aligned LDXP/STLXP pair. Keep every fence.
+    let mut c = FuncCursor::new(func);
+    for inst in stores.into_iter().rev() {
+        c.goto_inst(inst);
+        c.use_srcloc(inst);
+        let dfg = &c.func.dfg;
+        let flags = dfg.insts[inst].memflags_data(dfg).unwrap();
+        let offset = dfg.insts[inst].load_store_offset().unwrap();
+        let value = dfg.inst_args(inst)[0];
+        let base = dfg.inst_args(inst)[1];
+        let fast = c.func.dfg.make_block();
+        let slow = c.func.dfg.make_block();
+        let join = c.func.dfg.make_block();
+        let addr = if offset == 0 {
+            base
+        } else {
+            c.ins().iadd_imm_s(base, i64::from(offset))
+        };
+        let low = c.ins().band_imm_u(addr, i64::from(types::I128.bytes() - 1));
+        c.ins().brif(low, slow, &[], fast, &[]);
+        c.insert_block(fast);
+        let lo = c.ins().extractlane(value, 0);
+        let hi = c.ins().extractlane(value, 1);
+        let wide = c.ins().iconcat(lo, hi);
+        c.ins().atomic_store(flags, wide, addr);
+        c.ins().jump(join, &[]);
+        c.insert_block(slow);
+        c.func.layout.set_cold(slow);
+        c.next_inst();
+        c.ins().jump(join, &[]);
+        c.insert_block(join);
+    }
 }

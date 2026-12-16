@@ -53,6 +53,7 @@ impl ThreadLinks {
     ///
     /// **Every context entering lifted code that uses a side stack needs it**, after the
     /// outer entry published its own top: see [`crate::core::sidestack`].
+    #[inline]
     pub fn resume_side_stack(&self, ctx: &mut RegisterContext, outer: Option<&RegisterContext>) {
         if let Some(stack) = &self.side_stack {
             ctx.side_stack = outer.map_or(stack.start(), |outer| outer.side_stack);
@@ -101,6 +102,7 @@ impl ThreadLinks {
     /// Points `ctx` at these tables; **every context entering lifted code on this thread needs it**.
     ///
     /// `callret_off` is per-entry state and left alone ([`resume_call_return`](Self::resume_call_return)).
+    #[inline]
     pub fn attach(&mut self, ctx: &mut RegisterContext) {
         ctx.link_table = self.link_table_ptr();
         ctx.callret_base = self.callret_base_ptr();
@@ -110,6 +112,7 @@ impl ThreadLinks {
     ///
     /// A nested entry starting at zero would clobber outer frames (a miss, not wrong).
     /// Pass `None` at the outermost entry.
+    #[inline]
     pub fn resume_call_return(ctx: &mut RegisterContext, outer: Option<&RegisterContext>) {
         ctx.callret_off = outer.map_or(0, |outer| outer.callret_off);
     }
@@ -188,6 +191,7 @@ pub unsafe fn enter(translation: &Translation, ctx: &mut RegisterContext) -> Ent
 /// # Safety
 ///
 /// As [`enter`].
+#[inline]
 pub unsafe fn enter_with<F>(
     translation: &Translation,
     ctx: &mut RegisterContext,
@@ -222,6 +226,7 @@ pub unsafe fn follow_links(exit: ExitReason, ctx: &mut RegisterContext) -> Enter
 /// # Safety
 ///
 /// As [`enter`].
+#[inline]
 pub unsafe fn follow_links_with<F>(
     exit: ExitReason,
     ctx: &mut RegisterContext,
@@ -252,6 +257,7 @@ where
 /// # Safety
 ///
 /// `code` must be an `extern "C" fn(*mut RegisterContext)` compiled for this context.
+#[inline]
 unsafe fn call(code: *const u8, ctx: &mut RegisterContext) -> ExitReason {
     let entry: unsafe extern "C" fn(*mut RegisterContext) = unsafe { std::mem::transmute(code) };
     unsafe { entry(ctx as *mut RegisterContext) };
