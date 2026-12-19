@@ -653,6 +653,7 @@ mod page_index_tests {
             link_target: std::ptr::null(),
             link_cells: std::ptr::null_mut(),
             direct_entries: Vec::new(),
+            parts: Vec::new(),
         };
         Translation::from_owned(compiled, 0, points.to_vec(), vec![code], vec![], vec![], Arc::new(Owner))
     }

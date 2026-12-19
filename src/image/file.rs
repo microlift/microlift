@@ -29,7 +29,7 @@ use crate::core::symbol::{HostSymbol, HostSymbolKind, ImportDecision};
 const MAGIC: [u8; 8] = *b"MLIMAGE2";
 
 /// Bumped whenever the encoding or the meaning of a field changes.
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
 
 /// Mapping granularity: the largest host page size.
 pub const PAGE: u64 = 16 * 1024;
@@ -593,6 +593,7 @@ impl Writer {
             end = range.end;
             guest_va = range.guest_va;
         }
+        meta.map.faults().encode(base, out);
     }
 }
 
@@ -861,7 +862,8 @@ impl<'a> View<'a> {
             end = i64::from(range.end);
             ranges.push(range);
         }
-        meta.map = GuestCodeMap::from_ranges(ranges);
+        let faults = crate::core::fault::FaultStates::decode(&mut r, base)?;
+        meta.map = GuestCodeMap::from_ranges(ranges).with_faults(faults);
         if !r.is_empty() {
             return Err(malformed("trailing bytes in a region's metadata"));
         }

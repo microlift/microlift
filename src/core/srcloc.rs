@@ -5,6 +5,7 @@
 //! "no location" beyond (never a wrong one). It is a lift-time address, so compare live PCs via
 //! [`LiftEngine::to_lift_va`](crate::core::LiftEngine::to_lift_va).
 
+use crate::core::fault::FaultStates;
 use cranelift_codegen::CompiledCode;
 use cranelift_codegen::ir::SourceLoc;
 
@@ -78,6 +79,9 @@ impl GuestCodeRange {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GuestCodeMap {
     ranges: Vec<GuestCodeRange>,
+    /// The guest state at each trapping instruction, when the lift recorded it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    faults: FaultStates,
 }
 
 impl GuestCodeMap {
@@ -96,14 +100,29 @@ impl GuestCodeMap {
                 })
             })
             .collect();
-        Self { ranges }
+        Self {
+            ranges,
+            faults: FaultStates::default(),
+        }
     }
 
     /// From sorted, non-overlapping ranges.
     pub fn from_ranges(mut ranges: Vec<GuestCodeRange>) -> Self {
         ranges.retain(|r| !r.is_empty());
         ranges.sort_by_key(|r| r.start);
-        Self { ranges }
+        Self {
+            ranges,
+            faults: FaultStates::default(),
+        }
+    }
+
+    pub fn with_faults(self, faults: FaultStates) -> Self {
+        Self { faults, ..self }
+    }
+
+    /// See [`crate::core::fault`]; empty unless the lift recorded them.
+    pub fn faults(&self) -> &FaultStates {
+        &self.faults
     }
 
     pub fn ranges(&self) -> &[GuestCodeRange] {

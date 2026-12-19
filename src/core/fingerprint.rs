@@ -113,6 +113,7 @@ impl LifterConfig {
             supersedable,
             optimizations,
             live_immediates,
+            fault_states,
         } = self;
         let mut hasher = StableHasher::new();
         address_mode.hash(&mut hasher);
@@ -149,6 +150,7 @@ impl LifterConfig {
         direct_entries.hash(&mut hasher);
         supersedable.hash(&mut hasher);
         optimizations.hash(&mut hasher);
+        fault_states.hash(&mut hasher);
         hasher.finish()
     }
 }

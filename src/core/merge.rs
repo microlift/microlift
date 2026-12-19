@@ -143,9 +143,11 @@ pub(super) fn merge(
 
     let mut externals = Externals::default();
     let mut functions: Vec<(Function, Vec<(UserExternalNameRef, External)>)> = Vec::new();
+    let mut fault_points = Vec::new();
     for mut code in std::iter::once(router).chain(parts) {
         let names = externals.adopt(&mut code)?;
         live_immediates.extend(code.live_immediates);
+        fault_points.push(code.fault_points.into_iter().next().unwrap_or_default());
         import_decisions.extend(code.import_decisions);
         functions.push((code.func, names));
     }
@@ -182,6 +184,7 @@ pub(super) fn merge(
         data_dependencies: planned.data_dependencies,
         link_sites,
         data_objects: externals.tables,
+        fault_points,
         ..LiftedCode::from_function(Function::new())
     })
 }

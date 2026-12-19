@@ -152,6 +152,7 @@ impl JitCompiler {
                     .iter()
                     .map(|&offset| at(offset))
                     .collect(),
+                parts: Vec::new(),
             },
             map: object.meta.map,
             resume_points: object.meta.resume_points,

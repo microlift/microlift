@@ -11,6 +11,7 @@ pub mod callret;
 pub mod dce;
 pub mod edges;
 pub mod exit;
+pub mod fault;
 pub mod fingerprint;
 pub mod flags;
 pub mod hostframe;
@@ -233,6 +234,16 @@ pub trait GuestArch: Sized {
     }
 
     fn lift_instruction(lifter: &mut LiftEngine<'_, Self>, i: &Self::Instr) -> crate::Result<()>;
+
+    /// Whether `i` may access memory, and so fault ([`LifterConfig::fault_states`]).
+    fn may_fault(_i: &Self::Instr) -> bool {
+        false
+    }
+
+    /// The guest's context fields and the values they hold now, in a fixed order.
+    fn fault_state(_lifter: &mut LiftEngine<'_, Self>) -> Vec<(fault::Field, Value)> {
+        Vec::new()
+    }
     fn load_state_from_context(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()>;
     /// Store the register file; no PC or exit details, which a link may not need.
     fn sync_registers(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()>;
@@ -367,6 +378,9 @@ pub struct LiftedCode {
     pub data_objects: Vec<DataObject>,
     /// What [`LiftEngine::note_live_immediate`] recorded; already left out of `covered`.
     pub(crate) live_immediates: Vec<Range<u64>>,
+    /// What [`LifterConfig::fault_states`] recorded for `func`, then for each of `parts`;
+    /// missing for a function with none.
+    pub fault_points: Vec<fault::FaultPoints>,
     /// `func` has no dispatch and runs from `lift_base` whatever the PC.
     pub(crate) sole_entry: bool,
     /// Context offset of the bank the PIC entry prefix manages.
@@ -396,6 +410,7 @@ impl LiftedCode {
             link_sites: Vec::new(),
             data_objects: Vec::new(),
             live_immediates: Vec::new(),
+            fault_points: Vec::new(),
             sole_entry: false,
             lazy_vectors: None,
         }
@@ -1239,6 +1254,10 @@ pub struct LifterConfig {
     /// For code a JIT patches in place: rewriting a call target held in such an immediate
     /// then neither changes nor invalidates the translation. Costs one load per such `MOV`.
     pub live_immediates: bool,
+    /// Record where each guest register is at every host instruction that may fault, so a
+    /// host can rebuild the guest's state there ([`crate::core::fault`]). Off by default:
+    /// it costs compile time and memory.
+    pub fault_states: bool,
 }
 
 // `Arc` is deliberate: a host may move a config across threads under its own safety argument.
@@ -1282,6 +1301,7 @@ impl Default for LifterConfig {
             supersedable: false,
             optimizations: Optimizations::none(),
             live_immediates: false,
+            fault_states: false,
         }
     }
 }
@@ -1451,6 +1471,10 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     /// Immediates read at run time ([`LifterConfig::live_immediates`]), cut out of `covered`
     /// once the lift is done.
     live_immediates: Vec<Range<u64>>,
+    /// The guest state before each instruction that may fault ([`LifterConfig::fault_states`]).
+    fault_recorder: fault::Recorder,
+    /// What [`Self::finish`] made of `fault_recorder`.
+    fault_points: fault::FaultPoints,
     /// `next_ip` of the instruction being lifted.
     pub current_ip: u64,
     pub visited_blocks: HashSet<Block>,
@@ -1658,6 +1682,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             lift_end: 0,
             covered: Vec::new(),
             live_immediates: Vec::new(),
+            fault_recorder: fault::Recorder::default(),
+            fault_points: fault::FaultPoints::default(),
             current_ip: 0,
             visited_blocks: HashSet::new(),
             pending_leaders: BTreeSet::new(),
@@ -2151,6 +2177,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             link_sites: std::mem::take(&mut self.link_sites),
             data_objects: self.take_data_objects(),
             live_immediates: std::mem::take(&mut self.live_immediates),
+            fault_points: vec![std::mem::take(&mut self.fault_points)],
             ..LiftedCode::from_function(Function::new())
         }
     }
@@ -3990,6 +4017,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 let next_ip = A::instr_next_ip(inst);
                 self.set_source_loc(A::instr_ip(inst));
                 self.current_ip = next_ip;
+                if self.config.fault_states && A::may_fault(inst) {
+                    let state = A::fault_state(self);
+                    self.fault_recorder.note(A::instr_ip(inst), state);
+                }
                 A::lift_instruction(self, inst)?;
                 if self.block_terminated {
                     break;
@@ -4252,6 +4283,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         edges::split_argument_edges(self.builder.func);
         self.finalize_helper_indices();
         self.finalize_data_indices();
+        // Last: the labels name values no later pass may replace.
+        let recorder = std::mem::take(&mut self.fault_recorder);
+        self.fault_points = recorder.finish(self.builder.func);
         Ok(())
     }
 }

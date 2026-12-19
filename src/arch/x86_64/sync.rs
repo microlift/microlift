@@ -5,6 +5,7 @@ use crate::arch::x86_64::lazy_flags;
 use crate::arch::x86_64::regs::{FLAG_ORDER, GPR_ORDER, RegisterState};
 use crate::core::bridge::RegMask;
 use crate::core::exit::ExitReason;
+use crate::core::fault::Field;
 use crate::core::pin::PinnedReg;
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
@@ -240,6 +241,47 @@ impl<'a> Lifter<'a> {
             self.mark_written(RegSlot::Flag(flag as u8));
         }
         Ok(())
+    }
+
+    /// Every register the guest can see, with the value it holds now.
+    pub(crate) fn fault_state(&mut self) -> Vec<(Field, Value)> {
+        let mut state = Vec::with_capacity(GPR_ORDER.len() + FLAG_ORDER.len() + 32);
+        let mut note = |builder: &mut FunctionBuilder, offset: i32, bytes: u8, var| {
+            let field = Field {
+                offset: offset as u32,
+                bytes,
+            };
+            state.push((field, builder.use_var(var)));
+        };
+        for reg in GPR_ORDER {
+            let offset = RegisterState::get_gpr_offset(reg).expect("GPR_ORDER holds only GPRs");
+            note(&mut self.builder, offset, 8, self.state.gprs[&reg]);
+        }
+        for flag in FLAG_ORDER {
+            let offset = RegisterState::get_flag_offset(flag).expect("FLAG_ORDER holds only flags");
+            note(&mut self.builder, offset, 1, self.state.flags[&flag]);
+        }
+        for i in 0u8..16 {
+            if self.state.use_vector_xmm {
+                let offset = RegisterState::get_xmm_vec_offset(i);
+                note(&mut self.builder, offset, 16, self.state.xmms_vec[&i]);
+            } else {
+                let (lo, hi) = (self.state.xmms_lo[&i], self.state.xmms_hi[&i]);
+                note(
+                    &mut self.builder,
+                    RegisterState::get_xmm_offset(i, false),
+                    8,
+                    lo,
+                );
+                note(
+                    &mut self.builder,
+                    RegisterState::get_xmm_offset(i, true),
+                    8,
+                    hi,
+                );
+            }
+        }
+        state
     }
 
     /// Loads the region's entry state; pinned registers arrive as parameters and are skipped.

@@ -393,6 +393,42 @@ impl GuestArch for X86_64 {
         lifter.handle_instruction(i)
     }
 
+    fn may_fault(i: &Self::Instr) -> bool {
+        use iced_x86::{Mnemonic, OpKind};
+        let addresses = |kind| {
+            matches!(
+                kind,
+                OpKind::Memory
+                    | OpKind::MemorySegSI
+                    | OpKind::MemorySegESI
+                    | OpKind::MemorySegRSI
+                    | OpKind::MemorySegDI
+                    | OpKind::MemorySegEDI
+                    | OpKind::MemorySegRDI
+                    | OpKind::MemoryESDI
+                    | OpKind::MemoryESEDI
+                    | OpKind::MemoryESRDI
+            )
+        };
+        let touches = (0..i.op_count()).any(|n| addresses(i.op_kind(n)));
+        let only_addresses = matches!(
+            i.mnemonic(),
+            Mnemonic::Lea
+                | Mnemonic::Nop
+                | Mnemonic::Prefetch
+                | Mnemonic::Prefetchnta
+                | Mnemonic::Prefetcht0
+                | Mnemonic::Prefetcht1
+                | Mnemonic::Prefetcht2
+                | Mnemonic::Prefetchw
+        );
+        (touches && !only_addresses) || i.stack_pointer_increment() != 0
+    }
+
+    fn fault_state(lifter: &mut LiftEngine<'_, Self>) -> Vec<(crate::core::fault::Field, Value)> {
+        lifter.fault_state()
+    }
+
     fn load_state_from_context(lifter: &mut LiftEngine<'_, Self>) -> crate::Result<()> {
         lifter.load_state_from_context()
     }

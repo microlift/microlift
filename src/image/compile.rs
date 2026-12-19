@@ -13,6 +13,7 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{MachReloc, RelocTarget};
 
 use super::{CodeObject, GotRef, GotRefKind, GotTarget, RegionMeta, RegionObject, TEXT_ALIGN};
+use crate::core::fault::{FaultPoints, FaultStates};
 use crate::core::srcloc::{GuestCodeMap, GuestCodeRange, SourceLocMap};
 use crate::core::symbol::{DataTarget, HostSymbol};
 use crate::core::{HelperFunction, LiftedCode};
@@ -105,8 +106,13 @@ impl PicCompiler {
         let mut object = CodeObject::default();
         let mut branches = Vec::new();
         let mut ranges = Vec::new();
+        let mut faults = FaultStates::default();
         let mut starts = Vec::new();
-        for func in std::iter::once(code.func).chain(code.parts) {
+        let functions_and_points = std::iter::once(code.func)
+            .chain(code.parts)
+            .enumerate()
+            .map(|(index, func)| (func, code.fault_points.get(index)));
+        for (func, points) in functions_and_points {
             let start = aligned_end(&object);
             if let Some(offset) = code.lazy_vectors {
                 object.text.resize(start as usize, 0);
@@ -123,8 +129,10 @@ impl PicCompiler {
                 &mut branches,
                 func,
                 Some(code.source_map),
+                points,
                 &names,
             )?;
+            faults.append(map.faults(), body);
             ranges.extend(map.ranges().iter().map(|range| GuestCodeRange {
                 start: body + range.start,
                 end: body + range.end,
@@ -178,7 +186,7 @@ impl PicCompiler {
                 link_sites: code.link_sites,
                 import_decisions: code.import_decisions,
                 direct_entries,
-                map: GuestCodeMap::from_ranges(ranges),
+                map: GuestCodeMap::from_ranges(ranges).with_faults(faults),
             },
         })
     }
@@ -195,7 +203,14 @@ impl PicCompiler {
             )))
         };
         let mut object = CodeObject::default();
-        self.compile_into(&mut object, &mut Vec::new(), helper.func, None, &names)?;
+        self.compile_into(
+            &mut object,
+            &mut Vec::new(),
+            helper.func,
+            None,
+            None,
+            &names,
+        )?;
         let object = Arc::new(object);
         // Two threads may both compile a helper; the first one stored is shared.
         Ok(Arc::clone(self.lock().entry(helper.name).or_insert(object)))
@@ -234,6 +249,7 @@ impl PicCompiler {
         branches: &mut Vec<Branch>,
         func: Function,
         source_map: Option<SourceLocMap>,
+        points: Option<&FaultPoints>,
         names: &dyn Fn(UserExternalName) -> crate::Result<GotTarget>,
     ) -> crate::Result<GuestCodeMap> {
         let mut ctx = cranelift_codegen::Context::for_function(func);
@@ -246,6 +262,13 @@ impl PicCompiler {
         let map = source_map
             .map(|source_map| GuestCodeMap::from_compiled(compiled, source_map))
             .unwrap_or_default();
+        let map = match points.filter(|points| !points.is_empty()) {
+            Some(points) => {
+                let faults = FaultStates::build(points, compiled, &map);
+                map.with_faults(faults)
+            }
+            None => map,
+        };
         let relocs = compiled.buffer.relocs().to_vec();
         Self::relocate(object, start, branches, &ctx.func.params, &relocs, names)?;
         Ok(map)

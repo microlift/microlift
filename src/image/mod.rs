@@ -8,7 +8,7 @@
 pub mod compile;
 pub mod file;
 pub mod sign;
-mod varint;
+pub(crate) mod varint;
 
 use std::ops::Range;
 use std::sync::Arc;

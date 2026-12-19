@@ -360,7 +360,8 @@ impl MappedImage {
                     ..*r
                 })
                 .collect(),
-        );
+        )
+        .with_faults(meta.map.faults().slid(slide));
         // SAFETY: `View::record` and `View::meta` checked the offsets are inside the region's code.
         let region = unsafe {
             CompiledRegion {
@@ -372,6 +373,7 @@ impl MappedImage {
                     .iter()
                     .map(|&at| code.add(at as usize).cast_const())
                     .collect(),
+                parts: Vec::new(),
             }
         };
         let owner: Arc<dyn CodeOwner> = Arc::clone(&self.mapping) as Arc<dyn CodeOwner>;

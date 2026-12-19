@@ -1,5 +1,6 @@
 use crate::Result;
 use crate::core::link::{BlockLinkEntry, CELL_SYMBOL, ENTRY_SIZE};
+use crate::core::fault::{FaultPoints, FaultStates};
 use crate::core::srcloc::{GuestCodeMap, SourceLocMap};
 use crate::core::symbol::{DataImport, DataTarget, HostImport};
 use crate::core::{DataObject, HelperFunction, LiftedCode};
@@ -110,12 +111,45 @@ fn check_names(code: &LiftedCode) -> Result<()> {
     Ok(())
 }
 
-/// The guest-instruction map for a function just compiled into `ctx`; empty when
+/// The guest-instruction map for a function just compiled into `ctx`, with the fault
+/// states `points` recorded for it; empty when
 /// [`emit_source_locs`](crate::core::LifterConfig::emit_source_locs) is off.
-fn guest_code_map(ctx: &cranelift_codegen::Context, source_map: SourceLocMap) -> GuestCodeMap {
-    ctx.compiled_code()
-        .map(|compiled| GuestCodeMap::from_compiled(compiled, source_map))
-        .unwrap_or_default()
+fn guest_code_map(
+    ctx: &cranelift_codegen::Context,
+    source_map: SourceLocMap,
+    points: Option<&FaultPoints>,
+) -> GuestCodeMap {
+    let Some(compiled) = ctx.compiled_code() else {
+        return GuestCodeMap::default();
+    };
+    let map = GuestCodeMap::from_compiled(compiled, source_map);
+    match points.filter(|points| !points.is_empty()) {
+        Some(points) => {
+            let faults = FaultStates::build(points, compiled, &map);
+            map.with_faults(faults)
+        }
+        None => map,
+    }
+}
+
+/// Define each part under its id, answering each one's map.
+fn define_parts<M: Module>(
+    module: &mut M,
+    parts: Vec<(cranelift_module::FuncId, Function)>,
+    points: &[FaultPoints],
+    source_map: SourceLocMap,
+) -> Result<Vec<GuestCodeMap>> {
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, func))| {
+            let mut ctx = cranelift_codegen::Context::for_function(func);
+            module
+                .define_function(id, &mut ctx)
+                .map_err(|e| crate::MicroliftError::CraneliftError(format!("{e:?}")))?;
+            Ok(guest_code_map(&ctx, source_map, points.get(index)))
+        })
+        .collect()
 }
 
 fn define_helpers<M: Module>(module: &mut M, pending: Vec<PendingHelper>) -> Result<()> {
@@ -218,6 +252,7 @@ fn define_region<M: Module>(
     parts: Vec<Function>,
     entry_thunk: Option<Function>,
     source_map: SourceLocMap,
+    fault_points: &[FaultPoints],
 ) -> Result<(DefinedRegion, GuestCodeMap)> {
     let body_linkage = match entry_thunk {
         Some(_) => Linkage::Local,
@@ -246,12 +281,19 @@ fn define_region<M: Module>(
         module
             .define_function(body_id, &mut ctx)
             .map_err(|e| crate::MicroliftError::CraneliftError(format!("{e:?}")))?;
-        let map = guest_code_map(&ctx, source_map);
+        let map = guest_code_map(&ctx, source_map, fault_points.first());
+        let part_maps = define_parts(
+            module,
+            part_ids.iter().copied().zip(parts).collect(),
+            fault_points.get(1..).unwrap_or_default(),
+            source_map,
+        )?;
         return Ok((
             DefinedRegion {
                 entry: body_id,
                 link_target: body_id,
                 parts: part_ids,
+                part_maps,
             },
             map,
         ));
@@ -263,10 +305,12 @@ fn define_region<M: Module>(
     module
         .define_function(body_id, &mut ctx)
         .map_err(|e| crate::MicroliftError::CraneliftError(format!("{e:?}")))?;
-    let map = guest_code_map(&ctx, source_map);
-    define_helpers(
+    let map = guest_code_map(&ctx, source_map, fault_points.first());
+    let part_maps = define_parts(
         module,
         part_ids.iter().copied().zip(parts).collect(),
+        fault_points.get(1..).unwrap_or_default(),
+        source_map,
     )?;
 
     let mut thunk_ctx = cranelift_codegen::Context::for_function(thunk);
@@ -279,6 +323,7 @@ fn define_region<M: Module>(
             entry: thunk_id,
             link_target: body_id,
             parts: part_ids,
+            part_maps,
         },
         map,
     ))
@@ -288,6 +333,16 @@ struct DefinedRegion {
     entry: cranelift_module::FuncId,
     link_target: cranelift_module::FuncId,
     parts: Vec<cranelift_module::FuncId>,
+    /// Each part's map, in `parts` order.
+    part_maps: Vec<GuestCodeMap>,
+}
+
+/// A function a router tail-calls ([`crate::core::split`]), as a fault needs to see it.
+#[derive(Debug, Clone)]
+pub struct CompiledPart {
+    pub code: *const u8,
+    /// Offsets relative to `code`.
+    pub map: GuestCodeMap,
 }
 
 /// The two ways into a compiled region; equal for an ordinary region, different when pinned
@@ -308,6 +363,8 @@ pub struct CompiledRegion {
     /// `link_target`, in order, and **only** for that resume point; empty if nothing better
     /// than `link_target` exists. See [`crate::core::split`].
     pub direct_entries: Vec<*const u8>,
+    /// Every part, with its own map; empty when the region is not split.
+    pub parts: Vec<CompiledPart>,
 }
 
 #[cfg(feature = "disasm")]
@@ -437,6 +494,7 @@ impl CraneliftBackend {
             code.parts,
             code.entry_thunk,
             source_map,
+            &code.fault_points,
         )?;
 
         define_helpers(&mut self.module, pending)?;
@@ -444,8 +502,18 @@ impl CraneliftBackend {
             .finalize_definitions()
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?;
 
+        let parts = ids
+            .parts
+            .iter()
+            .zip(ids.part_maps)
+            .map(|(&id, map)| CompiledPart {
+                code: self.module.get_finalized_function(id),
+                map,
+            })
+            .collect();
         Ok((
             CompiledRegion {
+                parts,
                 entry: self.module.get_finalized_function(ids.entry),
                 link_target: self.module.get_finalized_function(ids.link_target),
                 link_cells: cells.map_or(std::ptr::null_mut(), |id| {
@@ -608,6 +676,7 @@ impl ArtifactBackend {
             code.parts,
             code.entry_thunk,
             source_map,
+            &code.fault_points,
         )?;
 
         define_helpers(&mut module, pending)?;
