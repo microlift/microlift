@@ -674,6 +674,7 @@ fn cmpxchg_accumulator_destination_keeps_replacement() {
 
 #[test]
 fn cmpxchg_dword_preserves_the_unwritten_register() {
+    let bytes = [0x0f, 0xb1, 0xcb, 0xc3]; // cmpxchg ebx, ecx
     for (low_dst, expected_acc, expected_dst) in
         [(1, 0xabcd_0000_0001, 3), (2, 2, 0x1234_0000_0002)]
     {
@@ -683,8 +684,10 @@ fn cmpxchg_dword_preserves_the_unwritten_register() {
             rcx: 3,
             ..Default::default()
         };
-        let ctx = run_test(&[0x0f, 0xb1, 0xcb, 0xc3], ctx); // cmpxchg ebx, ecx
-        assert_eq!((ctx.rax, ctx.rbx), (expected_acc, expected_dst));
+        // Unicorn 2.1.5 writes both dword registers, clearing the upper half of the untaken one.
+        let out = LiftTest::new(&bytes).ctx(ctx).no_unicorn().run();
+        assert_eq!((out.ctx.rax, out.ctx.rbx), (expected_acc, expected_dst));
+        assert_eq!(out.ctx.zf, u8::from(low_dst == 1));
     }
 }
 
