@@ -47,7 +47,7 @@ version = "0.71.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f58bf3d7db68cfbac37cfc485a8d711e87e064c3d0fe0435b92f7a407f9d6b3"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "cexpr",
  "clang-sys",
  "itertools",
@@ -58,7 +58,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.117",
+ "syn",
 ]
 
 [[package]]
@@ -75,12 +75,6 @@ name = "bit-vec"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
-
-[[package]]
-name = "bitflags"
-version = "1.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 
 [[package]]
 name = "bitflags"
@@ -111,9 +105,9 @@ dependencies = [
 
 [[package]]
 name = "bumpalo"
-version = "3.20.2"
+version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 dependencies = [
  "allocator-api2",
 ]
@@ -200,8 +194,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -210,24 +204,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-assembler-x64"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
 
 [[package]]
 name = "cranelift-assembler-x64-meta"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-srcgen",
 ]
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -235,16 +229,16 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "wasmtime-internal-core",
 ]
 
 [[package]]
 name = "cranelift-codegen"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -256,7 +250,7 @@ dependencies = [
  "cranelift-entity",
  "cranelift-isle",
  "gimli",
- "hashbrown 0.17.0",
+ "hashbrown",
  "libm",
  "log",
  "pulley-interpreter",
@@ -270,8 +264,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-meta"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -282,21 +276,21 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-shared"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 
 [[package]]
 name = "cranelift-control"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-bitset",
  "wasmtime-internal-core",
@@ -304,25 +298,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-codegen",
- "hashbrown 0.17.0",
+ "hashbrown",
  "log",
  "smallvec",
- "target-lexicon",
 ]
 
 [[package]]
 name = "cranelift-isle"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 
 [[package]]
 name = "cranelift-jit"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
@@ -332,39 +325,38 @@ dependencies = [
  "cranelift-native",
  "libc",
  "log",
- "memmap2",
- "region",
  "target-lexicon",
+ "wasmtime-internal-core",
  "wasmtime-internal-jit-icache-coherence",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "cranelift-module"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
  "cranelift-control",
- "hashbrown 0.17.0",
+ "hashbrown",
 ]
 
 [[package]]
 name = "cranelift-native"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-codegen",
  "libc",
- "mach2 0.6.0",
+ "mach2",
  "target-lexicon",
 ]
 
 [[package]]
 name = "cranelift-object"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
@@ -372,14 +364,14 @@ dependencies = [
  "cranelift-module",
  "gimli",
  "log",
- "object 0.40.0",
+ "object 0.41.1",
  "target-lexicon",
 ]
 
 [[package]]
 name = "cranelift-srcgen"
-version = "0.139.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "0.140.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 
 [[package]]
 name = "crc32fast"
@@ -502,12 +494,12 @@ dependencies = [
 
 [[package]]
 name = "gimli"
-version = "0.33.1"
+version = "0.34.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19e16c5073773ccf057c282be832a59ee53ef5ff98db3aeff7f8314f52ffc196"
+checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 dependencies = [
  "fnv",
- "hashbrown 0.16.1",
+ "hashbrown",
  "indexmap",
  "stable_deref_trait",
 ]
@@ -517,12 +509,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 
 [[package]]
 name = "hashbrown"
@@ -564,7 +550,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.0",
+ "hashbrown",
 ]
 
 [[package]]
@@ -595,7 +581,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -618,33 +604,15 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "mach2"
-version = "0.4.3"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "mach2"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
+checksum = "173eb56ebc9c6be115dcacdefc557bd5f7d3692ea44e98dcfc0bd257c6292ab9"
 
 [[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
-
-[[package]]
-name = "memmap2"
-version = "0.9.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "microlift"
@@ -722,12 +690,12 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.40.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "crc32fast",
- "hashbrown 0.17.0",
+ "hashbrown",
  "indexmap",
  "memchr",
 ]
@@ -760,7 +728,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
- "syn 2.0.117",
+ "syn",
 ]
 
 [[package]]
@@ -780,7 +748,7 @@ checksum = "4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"
 dependencies = [
  "bit-set",
  "bit-vec",
- "bitflags 2.13.0",
+ "bitflags",
  "num-traits",
  "rand",
  "rand_chacha",
@@ -793,22 +761,10 @@ dependencies = [
 
 [[package]]
 name = "pulley-interpreter"
-version = "52.0.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "53.0.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "cranelift-bitset",
- "log",
- "pulley-macros",
-]
-
-[[package]]
-name = "pulley-macros"
-version = "52.0.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
 ]
 
 [[package]]
@@ -889,7 +845,7 @@ source = "git+https://github.com/microlift/regalloc2?branch=main#855b6a4344383da
 dependencies = [
  "allocator-api2",
  "bumpalo",
- "hashbrown 0.17.0",
+ "hashbrown",
  "log",
  "rustc-hash",
  "smallvec",
@@ -925,18 +881,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "region"
-version = "3.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6b6ebd13bc009aef9cd476c1310d49ac354d36e240cf1bd753290f3dc7199a7"
-dependencies = [
- "bitflags 1.3.2",
- "libc",
- "mach2 0.4.3",
- "windows-sys 0.52.0",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -948,7 +892,7 @@ version = "0.2.3+llvm-462a31f5a5ab"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "486c2179b4796f65bfe2ee33679acf0927ac83ecf583ad6c91c3b4570911b9ad"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "smallvec",
 ]
 
@@ -958,7 +902,7 @@ version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
 dependencies = [
- "bitflags 2.13.0",
+ "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
@@ -1013,7 +957,7 @@ checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn",
 ]
 
 [[package]]
@@ -1069,17 +1013,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syn"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1121,7 +1054,7 @@ checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn",
 ]
 
 [[package]]
@@ -1198,21 +1131,22 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "52.0.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "53.0.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
- "hashbrown 0.17.0",
+ "anyhow",
+ "hashbrown",
  "libm",
 ]
 
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
-version = "52.0.0-dev"
-source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c242726c9d2a498d1fa1741a88597eb8ff3951b"
+version = "53.0.0-dev"
+source = "git+https://github.com/microlift/wasmtime?branch=microlift_experimental#1c801748aef4df52a07559ba6e3545f594ba6bd2"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1222,13 +1156,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
-name = "windows-sys"
-version = "0.52.0"
+name = "windows-link"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets",
-]
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-sys"
@@ -1236,72 +1167,17 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
-name = "windows-targets"
-version = "0.52.6"
+name = "windows-sys"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
- "windows_aarch64_gnullvm",
- "windows_aarch64_msvc",
- "windows_i686_gnu",
- "windows_i686_gnullvm",
- "windows_i686_msvc",
- "windows_x86_64_gnu",
- "windows_x86_64_gnullvm",
- "windows_x86_64_msvc",
+ "windows-link 0.101.0",
 ]
-
-[[package]]
-name = "windows_aarch64_gnullvm"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
-
-[[package]]
-name = "windows_aarch64_msvc"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
-
-[[package]]
-name = "windows_i686_gnu"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
-
-[[package]]
-name = "windows_i686_gnullvm"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
-
-[[package]]
-name = "windows_i686_msvc"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
-
-[[package]]
-name = "windows_x86_64_gnu"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
-
-[[package]]
-name = "windows_x86_64_gnullvm"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
-
-[[package]]
-name = "windows_x86_64_msvc"
-version = "0.52.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wit-bindgen"
@@ -1358,5 +1234,5 @@ checksum = "0fe976fb70c78cd64cccfe3a6fc142244e8a77b70959b30faf9d0ac37ee228eb"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn",
 ]
