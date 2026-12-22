@@ -1369,6 +1369,7 @@ impl<'a> Lifter<'a> {
         self.builder.ins().store(self.guest_flags, zero16, ptr, 6);
         self.builder.ins().store(self.guest_flags, zero64, ptr, 8);
         self.builder.ins().store(self.guest_flags, zero64, ptr, 16);
+        self.publish_fp_status();
         let mxcsr = self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32);
         self.builder.ins().store(self.guest_flags, mxcsr, ptr, 24);
         self.builder.ins().store(self.guest_flags, zero32, ptr, 28);

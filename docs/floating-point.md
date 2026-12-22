@@ -1,0 +1,80 @@
+# Floating-point environment
+
+`LifterConfig::fp_environment` decides who provides `MXCSR`'s rounding mode, flush modes and exception flags for SSE.
+
+| `FpEnvironment` | Guest arithmetic | `MXCSR` |
+| --- | --- | --- |
+| `Emulated` (default) | Runs in whatever environment the host has. | `RC` applies to conversions and `ROUND*` only; `FTZ`, `DAZ` and the flags do nothing. |
+| `Native { afp: false }` | Runs with the guest's modes in `FPCR`. Any AArch64 host. | Honored, with the gaps below. |
+| `Native { afp: true }` | Also sets `FPCR.AH` and `FPCR.NEP` (FEAT_AFP), which give the host x86's NaNs, `MINSD`/`MAXSD`, denormal handling and scalar merges. | Honored. |
+
+Exceptions are recorded, never trapped, even when unmasked. x87 has its own control and status words and is unaffected.
+
+## Setting it up
+
+The lift and the ISA must agree. Compiling refuses a mismatch.
+
+```rust
+let environment = FpEnvironment::host();              // or for_isa(isa)
+environment.configure(&mut flags);                    // shared settings
+isa_settings.extend(environment.isa_settings());      // ISA settings
+config.fp_environment = environment;
+```
+
+Configure only the ISA that compiles guest regions. Host code Microlift compiles for you, such as a host-to-guest thunk, runs in the host's environment, so an ISA with `use_afp` is wrong for it and is refused.
+
+`preserve_fp_environment` is what makes this sound. It stops Cranelift folding, merging, deleting or moving floating-point operations whose rounding or exceptions can be observed.
+
+## Where the environment is switched
+
+* Entry and exit of guest code. The host's `FPCR` and `FPSR` are restored exactly.
+* Around an inline host call. A fast import, or a bridge whose effects leave out `RegMask::fp_environment`, switches only the modes; an exception it raises becomes the guest's. Other bridges and callbacks also see and may change `mxcsr`.
+* `LDMXCSR`. `FXRSTOR` is not lifted; the interpreter callback that runs it may change `mxcsr` like any other.
+
+A link between regions switches nothing. A register is never written with the value it already holds, so without FEAT_AFP a guest that keeps the default modes pays only for reads.
+
+## Signal handlers
+
+A handler that interrupts guest code inherits the guest's modes, because the kernel need not reset `FPCR` (macOS does not). A host that takes signals during guest code must, in the handler:
+
+1. Load `FPCR` from the context's `host_fp_control` before running host code.
+2. Merge the interrupted `FPSR` into the guest's flags with `RegisterContext::fp_environment(afp).guest_flags(fpsr)` if it is going to show the guest's `mxcsr` to anyone.
+
+Returning from the handler restores the interrupted registers.
+
+## Skipping the resets
+
+Both are opt-ins on `LifterConfig::optimizations`, and do nothing under `Emulated`.
+
+* `UnsafeSkipMxcsrReset` leaves the guest's rounding mode, flush modes and flags in place on exits and host calls. A host `libm` then rounds as the guest asked, but so does everything else the host runs on that thread.
+* `UnsafeSkipAfpReset` leaves `AH` and `NEP` in place. Host scalar operations then keep the upper elements of vector registers.
+
+Each covers only its own modes, so an inline host call writes `FPCR` unless both are skipped or the other's modes already match the host's.
+
+## Cost
+
+Measured on an Apple M4, in nanoseconds per operation, with `UnsafeImpreciseNaN` off (and on, where it matters):
+
+| | `Emulated` | `Native` | `Native` with FEAT_AFP | FEAT_AFP, both resets skipped |
+| --- | --- | --- | --- | --- |
+| Entry and exit | 8.3 | 13.4 | 38.2 | 10.5 |
+| Inline host call | 0.9 | 1.4 | 17.9 | 0.9 |
+| Dependent `ADDSD` | 4.3 (1.1) | 4.3 (1.1) | 0.5 (0.5) | 0.5 (0.5) |
+| Dependent `ADDPS`, `MULPS` | 6.2 (1.4) | 6.2 (1.4) | 1.3 (1.3) | 1.4 (1.3) |
+| Dependent `MINSD` | 0.9 | 3.9 | 0.5 | 0.5 |
+| `STMXCSR` | 0.5 | 5.4 | 5.4 | 5.3 |
+
+Changing `FPCR` costs about 8 ns. FEAT_AFP therefore pays off for guests that spend their time in SSE arithmetic, and can lose for one that calls small host functions constantly. Measure before choosing it.
+
+## Accuracy
+
+Compared with Rosetta 2 over 2.5 million cases of SSE arithmetic, comparison and conversion in every rounding and flush mode, FEAT_AFP gives the same values in all of them. The flags differ in one place: Rosetta raises `DE` for a scalar `CMPUNORD`/`CMPORD` of a denormal and a NaN, where the SDM ranks the NaN first.
+
+Without FEAT_AFP:
+
+* `DE` is never raised.
+* `FTZ` and `DAZ` share one mode, so setting either acts as both.
+* `UE` is raised for a result that rounds up to the smallest normal number.
+* Of a quiet and a signaling NaN, the signaling one is propagated.
+
+Without `Spec::FpToInt` (FEAT_FRINTTS), converting an out-of-range double that is not integral also raises `PE`. The exception of a `CMPPS`-family compare is lost when nothing reads its mask.

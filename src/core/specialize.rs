@@ -72,6 +72,11 @@ pub enum Spec {
     /// `CRC32` via `x86_crc32` instead of the outlined table kernels. Needs
     /// [`IsaFeatures::crc32c`].
     Crc32c,
+    /// `CVT[T]*2SI`/`CVT[T]*2DQ` via `x86_rint_*`/`x86_trunc_*`, whose out-of-range result is
+    /// already x86's. Needs [`IsaFeatures::round_to_int`], and only applies under
+    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native), where the
+    /// host rounds as the guest asked.
+    FpToInt,
 }
 
 impl Spec {
@@ -89,6 +94,7 @@ impl Spec {
         Spec::Aes,
         Spec::CarrylessMultiply,
         Spec::Crc32c,
+        Spec::FpToInt,
     ];
 
     fn bit(self) -> u32 {
@@ -110,6 +116,7 @@ impl Spec {
             Spec::Aes => "aes",
             Spec::CarrylessMultiply => "carryless-multiply",
             Spec::Crc32c => "crc32c",
+            Spec::FpToInt => "fp-to-int",
         }
     }
 
@@ -140,7 +147,7 @@ impl Spec {
     pub fn requires_vector_xmm(self) -> bool {
         !matches!(
             self,
-            Spec::IntegerOverflowFlags | Spec::SpinLoopHint | Spec::Crc32c
+            Spec::IntegerOverflowFlags | Spec::SpinLoopHint | Spec::Crc32c | Spec::FpToInt
         )
     }
 }
@@ -155,6 +162,8 @@ pub struct IsaFeatures {
     pub carryless_multiply: bool,
     /// `x86_crc32`.
     pub crc32c: bool,
+    /// `x86_rint_*` and `x86_trunc_*`.
+    pub round_to_int: bool,
 }
 
 impl IsaFeatures {
@@ -164,6 +173,7 @@ impl IsaFeatures {
             aes: isa.has_x86_aes_lowering(),
             carryless_multiply: isa.has_x86_pclmulqdq_lowering(),
             crc32c: isa.has_x86_crc32_lowering(),
+            round_to_int: isa.has_x86_round_to_int_lowering(),
         }
     }
 
@@ -172,6 +182,7 @@ impl IsaFeatures {
             aes: false,
             carryless_multiply: false,
             crc32c: false,
+            round_to_int: false,
         }
     }
 
@@ -180,6 +191,7 @@ impl IsaFeatures {
             aes: true,
             carryless_multiply: true,
             crc32c: true,
+            round_to_int: true,
         }
     }
 
@@ -188,6 +200,7 @@ impl IsaFeatures {
             Spec::Aes => self.aes,
             Spec::CarrylessMultiply => self.carryless_multiply,
             Spec::Crc32c => self.crc32c,
+            Spec::FpToInt => self.round_to_int,
             _ => true,
         }
     }
@@ -336,7 +349,12 @@ mod tests {
     #[test]
     fn isa_feature_specs_wait_for_their_feature() {
         let s = Specialization::for_target(SpecTarget::Aarch64);
-        for spec in [Spec::Aes, Spec::CarrylessMultiply, Spec::Crc32c] {
+        for spec in [
+            Spec::Aes,
+            Spec::CarrylessMultiply,
+            Spec::Crc32c,
+            Spec::FpToInt,
+        ] {
             assert!(
                 !s.allows(spec),
                 "{} allowed without its feature",
@@ -366,7 +384,8 @@ mod tests {
         let unused = featured
             .without(Spec::Aes)
             .without(Spec::CarrylessMultiply)
-            .without(Spec::Crc32c);
+            .without(Spec::Crc32c)
+            .without(Spec::FpToInt);
         assert_ne!(key(plain), key(featured));
         assert_eq!(key(plain), key(unused));
         let generic = Specialization::generic();

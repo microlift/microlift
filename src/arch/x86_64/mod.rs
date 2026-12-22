@@ -15,6 +15,7 @@ pub mod vex;
 
 use crate::core::bridge::ImportKind;
 use crate::core::exit::ExitReason;
+use crate::core::fpenv::GuestFpEnvironment;
 use crate::core::{GuestArch, LiftEngine, LifterConfig};
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, Variable};
@@ -203,6 +204,10 @@ impl GuestArch for X86_64 {
         }
     }
 
+    fn fp_environment(afp: bool) -> Option<GuestFpEnvironment> {
+        Some(RegisterContext::fp_environment(afp))
+    }
+
     fn context_ptr_var(state: &Self::RegState) -> Variable {
         state.context_ptr
     }
@@ -270,6 +275,10 @@ impl GuestArch for X86_64 {
             "callbacks.interpreter_fallback",
         ));
         fields.push((std::mem::offset_of!(RegisterContext, mxcsr) as i32, "mxcsr"));
+        fields.push((
+            std::mem::offset_of!(RegisterContext, host_fp_control) as i32,
+            "host_fp_control",
+        ));
         fields.push((
             std::mem::offset_of!(RegisterContext, fpu_top) as i32,
             "fpu_top",

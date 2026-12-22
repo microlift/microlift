@@ -44,11 +44,11 @@ Rust 2024 edition, latest stable (pinned by the flake). Features:
 ### The Cranelift fork
 
 Microlift builds against [microlift/wasmtime](https://github.com/microlift/wasmtime) (`microlift_experimental`
-branch), which adds a wider register ABI for pinned links, the `tail_preserve_none` / `tail_linked` conventions and
-the `spin_hint` opcode. `Cargo.lock` holds the commit; if a backend change seems to have no effect, check it first.
-Never pin a revision as a `#fragment` in the URL: Cargo ignores it. For parallel work on the fork, uncomment the
-`[patch]` in the untracked `.cargo/config.toml`, which points at `../wasmtime`; its key must match the git URL
-character for character.
+branch), which adds a wider register ABI for pinned links, the `tail_preserve_none` / `tail_linked` conventions, the
+`spin_hint` opcode and `preserve_fp_environment` with its opcodes. `Cargo.lock` holds the commit; if a backend change
+seems to have no effect, check it first. Never pin a revision as a `#fragment` in the URL: Cargo ignores it. For
+parallel work on the fork, uncomment the `[patch]` in the untracked `.cargo/config.toml`, which points at `../wasmtime`;
+its key must match the git URL character for character.
 
 Always use the `cranelift*` crates re-exported from `lib.rs`. A second copy of a crate is a different type at the
 backend API.
@@ -63,6 +63,7 @@ changing one:
 | --- | --- |
 | `docs/architecture.md` | The lifting pipeline, the register context, exits, address modes, images, fault states. |
 | `docs/optimization.md` | Dead flags, register-sync pruning, vectors, specialization, TSO, measuring. |
+| `docs/floating-point.md` | `MXCSR` on `FPCR`/`FPSR`, FEAT_AFP, where the environment is switched, signal handlers. |
 | `docs/imports-and-callbacks.md` | Fast, slow and bridged imports, the import registry, callbacks. |
 | `docs/block-linking.md` | Block links, link cells, pinned dispatch, side stacks, direct entries, superseding. |
 | `docs/runtime.md` | `CodeCache`, translations, the JIT arena, images, invalidation, link tables. |
@@ -138,7 +139,11 @@ These are the rules that miscompile silently when broken.
   `tests/sse_vec_equiv_tests.rs`, memory sources included. Cranelift vector ops do not lower uniformly across
   backends: anything that lowers well on only some targets goes behind a `Spec` in `sse_spec.rs`.
 * x87 is 80-bit softfloat in pure IR (`softfloat.rs`). Transcendentals are outlined helper kernels faithful to about
-  one ulp; `FPATAN` and `FYL2XP1` are unimplemented. MXCSR rounding applies to conversions and `ROUND*` only.
+  one ulp; `FPATAN` and `FYL2XP1` are unimplemented.
+* MXCSR rounding applies to conversions and `ROUND*` only, unless `fp_environment` is `Native`. Then every SSE
+  floating-point operation emitted must raise exactly the guest instruction's exceptions, so compute no extra lanes
+  and test values on their bits where a compare would raise; and an inline host call goes between `begin_host_call`
+  and `end_host_call`, or `suspend_` and `resume_fp_environment`.
 * Host calling conventions come from `os.rs` `get_host_calling_conv()`; never hardcode a `CallConv`.
 
 ## Coding conventions

@@ -1,4 +1,4 @@
-use super::sse::{PackedWidth, Rounding, apply_rounding};
+use super::sse::{PackedWidth, RoundOp};
 use super::sse_int::HorizOp;
 use crate::core::specialize::{Spec, SpecTarget};
 use crate::lifter::Lifter;
@@ -28,7 +28,7 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         who: &str,
         single: bool,
-        rounding: Rounding,
+        rounding: RoundOp,
     ) -> crate::Result<bool> {
         if !self.specialized(Spec::PackedFpRound) {
             return Ok(false);
@@ -38,7 +38,7 @@ impl<'a> Lifter<'a> {
 
         let src = self.read_xmm_src_vec(instruction, 1)?;
         let x = self.vec_bitcast(src, fty);
-        let r = apply_rounding(&mut self.builder, rounding, x);
+        let r = rounding.apply(&mut self.builder, x);
 
         let r = self.vec_bitcast(r, types::I64X2);
         self.set_xmm_vec(dst_idx, r);

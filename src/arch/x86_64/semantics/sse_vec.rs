@@ -50,6 +50,10 @@ impl<'a> Lifter<'a> {
         {
             return GeneratedNan::HostDefault;
         }
+        // The alternate default NaN is x86's.
+        if self.fp_environment().uses_afp() {
+            return GeneratedNan::HostDefault;
+        }
         self.config.generated_nan
     }
 
@@ -161,6 +165,9 @@ impl<'a> Lifter<'a> {
     /// Convert a float vector to signed integer lanes with x86's out-of-range behaviour; twin of [`Lifter::fp_to_sint_x86`](super::sse).
     /// Saturation already gives `INT_MIN`; only NaN or too-positive lanes are patched to the indefinite.
     pub(super) fn vec_fp_to_sint_x86(&mut self, x: Value, ity: Type, rounding: Rounding) -> Value {
+        if self.fp_environment().is_native() {
+            return self.native_fp_to_sint(x, ity, rounding);
+        }
         let fty = self.builder.func.dfg.value_type(x);
         let x = round_before_conversion(&mut self.builder, rounding, x);
         let sat = self.builder.ins().fcvt_to_sint_sat(ity, x);
@@ -184,6 +191,10 @@ impl<'a> Lifter<'a> {
     /// Lane-wise square root with x86's NaN behaviour (twin of [`fp_sqrt_x86`](super::sse::fp_sqrt_x86)):
     /// a negative lane yields the sign-set indefinite via `bitselect`; [`GeneratedNan::HostDefault`] skips it.
     fn vec_fp_sqrt_x86(&mut self, x: Value) -> Value {
+        // Found by its result: a vector less-than would signal a quiet NaN operand.
+        if self.fp_environment().is_native() {
+            return self.vec_fp_arith_x86(x, x, |s, x, _| s.builder.ins().sqrt(x));
+        }
         let fty = self.builder.func.dfg.value_type(x);
         let r = self.builder.ins().sqrt(x);
         if self.generated_nan() == GeneratedNan::HostDefault {
@@ -207,7 +218,7 @@ impl<'a> Lifter<'a> {
 
     /// Lane-wise arithmetic with x86's generated-NaN bits (twin of [`fp_arith_x86`](super::sse::fp_arith_x86)):
     /// a lane whose NaN neither operand supplied yields the sign-set indefinite unless [`GeneratedNan::HostDefault`];
-    /// NaN operands use host propagation, which matches.
+    /// NaN operands use host propagation.
     pub(super) fn vec_fp_arith_x86(
         &mut self,
         a: Value,
@@ -260,6 +271,8 @@ impl<'a> Lifter<'a> {
             PackedFpOp::Mul => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fmul(a, b)),
             PackedFpOp::Div => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fdiv(a, b)),
             PackedFpOp::Sqrt => self.vec_fp_sqrt_x86(b),
+            PackedFpOp::Min if self.fp_environment().uses_afp() => self.builder.ins().x86_fmin(a, b),
+            PackedFpOp::Max if self.fp_environment().uses_afp() => self.builder.ins().x86_fmax(a, b),
             PackedFpOp::Min | PackedFpOp::Max => {
                 let cc = if matches!(op, PackedFpOp::Min) {
                     FloatCC::LessThan
@@ -269,7 +282,8 @@ impl<'a> Lifter<'a> {
                 // A vector `fcmp` yields a lane mask, so the choice is a `bitselect`, not a `select`.
                 let c = self.vec_fcmp(cc, a, b);
                 let c = self.vec_bitcast(c, fty);
-                self.builder.ins().bitselect(c, a, b)
+                let r = self.builder.ins().bitselect(c, a, b);
+                self.flush_denormal_inputs(r)
             }
             PackedFpOp::Cmp(cc) => {
                 let c = self.vec_fcmp(cc, a, b);
@@ -370,7 +384,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// Read the scalar source of a [`Lifter::try_scalar_fp_vec`] op as a bare `F32`/`F64`; memory is loaded at the float type to avoid a GPR transfer.
-    fn read_scalar_fp_vec_src(
+    pub(super) fn read_scalar_fp_vec_src(
         &mut self,
         instruction: &Instruction,
         op_index: u32,
@@ -415,19 +429,69 @@ impl<'a> Lifter<'a> {
         let a = self.vec_bitcast(dst, fty);
         let b = self.vec_bitcast(src, fty);
 
-        let sub = self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fsub(a, b));
-        let add = self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fadd(a, b));
+        let bits = if single { 32 } else { 64 };
+        let lanes = 128 / bits;
+        let ((sub_a, sub_b), (add_a, add_b)) = if self.fp_environment().is_native() {
+            // Zero the lanes each result discards, which must not raise exceptions.
+            let kept = |s: &mut Self, v: Value, parity: u32| s.keep_lanes(v, bits, parity);
+            (
+                (kept(self, a, 0), kept(self, b, 0)),
+                (kept(self, a, 1), kept(self, b, 1)),
+            )
+        } else {
+            ((a, b), (a, b))
+        };
+        let sub = self.vec_fp_arith_x86(sub_a, sub_b, |s, a, b| s.builder.ins().fsub(a, b));
+        let add = self.vec_fp_arith_x86(add_a, add_b, |s, a, b| s.builder.ins().fadd(a, b));
         let sub = self.vec_bitcast(sub, types::I64X2);
         let add = self.vec_bitcast(add, types::I64X2);
 
-        let bits = if single { 32 } else { 64 };
-        let lanes = 128 / bits;
         // Operand 0 is the subtract result, operand 1 the add; an index at or past `lanes` addresses the second.
         let mask = Self::lane_shuffle_mask(bits, |j| if j % 2 == 0 { j } else { lanes + j });
         let r = self.vec_shuffle(sub, add, mask);
 
         self.set_xmm_vec(dst_idx, r);
         Ok(true)
+    }
+
+    /// `v`, an operand returned as it is, with the denormals `DAZ` flushes when it is set.
+    fn flush_denormal_inputs(&mut self, v: Value) -> Value {
+        if !self.fp_environment().is_native() {
+            return v;
+        }
+        let fty = self.builder.func.dfg.value_type(v);
+        let zero = self.vec_zero();
+        let zero = self.vec_bitcast(zero, fty);
+        // A flushed denormal compares equal to zero.
+        let flushed = self.vec_fcmp(FloatCC::Equal, v, zero);
+        let flushed = self.vec_bitcast(flushed, fty);
+        let signed_zero = self.builder.ins().fcopysign(zero, v);
+        self.builder.ins().bitselect(flushed, signed_zero, v)
+    }
+
+    /// `v` with every `bits`-wide lane zeroed whose index is not `parity` modulo two.
+    fn keep_lanes(&mut self, v: Value, bits: u32, parity: u32) -> Value {
+        let fty = self.builder.func.dfg.value_type(v);
+        let stride = (bits / 8) as usize;
+        let mask: Vec<u8> = (0..16)
+            .map(|byte| {
+                if (byte / stride) as u32 % 2 == parity {
+                    u8::MAX
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mask = self
+            .builder
+            .func
+            .dfg
+            .constants
+            .insert(ConstantData::from(&mask[..]));
+        let mask = self.builder.ins().vconst(types::I64X2, mask);
+        let v = self.vec_bitcast(v, types::I64X2);
+        let v = self.builder.ins().band(v, mask);
+        self.vec_bitcast(v, fty)
     }
 
     /// Build a 16-byte shuffle mask from a lane-level selector: `pick(j)` is the source lane (across both operands) of result lane `j`, `bits` the lane width.

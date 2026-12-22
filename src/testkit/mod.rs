@@ -14,6 +14,7 @@
 use crate::arch::x86_64::X86_64;
 use crate::backend::CraneliftBackend;
 use crate::context::{ExitReason, MemorySegment, RegisterContext};
+use crate::core::fpenv::FpEnvironment;
 use crate::core::optimize::Optimizations;
 use crate::core::specialize::Specialization;
 use crate::core::srcloc::GuestCodeMap;
@@ -52,10 +53,16 @@ impl Opt {
 
     /// Backend flags: `use_colocated_libcalls=false`, `is_pic=false`, plus `opt_level`.
     pub fn flags(self) -> settings::Flags {
+        self.flags_for(FpEnvironment::Emulated)
+    }
+
+    /// [`Self::flags`] for code lifted with `fp_environment`.
+    pub fn flags_for(self, fp_environment: FpEnvironment) -> settings::Flags {
         let mut b = settings::builder();
         b.set("use_colocated_libcalls", "false").unwrap();
         b.set("is_pic", "false").unwrap();
         b.set("opt_level", self.as_str()).unwrap();
+        fp_environment.configure(&mut b);
         settings::Flags::new(b)
     }
 }
@@ -190,6 +197,12 @@ impl<'a> LiftTest<'a> {
         self
     }
 
+    /// `config.fp_environment`; the backend is configured to match.
+    pub fn fp_environment(mut self, environment: FpEnvironment) -> Self {
+        self.config.fp_environment = environment;
+        self
+    }
+
     /// `config.optimizations`; default [`Optimizations::none`].
     pub fn optimizations(mut self, optimizations: Optimizations) -> Self {
         self.config.optimizations = optimizations;
@@ -298,6 +311,7 @@ impl<'a> LiftTest<'a> {
             AddressMode::Relocated => self.config.guest_slide,
             AddressMode::ImageBaseRelative => image_base.wrapping_sub(self.ip),
         };
+        let fp_environment = self.config.fp_environment;
         let mut code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
         for pc in &mut code.resume_points {
@@ -306,8 +320,9 @@ impl<'a> LiftTest<'a> {
         for site in &mut code.link_sites {
             site.target = site.target.wrapping_add(slide);
         }
-        let flags = self.opt.flags();
-        let backend = CraneliftBackend::with_flags(flags, &[]).map_err(TestError::Compile)?;
+        let flags = self.opt.flags_for(fp_environment);
+        let backend = CraneliftBackend::with_flags(flags, fp_environment.isa_settings())
+            .map_err(TestError::Compile)?;
         crate::runtime::Translation::compile_with(code, image_base, backend)
             .map_err(TestError::Compile)
     }
@@ -317,6 +332,7 @@ impl<'a> LiftTest<'a> {
             return Err(TestError::EmptyStack);
         }
         let trampoline = self.config.exit_trampoline_address.unwrap_or(EXIT_TRAMPOLINE);
+        let fp_environment = self.config.fp_environment;
         let code =
             lift_to_code::<X86_64>(self.bytes, self.ip, self.config).map_err(TestError::Lift)?;
 
@@ -326,8 +342,11 @@ impl<'a> LiftTest<'a> {
         } else {
             self.ip
         };
-        let mut backend =
-            CraneliftBackend::with_flags(self.opt.flags(), &[]).map_err(TestError::Compile)?;
+        let mut backend = CraneliftBackend::with_flags(
+            self.opt.flags_for(fp_environment),
+            fp_environment.isa_settings(),
+        )
+        .map_err(TestError::Compile)?;
         let (region, code_map) = backend
             .compile_lifted_region(code)
             .map_err(TestError::Compile)?;
@@ -731,6 +750,7 @@ pub fn run_test(bytes: &[u8], ctx: RegisterContext) -> RegisterContext {
 pub mod prelude {
     pub use super::{Harness, LiftTest, Opt, RetAddr, RunOutcome, TestError, run_test};
     pub use crate::context::{ExitReason, RegisterContext};
+    pub use crate::core::fpenv::FpEnvironment;
     pub use crate::core::specialize::{IsaFeatures, Spec, SpecTarget, Specialization};
     pub use crate::core::{AddressMode, Atomic128Mode, GeneratedNan, VmResumptionPoints};
 }

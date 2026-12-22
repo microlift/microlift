@@ -464,7 +464,9 @@ impl<'a> Lifter<'a> {
         }
 
         self.publish_fast_call_stack()?;
+        let host = self.begin_host_call();
         let call = self.builder.ins().call(target, &call_args);
+        self.end_host_call(host);
 
         let results: Vec<Value> = self.builder.inst_results(call).to_vec();
         if let (Some(&ret_val), Some(&ret_ty)) = (results.first(), arg_types.first())

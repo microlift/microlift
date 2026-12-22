@@ -12,12 +12,29 @@ pub enum Optimization {
     /// Safe only for a guest that never divides invalidly: an overflowing quotient is truncated,
     /// and a zero divisor traps on the host; no `DivideError` exit.
     UnsafeImpreciseDivisionExceptions,
+    /// Leave the guest's rounding mode, flush modes and exception flags in the host's
+    /// registers when guest code exits or calls the host, under
+    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native).
+    ///
+    /// Host arithmetic then rounds and flushes as the guest asked, and what it raises
+    /// reaches the guest: right for a guest that expects this of a host `libm`, wrong for
+    /// host code that assumes the default environment.
+    UnsafeSkipMxcsrReset,
+    /// Leave FEAT_AFP's alternate behaviors on when guest code exits or calls the host,
+    /// under [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native) with `afp`.
+    ///
+    /// Host arithmetic then has x86's NaNs, minimum and maximum, and its scalar operations
+    /// keep the upper elements of a vector register instead of zeroing them, which host code
+    /// may rely on. Without it each exit and inline host call writes `FPCR` twice.
+    UnsafeSkipAfpReset,
 }
 
 impl Optimization {
     pub const ALL: &'static [Optimization] = &[
         Optimization::UnsafeImpreciseNaN,
         Optimization::UnsafeImpreciseDivisionExceptions,
+        Optimization::UnsafeSkipMxcsrReset,
+        Optimization::UnsafeSkipAfpReset,
     ];
 
     fn bit(self) -> u32 {
@@ -33,6 +50,8 @@ impl Optimization {
             Optimization::UnsafeImpreciseDivisionExceptions => {
                 "unsafe-imprecise-division-exceptions"
             }
+            Optimization::UnsafeSkipMxcsrReset => "unsafe-skip-mxcsr-reset",
+            Optimization::UnsafeSkipAfpReset => "unsafe-skip-afp-reset",
         }
     }
 }

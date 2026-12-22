@@ -157,6 +157,10 @@ name = "mxcsr_tests"
 required-features = ["testkit"]
 
 [[test]]
+name = "fp_environment_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "trap_tests"
 required-features = ["testkit"]
 

@@ -56,7 +56,9 @@ impl Lifter<'_> {
             }
         }
         self.publish_fast_call_stack()?;
+        let host = self.begin_host_call();
         let call = self.builder.ins().call(target, &args);
+        self.end_host_call(host);
         let results = self.builder.inst_results(call).to_vec();
         match (&plan.result, &plan.guest_result) {
             (Passing::Scalar(ty), None) => {

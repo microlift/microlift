@@ -14,6 +14,7 @@ pub mod exit;
 pub mod fault;
 pub mod fingerprint;
 pub mod flags;
+pub mod fpenv;
 pub mod hostframe;
 pub mod link;
 mod merge;
@@ -38,6 +39,7 @@ use crate::core::callback::CallbackOffsets;
 use crate::core::callret::{CallRetConfig, CallRetOffsets};
 use crate::core::exit::{ExitReason, MemorySegment, TransferKind};
 use crate::core::flags::FlagEffects;
+use crate::core::fpenv::{FpEnvironment, GuestFpEnvironment};
 use crate::core::hostframe::{HostFrameConfig, HostFrameOffsets};
 use crate::core::link::{BlockLinkConfig, BlockLinkOffsets};
 use crate::core::optimize::Optimizations;
@@ -96,6 +98,12 @@ pub trait GuestArch: Sized {
 
     /// Host-frame depth field, or `None`, which makes [`LifterConfig::host_call_frames`] inert.
     fn host_frame_offsets() -> Option<crate::core::hostframe::HostFrameOffsets> {
+        None
+    }
+
+    /// How [`FpEnvironment::Native`] maps onto this guest's registers, with FEAT_AFP or
+    /// without, or `None`, which refuses to lift for one.
+    fn fp_environment(_afp: bool) -> Option<GuestFpEnvironment> {
         None
     }
 
@@ -381,6 +389,8 @@ pub struct LiftedCode {
     /// What [`LifterConfig::fault_states`] recorded for `func`, then for each of `parts`;
     /// missing for a function with none.
     pub fault_points: Vec<fault::FaultPoints>,
+    /// The environment the code runs guest arithmetic in; the ISA must be configured for it.
+    pub fp_environment: FpEnvironment,
     /// `func` has no dispatch and runs from `lift_base` whatever the PC.
     pub(crate) sole_entry: bool,
     /// Context offset of the bank the PIC entry prefix manages.
@@ -411,6 +421,7 @@ impl LiftedCode {
             data_objects: Vec::new(),
             live_immediates: Vec::new(),
             fault_points: Vec::new(),
+            fp_environment: FpEnvironment::default(),
             sole_entry: false,
             lazy_vectors: None,
         }
@@ -491,6 +502,7 @@ fn build_entry_thunk<A: GuestArch>(
     body_index: u32,
     sole_entry: Option<SoleEntry>,
     side_stack: Option<sidestack::SideStackOffsets>,
+    fp_environment: Option<(GuestFpEnvironment, Optimizations)>,
 ) -> Function {
     let mut sig = Signature::new(get_host_calling_conv());
     sig.params.push(AbiParam::new(types::I64));
@@ -571,9 +583,18 @@ fn build_entry_thunk<A: GuestArch>(
         builder.ins().set_pinned_reg(top);
         hosts
     });
+    // Links between regions never return here, so they leave the environment alone.
+    let fp_switch = fp_environment.map(|(environment, optimizations)| {
+        let switch = fpenv::FpSwitch::new(environment, optimizations, |_| flags);
+        let entered = switch.enter(&mut builder, ctx_ptr);
+        (switch, entered)
+    });
     let call = builder.ins().call(callee, &args);
     // Result 0 is the context pointer (see `core::pin`); store via the thunk's own pointer.
     let results: Vec<Value> = builder.inst_results(call)[1..].to_vec();
+    if let Some((switch, entered)) = fp_switch {
+        switch.leave(&mut builder, ctx_ptr, entered);
+    }
     if let (Some(offsets), Some(hosts)) = (side_stack, hosts) {
         let top = builder.ins().get_pinned_reg(types::I64);
         builder.ins().store(flags, top, ctx_ptr, offsets.top);
@@ -692,6 +713,7 @@ pub fn lift_to_code<A: GuestArch>(
     ip: u64,
     config: LifterConfig,
 ) -> crate::Result<LiftedCode> {
+    let fp_environment = fpenv::active::<A>(&config)?;
     // Pinned regions are `tail` functions taking the pinned registers; both start with the context pointer.
     let pinned = pinned_abi_for::<A>(&config);
     let mut slot_types = pinned
@@ -740,9 +762,11 @@ pub fn lift_to_code<A: GuestArch>(
             body_index,
             sole_entry,
             side_stack.map(|(_, offsets)| offsets),
+            fp_environment.map(|environment| (environment, config.optimizations)),
         )
     });
     code.lazy_vectors = lazy_vectors;
+    code.fp_environment = config.fp_environment;
     sidestack::add_pads::<A>(&mut code, &config);
     Ok(code)
 }
@@ -1179,6 +1203,9 @@ pub struct LifterConfig {
     pub total_store_order: bool,
     /// Bit pattern of SSE-generated NaNs. See [`GeneratedNan`].
     pub generated_nan: GeneratedNan,
+    /// Whether the guest's rounding mode, flush modes and exception flags are the host's
+    /// own while it runs. See [`fpenv`].
+    pub fp_environment: FpEnvironment,
     /// Inspection IR for static analysis: **never execute it.**
     ///
     /// Dispatch becomes a direct jump, no context write-back, exits are bare `return`s.
@@ -1280,6 +1307,7 @@ impl Default for LifterConfig {
             atomic128: Atomic128Mode::default(),
             total_store_order: false,
             generated_nan: GeneratedNan::default(),
+            fp_environment: FpEnvironment::default(),
             analysis_mode: false,
             exit_trampoline_address: None,
             outline_helpers: true,
@@ -1537,6 +1565,10 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
 
     /// Per-field memflags (one alias region each), interned in [`Self::with_config`];
     /// reach them through [`Self::ctx_store`] / [`Self::ctx_load`].
+    /// [`LifterConfig::fp_environment`], if native.
+    fp_switch: Option<fpenv::FpSwitch>,
+    /// What this function's exits undo; `None` if its caller does.
+    fp_entered: Option<fpenv::Entered>,
     ctx_flags: HashMap<i32, MemFlagsData>,
     /// One region for the `TOP`-relative x87 stack.
     x87_flags: MemFlagsData,
@@ -1654,6 +1686,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                  an address may belong to at most one alias region"
             );
         }
+        // `lift_to_code` has refused a guest without one.
+        let fp_switch = fpenv::active::<A>(&config)
+            .ok()
+            .flatten()
+            .map(|environment| {
+                fpenv::FpSwitch::new(environment, config.optimizations, |offset| {
+                    ctx_flags[&offset]
+                })
+            });
         let x87_flags = alias::region_flags(builder.func, alias::X87_STACK_ID, "x87 stack");
         let host_slot_flags =
             alias::region_flags(builder.func, alias::HOST_SLOT_ID, "host bridge slot");
@@ -1714,6 +1755,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             pinned_sig: None,
             lazy_vectors,
             region_sig: None,
+            fp_switch,
+            fp_entered: None,
             ctx_flags,
             x87_flags,
             guest_flags,
@@ -1914,6 +1957,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// **Every `return_` goes through here:** a bare one under a pinned ABI is a
     /// verifier error or a truncated register file.
     pub fn emit_host_return(&mut self) {
+        self.leave_fp_environment();
         let args = self.pinned_call_args();
         self.builder.ins().return_(&args);
     }
@@ -2467,7 +2511,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         for &value in extra {
             args.push(self.builder.ins().iconst(types::I64, value as i64));
         }
+        self.suspend_fp_environment();
         self.builder.ins().call_indirect(sig, target, &args);
+        self.resume_fp_environment();
 
         A::load_state_from_context(self)?;
         self.reload_pinned()?;
@@ -3149,7 +3195,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
         let sig = self.region_signature_ref();
         let args = self.region_call_args();
+        // A pinned callee runs in this environment; an unpinned one enters it as from the host.
+        let enters = !self.pinned();
+        if enters {
+            self.suspend_fp_environment();
+        }
         let call = self.builder.ins().call_indirect(sig, code, &args);
+        if enters {
+            self.resume_fp_environment();
+        }
         let results: Vec<Value> = self.builder.inst_results(call).to_vec();
 
         // Restore this frame's own depth, already in a register.
@@ -3187,6 +3241,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
         self.builder.switch_to_block(unwind);
         // Not our return: hand it up to a lower frame or the entry thunk. Nothing was serviced, so nothing is cleared.
+        self.leave_fp_environment();
         self.builder.ins().return_(&results);
 
         self.builder.switch_to_block(slow);
@@ -3905,6 +3960,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             sig.returns.clone_from(&sig.params);
         }
         self.open_function();
+        self.enter_fp_environment();
         self.emit_supersede_check();
         A::load_state_from_context(self)?;
 
@@ -4275,7 +4331,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         // After sealing: the use scan reads the finished layout.
         self.prune_untouched_sync();
         if self.config.eliminate_dead_flags {
-            flags::eliminate(self.builder.func, &self.flag_values);
+            let native_fp = self.fp_environment().is_native();
+            flags::eliminate(self.builder.func, &self.flag_values, native_fp);
         }
         if self.config.total_store_order {
             tso::insert_fences(self.builder.func, self.guest_flags.alias_region());

@@ -4,6 +4,7 @@
 | --- | --- |
 | [architecture.md](architecture.md) | Lifting pipeline, the register context, exits, address modes, images, fault states, resumption. |
 | [optimization.md](optimization.md) | Dead flag elimination, register sync pruning, vectors, specialization, memory ordering, unsafe opt-ins, measuring. |
+| [floating-point.md](floating-point.md) | `MXCSR` on `FPCR`/`FPSR`, FEAT_AFP, where the environment is switched, signal handlers, cost, accuracy. |
 | [imports-and-callbacks.md](imports-and-callbacks.md) | Fast, slow and bridged imports, the import registry, syscall and interpreter callbacks. |
 | [block-linking.md](block-linking.md) | Block links, link cells, pinned registers, call-return stack, host call frames. |
 | [runtime.md](runtime.md) | `CodeCache`, translations, invalidation, per-thread link tables. |

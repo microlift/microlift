@@ -43,7 +43,18 @@ impl<'a> Lifter<'a> {
         }
         self.flush_rip_and_reason(pc, reason)?;
 
-        let call = self.emit_bridge_invoke(bridge, &[ctx_ptr, callee])?;
+        // Back in the guest's environment before the branch: either arm may stay in guest code.
+        let call = if effects.reads.union(effects.writes).fp_environment {
+            self.suspend_fp_environment();
+            let call = self.emit_bridge_invoke(bridge, &[ctx_ptr, callee])?;
+            self.resume_fp_environment();
+            call
+        } else {
+            let host = self.begin_host_call();
+            let call = self.emit_bridge_invoke(bridge, &[ctx_ptr, callee])?;
+            self.end_host_call(host);
+            call
+        };
         let handled = self.builder.inst_results(call)[0];
 
         let exit_block = self.builder.create_block();

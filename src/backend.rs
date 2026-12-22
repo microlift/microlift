@@ -80,6 +80,7 @@ pub(crate) fn check(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Result<()> {
 
 pub(crate) fn check_pic(code: &LiftedCode, isa: &dyn isa::TargetIsa) -> Result<()> {
     crate::core::sidestack::check_isa(code, isa)?;
+    code.fp_environment.check_isa(isa)?;
     check_names(code)
 }
 

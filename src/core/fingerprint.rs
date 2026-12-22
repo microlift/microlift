@@ -92,6 +92,7 @@ impl LifterConfig {
             atomic128,
             total_store_order,
             generated_nan,
+            fp_environment,
             analysis_mode,
             exit_trampoline_address,
             outline_helpers,
@@ -132,6 +133,7 @@ impl LifterConfig {
         total_store_order.hash(&mut hasher);
         live_immediates.hash(&mut hasher);
         generated_nan.hash(&mut hasher);
+        fp_environment.hash(&mut hasher);
         analysis_mode.hash(&mut hasher);
         exit_trampoline_address.hash(&mut hasher);
         outline_helpers.hash(&mut hasher);

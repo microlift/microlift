@@ -13,8 +13,10 @@ use crate::core::dce;
 
 /// Removes unused pure computations feeding recorded flag values.
 ///
+/// Under `native_fp`, arithmetic stays: the exceptions it raises are observable.
+///
 /// Must run after all blocks are sealed and context sync is complete.
-pub(crate) fn eliminate(func: &mut Function, flags: &[Value]) {
+pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
     if flags.is_empty() {
         return;
     }
@@ -46,7 +48,7 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value]) {
             continue;
         }
         match func.dfg.value_def(value) {
-            ValueDef::Result(inst, _) if removable(func, inst) => {
+            ValueDef::Result(inst, _) if removable(func, inst, native_fp) => {
                 if candidates.insert(inst) {
                     work.extend_from_slice(func.dfg.inst_args(inst));
                 }
@@ -169,7 +171,7 @@ fn reuse_twin_result(func: &mut Function, inst: Inst, twin: Inst) {
 }
 
 /// Fails closed; guest loads stay even if only dead flags used them (fault behavior is observable).
-fn removable(func: &Function, inst: Inst) -> bool {
+fn removable(func: &Function, inst: Inst, native_fp: bool) -> bool {
     let op = func.dfg.insts[inst].opcode();
     !func.dfg.inst_results(inst).is_empty()
         && !op.is_call()
@@ -180,6 +182,7 @@ fn removable(func: &Function, inst: Inst) -> bool {
         && !op.can_load()
         && !op.can_store()
         && !op.other_side_effects()
+        && !(native_fp && op.uses_fp_environment())
 }
 
 /// Legacy flag set in the frontend's numbering; SSA elimination does not use it.
@@ -325,7 +328,7 @@ mod tests {
             b.ins().return_(&[x]);
             vec![dead_flag]
         });
-        eliminate(&mut func, &flags);
+        eliminate(&mut func, &flags, false);
         check(&func);
         assert_eq!(count(&func, Opcode::Bxor), 0);
         assert_eq!(count(&func, Opcode::Iadd), 1);
@@ -346,7 +349,7 @@ mod tests {
             b.ins().return_(&[ptr]);
             vec![load, quotient, result]
         });
-        eliminate(&mut func, &flags);
+        eliminate(&mut func, &flags, false);
         check(&func);
         assert_eq!(count(&func, Opcode::Load), 1);
         assert_eq!(count(&func, Opcode::Udiv), 1);
@@ -363,7 +366,7 @@ mod tests {
             b.ins().return_(&[ptr]);
             vec![flag]
         });
-        eliminate(&mut func, &flags);
+        eliminate(&mut func, &flags, false);
         check(&func);
         assert_eq!(count(&func, Opcode::Icmp), 1);
     }
@@ -382,7 +385,7 @@ mod tests {
             b.ins().return_(&[param]);
             vec![first, second]
         });
-        eliminate(&mut func, &flags);
+        eliminate(&mut func, &flags, false);
         check(&func);
         assert_eq!(count(&func, Opcode::Bxor), 2);
     }
@@ -411,7 +414,7 @@ mod tests {
             b.ins().return_(&[answer]);
             vec![flag]
         });
-        eliminate(&mut func, &flags);
+        eliminate(&mut func, &flags, false);
         check(&func);
         assert_eq!(count(&func, Opcode::Bxor), 0);
         assert!(
@@ -443,7 +446,7 @@ mod tests {
                 b.ins().return_(&[res]);
                 vec![flag]
             });
-            eliminate(&mut func, &flags);
+            eliminate(&mut func, &flags, false);
             check(&func);
             assert_eq!(count(&func, opcode), 0);
         }
@@ -469,7 +472,7 @@ mod tests {
                 b.ins().return_(&[sum]);
                 vec![cf, of]
             });
-            eliminate(&mut func, &flags);
+            eliminate(&mut func, &flags, false);
             check(&func);
             assert_eq!(count(&func, Opcode::SaddOverflow), 1);
             assert_eq!(count(&func, Opcode::UaddOverflow), 0);

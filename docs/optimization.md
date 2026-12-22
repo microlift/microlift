@@ -54,7 +54,7 @@ A specialization may not change a single result bit. `specialize_tests` and the 
 
 ## NaN generation
 
-`generated_nan`: `X86Exact` (default) emits the x86 indefinite-NaN fixup for NaNs the lifter generates. `HostDefault` skips it.
+`generated_nan`: `X86Exact` (default) emits the x86 indefinite-NaN fixup for NaNs the lifter generates. `HostDefault` skips it. With FEAT_AFP the host generates x86's NaNs, so there is no fixup to skip.
 
 ## Unsafe opt-ins
 
@@ -65,9 +65,16 @@ A specialization may not change a single result bit. `specialize_tests` and the 
 | `UnsafeImpreciseNaN` | The fixup giving *generated* SSE NaNs their guest bit pattern. | Never inspects the sign or payload of a NaN it just generated. |
 | `UnsafeImpreciseDivisionExceptions` | `DIV`/`IDIV` #DE guards and fault blocks. | Never performs an invalid division. |
 
+Two more act on the host rather than the guest, under a native [floating-point environment](floating-point.md) only. They are unsafe because code outside the guest runs in modes it did not ask for.
+
+| Optimization | Leaves behind | Safe only if the host |
+| --- | --- | --- |
+| `UnsafeSkipMxcsrReset` | The guest's rounding mode, flush modes and exception flags, on exits and inline host calls. | Tolerates, or wants, the guest's rounding in its own arithmetic. |
+| `UnsafeSkipAfpReset` | FEAT_AFP's `AH` and `NEP`. | Does not rely on scalar operations zeroing the upper elements of a vector register, or on AArch64's NaNs and minimum. |
+
 ## Measuring
 
-`examples/opt_probe.rs` lifts hex-encoded x86-64 bytes with `AddressMode::Direct` and `use_vector_xmm`, compiles them for the host at `opt_level = speed`, and prints the host code size and the lift and compile times. A second argument repeats the bytes that many times, to measure how lift and compile time scale.
+`examples/opt_probe.rs` lifts hex-encoded x86-64 bytes with `AddressMode::Direct` and `use_vector_xmm`, compiles them for the host at `opt_level = speed`, and prints the host code size and the lift and compile times. A second argument repeats the bytes that many times, to measure how lift and compile time scale. `FP=1` lifts for the host's floating-point environment.
 
 ```sh
 cargo run --release --example opt_probe -- 31c0c3       # xor eax, eax; ret

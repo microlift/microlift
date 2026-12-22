@@ -15,7 +15,7 @@ Host code generation goes through Cranelift, so any Cranelift backend can be a t
 
 ## Getting started
 
-Microlift builds against our [fork of Wasmtime/Cranelift](https://github.com/microlift/wasmtime), which has experimental improvements that we aim to upstream if in-scope for Cranelift. The primary difference between our fork and upstream Cranelift is a wider register ABI for register pinning in block linking, and a `spin_hint` opcode, which emits to `PAUSE` on x86-64, and `YIELD` on AArch64.
+Microlift builds against our [fork of Wasmtime/Cranelift](https://github.com/microlift/wasmtime), which has experimental improvements that we aim to upstream if in-scope for Cranelift. The primary difference between our fork and upstream Cranelift is a wider register ABI for register pinning in block linking, a `spin_hint` opcode, which emits to `PAUSE` on x86-64, and `YIELD` on AArch64, and support for code that runs in, reads and changes the host's floating-point environment.
 
 The Nix flake is the recommended way to run Microlift's test suite. Using it on a system with Nix installed is simple:
 
@@ -100,9 +100,9 @@ Optimizations are held to the same standard. A target specialization may not cha
 
 ## Known limitations
 
-* MXCSR is mostly not honored. Its rounding mode applies to float/integer conversions and `ROUND*` with imm bit 2, but not to arithmetic or `CVTSD2SS`/`CVTPD2PS`; FZ/DAZ and sticky flags are stored faithfully but do not affect lifted arithmetic. Do not use Microlift for scientific work, and expect adversarial guests to detect it.
+* MXCSR is mostly not honored by default. Its rounding mode applies to float/integer conversions and `ROUND*` with imm bit 2, but not to arithmetic or `CVTSD2SS`/`CVTPD2PS`; FZ/DAZ and sticky flags are stored faithfully but do not affect lifted arithmetic. On AArch64, `LifterConfig::fp_environment` runs guest code with MXCSR in the host's FPCR and FPSR instead; see [docs/floating-point.md](docs/floating-point.md). Unmasked exceptions never trap.
 * x87 is software. Cranelift has no 80-bit float, so the FPU is pure IR, apfloat-verified. Transcendentals (`FSIN`/`FCOS`/`FPTAN`, `FYL2X`, `F2XM1`) are outlined kernels faithful to about 1 ulp, not bit-exact. `FPATAN` and `FYL2XP1` are unimplemented.
-* NaN emulation overhead. Hosts whose NaN rules differ from x86 (such as AArch64) pay extra comparisons in vectorized floating point.
+* NaN emulation overhead. Hosts whose NaN rules differ from x86 (such as AArch64) pay extra comparisons in vectorized floating point, unless FEAT_AFP is in use.
 * AES-NI is not constant time. Do not rely on guest AES-NI for timing-attack resistance.
 * `PAUSE` is dropped unless a `Specialization` is used with a target with the spin-loop hint, so spin loops can burn CPU and on AArch64 thrash TSO fences.
 * `atomic128`: the default `Emulated` mode is not atomic. Use `Native` (x86-64 `lock cmpxchg16b`, or `caspal` with LSE on AArch64) or `Interpret`. `Emulated` is slated for removal due to its inherit unsafety.

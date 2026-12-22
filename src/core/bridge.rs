@@ -87,6 +87,10 @@ pub struct RegMask {
     pub vecs: u32,
     pub flags: bool,
     pub segment_bases: bool,
+    /// The guest's floating-point control and status register (x86-64: `MXCSR`). It is always
+    /// in the context, but behind the host's registers under
+    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native).
+    pub fp_environment: bool,
 }
 
 impl RegMask {
@@ -95,6 +99,7 @@ impl RegMask {
         vecs: 0,
         flags: false,
         segment_bases: false,
+        fp_environment: false,
     };
 
     pub const ALL: Self = Self {
@@ -102,6 +107,7 @@ impl RegMask {
         vecs: u32::MAX,
         flags: true,
         segment_bases: true,
+        fp_environment: true,
     };
 
     pub const fn gpr(idx: u8) -> Self {
@@ -138,12 +144,23 @@ impl RegMask {
         self
     }
 
+    pub const fn with_fp_environment(mut self) -> Self {
+        self.fp_environment = true;
+        self
+    }
+
+    pub const fn without_fp_environment(mut self) -> Self {
+        self.fp_environment = false;
+        self
+    }
+
     pub const fn union(self, other: Self) -> Self {
         Self {
             gprs: self.gprs | other.gprs,
             vecs: self.vecs | other.vecs,
             flags: self.flags || other.flags,
             segment_bases: self.segment_bases || other.segment_bases,
+            fp_environment: self.fp_environment || other.fp_environment,
         }
     }
 
@@ -153,6 +170,7 @@ impl RegMask {
             vecs: !self.vecs,
             flags: !self.flags,
             segment_bases: !self.segment_bases,
+            fp_environment: !self.fp_environment,
         }
     }
 
@@ -165,7 +183,11 @@ impl RegMask {
     }
 
     pub const fn is_empty(self) -> bool {
-        self.gprs == 0 && self.vecs == 0 && !self.flags && !self.segment_bases
+        self.gprs == 0
+            && self.vecs == 0
+            && !self.flags
+            && !self.segment_bases
+            && !self.fp_environment
     }
 }
 

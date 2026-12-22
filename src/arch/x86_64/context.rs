@@ -29,6 +29,78 @@ pub const SS_USER64_LINUX: u16 = 0x2B;
 
 use crate::core::align::Align16;
 use crate::core::exit::ControlHeader;
+use crate::core::fpenv::{BitMap, GuestFpEnvironment, fpcr, fpsr};
+
+/// `MXCSR` bit positions, besides [`MXCSR_RC_SHIFT`].
+pub mod mxcsr {
+    /// Invalid operation. The exception flags are sticky.
+    pub const IE: u32 = 0;
+    /// Denormal operand.
+    pub const DE: u32 = 1;
+    /// Division by zero.
+    pub const ZE: u32 = 2;
+    /// Overflow.
+    pub const OE: u32 = 3;
+    /// Underflow.
+    pub const UE: u32 = 4;
+    /// Precision (inexact).
+    pub const PE: u32 = 5;
+    /// Denormals are zeros: flush denormal inputs.
+    pub const DAZ: u32 = 6;
+    /// `MXCSR.RC`'s "down" bit.
+    pub const RC_DOWN: u32 = super::MXCSR_RC_SHIFT;
+    /// `MXCSR.RC`'s "up" bit.
+    pub const RC_UP: u32 = super::MXCSR_RC_SHIFT + 1;
+    /// Flush to zero: flush denormal results.
+    pub const FTZ: u32 = 15;
+}
+
+/// `MXCSR` on AArch64 with FEAT_AFP: exact.
+const MXCSR_ALTERNATE: GuestFpEnvironment = GuestFpEnvironment {
+    control: BitMap(&[
+        (mxcsr::DAZ, fpcr::FIZ),
+        (mxcsr::RC_DOWN, fpcr::RM),
+        (mxcsr::RC_UP, fpcr::RP),
+        (mxcsr::FTZ, fpcr::FZ),
+    ]),
+    status: BitMap(&[
+        (fpsr::IOC, mxcsr::IE),
+        (fpsr::IDC, mxcsr::DE),
+        (fpsr::DZC, mxcsr::ZE),
+        (fpsr::OFC, mxcsr::OE),
+        (fpsr::UFC, mxcsr::UE),
+        (fpsr::IXC, mxcsr::PE),
+    ]),
+    always: fpcr::ALTERNATE,
+    ..MXCSR_BASELINE
+};
+
+/// `MXCSR` on any AArch64.
+///
+/// FIXME (ACCURACY): the baseline has one flush mode for inputs and results, so either of
+/// `FTZ` and `DAZ` acts as both; it reports a denormal input only when it flushes it, so `DE`
+/// is never raised; and it finds a result tiny before rounding it, so `UE` is raised for one
+/// that rounds up to the smallest normal number.
+const MXCSR_BASELINE: GuestFpEnvironment = GuestFpEnvironment {
+    guest_control_offset: std::mem::offset_of!(RegisterContext, mxcsr) as i32,
+    host_control_offset: std::mem::offset_of!(RegisterContext, host_fp_control) as i32,
+    control: BitMap(&[
+        (mxcsr::DAZ, fpcr::FZ),
+        (mxcsr::RC_DOWN, fpcr::RM),
+        (mxcsr::RC_UP, fpcr::RP),
+        (mxcsr::FTZ, fpcr::FZ),
+    ]),
+    status: BitMap(&[
+        (fpsr::IOC, mxcsr::IE),
+        (fpsr::DZC, mxcsr::ZE),
+        (fpsr::OFC, mxcsr::OE),
+        (fpsr::UFC, mxcsr::UE),
+        // A flushed result is inexact on x86, but raises only `UFC`.
+        (fpsr::UFC, mxcsr::PE),
+        (fpsr::IXC, mxcsr::PE),
+    ]),
+    always: 0,
+};
 
 /// Host routines lifted code calls inline; contract: [`crate::core::callback`].
 #[repr(C)]
@@ -113,7 +185,10 @@ pub struct RegisterContext {
     /// The full 2-bit tag word of `FNSTENV`/`FLDENV` is derived from it.
     pub fpu_tag: u16,
 
-    /// Only `RC` is a control input: it rounds float-to-integer, integer-to-float and `ROUND*` imm-bit-2
+    /// Honoured in full under [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native), which keeps the
+    /// exception flags in the host's `FPSR` until guest code exits. Unmasked exceptions never trap.
+    ///
+    /// Otherwise only `RC` is a control input: it rounds float-to-integer, integer-to-float and `ROUND*` imm-bit-2
     /// conversions. FIXME (ACCURACY): arithmetic and `CVTSD2SS`/`CVTPD2PS` always round to nearest; `FZ`, `DAZ`
     /// and the exception bits do nothing.
     pub mxcsr: u32,
@@ -147,6 +222,9 @@ pub struct RegisterContext {
     /// [`SideStackOffsets`](crate::core::sidestack::SideStackOffsets).
     pub matched_returns: u64,
     pub missed_returns: u64,
+    /// The host's `FPCR` while guest code runs under
+    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native). Maintained by lifted code.
+    pub host_fp_control: u64,
 }
 
 impl Default for RegisterContext {
@@ -206,6 +284,7 @@ impl Default for RegisterContext {
             side_stack: 0,
             matched_returns: 0,
             missed_returns: 0,
+            host_fp_control: 0,
         }
     }
 }
@@ -229,6 +308,11 @@ impl RegisterContext {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How [`Self::mxcsr`] maps onto the host's registers under a native environment.
+    pub const fn fp_environment(afp: bool) -> GuestFpEnvironment {
+        if afp { MXCSR_ALTERNATE } else { MXCSR_BASELINE }
     }
 }
 

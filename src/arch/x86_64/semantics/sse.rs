@@ -9,10 +9,12 @@ use crate::arch::x86_64::context::{MXCSR_MASK, MXCSR_RC_BITS, MXCSR_RC_SHIFT, Re
 use crate::arch::x86_64::semantics::helpers::xmm_register_index;
 use crate::arch::x86_64::semantics::sse_vec::{B, PackedFpOp};
 use crate::core::GeneratedNan;
+use crate::core::fpenv::FpEnvironment;
+use crate::core::specialize::Spec;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift::prelude::*;
-use iced_x86::{Instruction, OpKind};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 
 /// x86's single-precision *floating indefinite*: the sign-set QNaN generated for invalid operations (aarch64's default NaN is positive).
 pub(super) const F32_INDEFINITE: Ieee32 = Ieee32::with_bits(0xFFC0_0000);
@@ -39,7 +41,9 @@ pub(super) fn fp_sqrt_x86(nan: GeneratedNan, b: &mut FunctionBuilder, x: Value) 
 
 /// One `F32`/`F64` arithmetic lane with x86's *generated*-NaN bits (binary companion of [`fp_sqrt_x86`]).
 /// A NaN result neither operand supplied is the invalid case (`inf - inf`, `0 * inf`, `0 / 0`, ...) and must be the sign-set indefinite;
-/// NaN operands propagate correctly on the host. [`GeneratedNan::HostDefault`] opts out.
+/// NaN operands propagate on the host. [`GeneratedNan::HostDefault`] opts out.
+///
+/// FIXME (ACCURACY): of a quiet and a signaling NaN, x86 propagates the first, AArch64 without FEAT_AFP the signaling one.
 pub(super) fn fp_arith_x86(
     nan: GeneratedNan,
     b: &mut FunctionBuilder,
@@ -109,15 +113,43 @@ pub(super) enum Rounding {
     Fixed(RoundMode),
     /// `MXCSR.RC` read at run time, an `I32` holding a [`RoundMode`] discriminant.
     Mxcsr(Value),
+    /// The host's rounding mode, which is `MXCSR.RC` under a native environment.
+    Host,
+}
+
+/// What a `ROUND*` `imm8` asks for.
+#[derive(Copy, Clone)]
+pub(super) struct RoundOp {
+    rounding: Rounding,
+    /// Whether an inexact result must raise the precision exception.
+    raises_precision: bool,
+}
+
+impl RoundOp {
+    pub(super) fn apply(self, b: &mut FunctionBuilder, x: Value) -> Value {
+        match (self.rounding, self.raises_precision) {
+            (Rounding::Host, true) => b.ins().rint(x),
+            (rounding, raises) => {
+                // Rounding in a fixed direction raises nothing by itself.
+                if raises {
+                    b.ins().rint(x);
+                }
+                apply_rounding(b, rounding, x)
+            }
+        }
+    }
 }
 
 /// `ROUND*` `imm8` bit 2: take the direction from `MXCSR.RC`, not `imm8[1:0]`.
 const ROUND_IMM_USE_MXCSR: u8 = 0b100;
 
+/// `ROUND*` `imm8` bit 3: do not raise the precision exception.
+const ROUND_IMM_SUPPRESS_PRECISION: u8 = 0b1000;
+
 /// `ROUND*` `imm8[1:0]`: the direction when bit 2 is clear.
 const ROUND_IMM_MODE: u8 = 0b11;
 
-/// Decode `imm8[1:0]` of a `ROUND*` instruction; bit 3 (precision exception) is unobservable.
+/// Decode `imm8[1:0]` of a `ROUND*` instruction.
 fn imm_round_mode(imm: u8) -> RoundMode {
     match imm & ROUND_IMM_MODE {
         0b00 => RoundMode::Nearest,
@@ -141,6 +173,7 @@ pub(super) fn apply_round(b: &mut FunctionBuilder, mode: RoundMode, x: Value) ->
 pub(super) fn apply_rounding(b: &mut FunctionBuilder, rounding: Rounding, x: Value) -> Value {
     let rc = match rounding {
         Rounding::Fixed(mode) => return apply_round(b, mode, x),
+        Rounding::Host => return b.ins().nearbyint(x),
         Rounding::Mxcsr(rc) => rc,
     };
     let mut r = apply_round(b, RoundMode::Nearest, x);
@@ -1295,6 +1328,54 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /// The scalar `ty` source at `op_index`. Vector-backed XMM keeps it out of the general registers.
+    fn read_scalar_fp(
+        &mut self,
+        instruction: &Instruction,
+        op_index: u32,
+        ty: Type,
+        who: &str,
+    ) -> crate::Result<Value> {
+        if self.vec_mode() {
+            let lanes = if ty == types::F32 {
+                types::F32X4
+            } else {
+                types::F64X2
+            };
+            return self.read_scalar_fp_vec_src(instruction, op_index, lanes, who);
+        }
+        let bits = if ty == types::F32 {
+            self.read_scalar_f32_bits(instruction, op_index, who)?
+        } else {
+            self.read_scalar_f64_bits(instruction, op_index)?
+        };
+        Ok(self.builder.ins().bitcast(ty, MemFlagsData::new(), bits))
+    }
+
+    /// Write the `F32`/`F64` `value` to the low lane of XMM `idx`, preserving the others.
+    fn write_scalar_fp(&mut self, idx: u8, value: Value) {
+        let single = self.builder.func.dfg.value_type(value) == types::F32;
+        if self.vec_mode() {
+            let lanes = if single { types::F32X4 } else { types::F64X2 };
+            let dst = self.get_xmm_vec(idx);
+            let merged = self.xmm_with_lane(dst, lanes, 0, value);
+            let merged = self.vec_bitcast(merged, types::I64X2);
+            self.set_xmm_vec(idx, merged);
+        } else if single {
+            let bits = self
+                .builder
+                .ins()
+                .bitcast(types::I32, MemFlagsData::new(), value);
+            self.merge_xmm_dword0(idx, bits);
+        } else {
+            let bits = self
+                .builder
+                .ins()
+                .bitcast(types::I64, MemFlagsData::new(), value);
+            self.set_xmm_lo(idx, bits);
+        }
+    }
+
     /// Replace bits[31:0] of XMM `idx` with `bits32`, preserving bits[127:32] (the scalar-single merge).
     fn merge_xmm_dword0(&mut self, idx: u8, bits32: Value) {
         let bits = self.builder.ins().uextend(types::I64, bits32);
@@ -1827,11 +1908,7 @@ impl<'a> Lifter<'a> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2ss")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2ss")?;
         let f = self.sint_to_fp_x86(src, types::F32);
-        let bits32 = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), f);
-        self.merge_xmm_dword0(dst_idx, bits32);
+        self.write_scalar_fp(dst_idx, f);
         Ok(())
     }
 
@@ -1850,21 +1927,28 @@ impl<'a> Lifter<'a> {
         self.scalar_fp_to_si(instruction, types::F32, truncate, who)
     }
 
-    /// UCOMISD / COMISD - compare the low scalar doubles and set ZF/PF/CF (OF/SF/AF cleared).
-    /// Ordered and unordered forms differ only in exception behaviour, which is not modelled.
-    pub(super) fn handle_ucomisd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, "ucomisd")?;
-        let a_bits = self.get_xmm_lo(dst_idx);
-        let b_bits = self.read_scalar_f64_bits(instruction, 1)?;
+    /// Raise what a `COMIS*` or `UCOMIS*` does: the first signals any NaN, the second only a
+    /// signaling one. The flags alone would not, as a compare nobody reads is dropped.
+    fn raise_compare(&mut self, instruction: &Instruction, a: Value, b: Value) {
+        if !self.fp_environment().is_native() {
+            return;
+        }
+        match instruction.mnemonic() {
+            Mnemonic::Comiss | Mnemonic::Comisd | Mnemonic::Vcomiss | Mnemonic::Vcomisd => {
+                self.builder.ins().fcmp_raise_signaling(a, b);
+            }
+            _ => {
+                self.builder.ins().fcmp_raise(a, b);
+            }
+        }
+    }
 
-        let a = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), a_bits);
-        let b = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), b_bits);
+    /// UCOMISD / COMISD - compare the low scalar doubles and set ZF/PF/CF (OF/SF/AF cleared).
+    /// Ordered and unordered forms differ only in exception behaviour ([`Self::raise_compare`]).
+    pub(super) fn handle_ucomisd(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let a = self.read_scalar_fp(instruction, 0, types::F64, "ucomisd")?;
+        let b = self.read_scalar_fp(instruction, 1, types::F64, "ucomisd")?;
+        self.raise_compare(instruction, a, b);
 
         let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
         let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
@@ -2409,15 +2493,43 @@ impl<'a> Lifter<'a> {
     /// MINSS / MINSD / MINPS / MINPD, MAXSS / MAXSD / MAXPS / MAXPD.
     /// Not IEEE `minNum`/`maxNum` and not commutative: the result is the destination only when the strict compare holds, else the
     /// *source* (covers NaN operands and `min(+0.0, -0.0)`), so `select(dst < src, dst, src)` is exact; Cranelift's `fmin`/`fmax` cannot be used.
-    fn fp_min_max(min: bool) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
+    fn fp_min_max(
+        fp: FpEnvironment,
+        min: bool,
+    ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
         move |b, x, y| {
+            if fp.uses_afp() {
+                return if min {
+                    b.ins().x86_fmin(x, y)
+                } else {
+                    b.ins().x86_fmax(x, y)
+                };
+            }
+            // Any NaN operand is invalid, which a scalar `fcmp` does not raise.
+            if fp.is_native() {
+                b.ins().fcmp_raise_signaling(x, y);
+            }
             let cc = if min {
                 FloatCC::LessThan
             } else {
                 FloatCC::GreaterThan
             };
             let c = b.ins().fcmp(cc, x, y);
-            b.ins().select(c, x, y)
+            let r = b.ins().select(c, x, y);
+            if !fp.is_native() {
+                return r;
+            }
+            // The chosen operand has gone through no arithmetic to flush it under `DAZ`, but a
+            // denormal compares equal to zero then.
+            let fty = b.func.dfg.value_type(r);
+            let zero = if fty == types::F32 {
+                b.ins().f32const(0.0)
+            } else {
+                b.ins().f64const(0.0)
+            };
+            let flushed = b.ins().fcmp(FloatCC::Equal, r, zero);
+            let signed_zero = b.ins().fcopysign(zero, r);
+            b.ins().select(flushed, signed_zero, r)
         }
     }
 
@@ -2429,7 +2541,7 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> crate::Result<()> {
         let who = if min { "minsd" } else { "maxsd" };
-        self.scalar_double_arith(instruction, who, Self::fp_min_max(min))
+        self.scalar_double_arith(instruction, who, Self::fp_min_max(self.fp_environment(), min))
     }
 
     /// MINPD / MAXPD - packed double-precision minimum/maximum of both lanes.
@@ -2447,7 +2559,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, who, false, op)? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, who, Self::fp_min_max(min))
+        self.packed_double_arith(instruction, who, Self::fp_min_max(self.fp_environment(), min))
     }
 
     /// MINSS / MAXSS - scalar single-precision minimum/maximum of the low 32
@@ -2458,7 +2570,7 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> crate::Result<()> {
         let who = if min { "minss" } else { "maxss" };
-        self.scalar_single_arith(instruction, who, Self::fp_min_max(min))
+        self.scalar_single_arith(instruction, who, Self::fp_min_max(self.fp_environment(), min))
     }
 
     /// MINPS / MAXPS - packed single-precision minimum/maximum of all four lanes.
@@ -2476,24 +2588,16 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, who, true, op)? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, who, Self::fp_min_max(min))
+        self.packed_single_arith(instruction, who, Self::fp_min_max(self.fp_environment(), min))
     }
 
     /// SQRTSD - scalar double-precision square root of the *source*; only the destination's low lane is written (bits[127:64] preserved).
     pub(super) fn handle_sqrtsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtsd")?;
-        let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), src_bits);
+        let x = self.read_scalar_fp(instruction, 1, types::F64, "sqrtsd")?;
         let nan = self.generated_nan();
         let r = fp_sqrt_x86(nan, &mut self.builder, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), r);
-        self.set_xmm_lo(dst_idx, bits);
+        self.write_scalar_fp(dst_idx, r);
         Ok(())
     }
 
@@ -2501,18 +2605,10 @@ impl<'a> Lifter<'a> {
     /// destination are preserved.
     pub(super) fn handle_sqrtss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "sqrtss")?;
-        let src_bits = self.read_scalar_f32_bits(instruction, 1, "sqrtss")?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), src_bits);
+        let x = self.read_scalar_fp(instruction, 1, types::F32, "sqrtss")?;
         let nan = self.generated_nan();
         let r = fp_sqrt_x86(nan, &mut self.builder, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r);
-        self.merge_xmm_dword0(dst_idx, bits);
+        self.write_scalar_fp(dst_idx, r);
         Ok(())
     }
 
@@ -2555,49 +2651,33 @@ impl<'a> Lifter<'a> {
     /// when bit 2 is set); scalar forms preserve upper bits like `SQRTSD`/`SQRTSS`.
     pub(super) fn handle_roundsd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundsd")?;
-        let rounding = self.imm_rounding(instruction.immediate8());
-        let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), src_bits);
-        let r = apply_rounding(&mut self.builder, rounding, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), r);
-        self.set_xmm_lo(dst_idx, bits);
+        let rounding = self.round_op(instruction.immediate8());
+        let x = self.read_scalar_fp(instruction, 1, types::F64, "roundsd")?;
+        let r = rounding.apply(&mut self.builder, x);
+        self.write_scalar_fp(dst_idx, r);
         Ok(())
     }
 
     /// ROUNDSS - see [`Self::handle_roundsd`]; bits[127:32] are preserved.
     pub(super) fn handle_roundss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundss")?;
-        let rounding = self.imm_rounding(instruction.immediate8());
-        let src_bits = self.read_scalar_f32_bits(instruction, 1, "roundss")?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), src_bits);
-        let r = apply_rounding(&mut self.builder, rounding, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r);
-        self.merge_xmm_dword0(dst_idx, bits);
+        let rounding = self.round_op(instruction.immediate8());
+        let x = self.read_scalar_fp(instruction, 1, types::F32, "roundss")?;
+        let r = rounding.apply(&mut self.builder, x);
+        self.write_scalar_fp(dst_idx, r);
         Ok(())
     }
 
     /// ROUNDPD - both 64-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundpd(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let rounding = self.imm_rounding(instruction.immediate8());
+        let rounding = self.round_op(instruction.immediate8());
         if self.try_packed_round_spec(instruction, "roundpd", false, rounding)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundpd")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
         let round =
-            |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_rounding(b, rounding, x);
+            |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| rounding.apply(b, x);
         let res_lo = self.f64_bits_arith(src_lo, src_lo, &round);
         let res_hi = self.f64_bits_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2607,14 +2687,14 @@ impl<'a> Lifter<'a> {
 
     /// ROUNDPS - all four 32-bit lanes, see [`Self::handle_roundsd`].
     pub(super) fn handle_roundps(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let rounding = self.imm_rounding(instruction.immediate8());
+        let rounding = self.round_op(instruction.immediate8());
         if self.try_packed_round_spec(instruction, "roundps", true, rounding)? {
             return Ok(());
         }
         let dst_idx = self.xmm_operand_index(instruction, 0, "roundps")?;
         let (src_lo, src_hi) = self.read_xmm_src(instruction, 1)?;
         let round =
-            |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| apply_rounding(b, rounding, x);
+            |b: &mut FunctionBuilder<'a>, x: Value, _y: Value| rounding.apply(b, x);
         let res_lo = self.f32_pair_arith(src_lo, src_lo, &round);
         let res_hi = self.f32_pair_arith(src_hi, src_hi, &round);
         self.set_xmm_lo(dst_idx, res_lo);
@@ -2625,19 +2705,9 @@ impl<'a> Lifter<'a> {
     /// UCOMISS / COMISS - the single-precision twin of [`Self::handle_ucomisd`]:
     /// compare the low scalar floats and set ZF/PF/CF, clearing OF/SF/AF.
     pub(super) fn handle_ucomiss(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        let dst_idx = self.xmm_operand_index(instruction, 0, "ucomiss")?;
-        let a_lo = self.get_xmm_lo(dst_idx);
-        let a_bits = self.builder.ins().ireduce(types::I32, a_lo);
-        let b_bits = self.read_scalar_f32_bits(instruction, 1, "ucomiss")?;
-
-        let a = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), a_bits);
-        let b = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), b_bits);
+        let a = self.read_scalar_fp(instruction, 0, types::F32, "ucomiss")?;
+        let b = self.read_scalar_fp(instruction, 1, types::F32, "ucomiss")?;
+        self.raise_compare(instruction, a, b);
 
         let unord = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
         let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
@@ -2706,11 +2776,7 @@ impl<'a> Lifter<'a> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsi2sd")?;
         let src = self.read_int32_or_64_src(instruction, 1, "cvtsi2sd")?;
         let f = self.sint_to_fp_x86(src, types::F64);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), f);
-        self.set_xmm_lo(dst_idx, bits);
+        self.write_scalar_fp(dst_idx, f);
         Ok(())
     }
 
@@ -2731,17 +2797,9 @@ impl<'a> Lifter<'a> {
     /// bits[127:64] of the destination are preserved.
     pub(super) fn handle_cvtss2sd(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtss2sd")?;
-        let src_bits = self.read_scalar_f32_bits(instruction, 1, "cvtss2sd")?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F32, MemFlagsData::new(), src_bits);
+        let x = self.read_scalar_fp(instruction, 1, types::F32, "cvtss2sd")?;
         let r = self.builder.ins().fpromote(types::F64, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I64, MemFlagsData::new(), r);
-        self.set_xmm_lo(dst_idx, bits);
+        self.write_scalar_fp(dst_idx, r);
         Ok(())
     }
 
@@ -2749,17 +2807,9 @@ impl<'a> Lifter<'a> {
     /// bits[127:32] of the destination are preserved.
     pub(super) fn handle_cvtsd2ss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let dst_idx = self.xmm_operand_index(instruction, 0, "cvtsd2ss")?;
-        let src_bits = self.read_scalar_f64_bits(instruction, 1)?;
-        let x = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), src_bits);
+        let x = self.read_scalar_fp(instruction, 1, types::F64, "cvtsd2ss")?;
         let r = self.builder.ins().fdemote(types::F32, x);
-        let bits = self
-            .builder
-            .ins()
-            .bitcast(types::I32, MemFlagsData::new(), r);
-        self.merge_xmm_dword0(dst_idx, bits);
+        self.write_scalar_fp(dst_idx, r);
         Ok(())
     }
 
@@ -2785,7 +2835,7 @@ impl<'a> Lifter<'a> {
         let nearest = self.builder.ins().fcvt_from_sint(fty, x);
         let ity = self.builder.func.dfg.value_type(x);
         let magnitude_bits = ity.lane_bits() - 1;
-        if magnitude_bits <= float_digits(fty) {
+        if magnitude_bits <= float_digits(fty) || self.fp_environment().is_native() {
             return nearest;
         }
         // Converting back is exact except at the 2^(n-1) that only a positive overflow rounds to.
@@ -2895,6 +2945,9 @@ impl<'a> Lifter<'a> {
     /// side, so only `UnorderedOrGreaterThanOrEqual` against `2^(width-1)` is patched.
     /// `rounding` comes from [`Self::conversion_rounding`].
     fn fp_to_sint_x86(&mut self, x: Value, ty: Type, rounding: Rounding) -> Value {
+        if self.fp_environment().is_native() {
+            return self.native_fp_to_sint(x, ty, rounding);
+        }
         let src_ty = self.builder.func.dfg.value_type(x);
         let x = round_before_conversion(&mut self.builder, rounding, x);
 
@@ -2918,6 +2971,58 @@ impl<'a> Lifter<'a> {
         self.builder.ins().select(invalid, indefinite, sat)
     }
 
+    /// [`Self::fp_to_sint_x86`] in the guest's own environment, for a scalar or a vector `x`.
+    pub(super) fn native_fp_to_sint(&mut self, x: Value, ity: Type, rounding: Rounding) -> Value {
+        let truncates = matches!(rounding, Rounding::Fixed(RoundMode::Trunc));
+        let narrow = ity.lane_type() == types::I32;
+        if self.specialized(Spec::FpToInt) {
+            let b = &mut self.builder;
+            let integral = match (truncates, narrow) {
+                (true, true) => b.ins().x86_trunc_i32(x),
+                (true, false) => b.ins().x86_trunc_i64(x),
+                (false, true) => b.ins().x86_rint_i32(x),
+                (false, false) => b.ins().x86_rint_i64(x),
+            };
+            return b.ins().fcvt_to_sint_sat(ity, integral);
+        }
+        // FIXME (ACCURACY): rounding an out-of-range double that is not integral raises `PE`,
+        // where x86 raises `IE` alone.
+        let x = if truncates {
+            x
+        } else {
+            self.builder.ins().rint(x)
+        };
+        let sat = self.builder.ins().fcvt_to_sint_sat(ity, x);
+
+        // On the bits: a float compare would raise exceptions of its own.
+        let fty = self.builder.func.dfg.value_type(x);
+        let limit = 2f64.powi(ity.lane_bits() as i32 - 1);
+        let (magnitude, limit) = if fty.lane_type() == types::F32 {
+            (i64::from(i32::MAX), i64::from((limit as f32).to_bits()))
+        } else {
+            (i64::MAX, limit.to_bits() as i64)
+        };
+        let bits_ty = fty.as_int();
+        let bits = self.reinterpret(x, bits_ty);
+        let magnitude = self.builder.ins().iconst(bits_ty.lane_type(), magnitude);
+        let magnitude = self.splat_if_vector(bits_ty, magnitude);
+        let magnitude = self.builder.ins().band(bits, magnitude);
+        let limit = self.builder.ins().iconst(bits_ty.lane_type(), limit);
+        let limit = self.splat_if_vector(bits_ty, limit);
+        let invalid =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, magnitude, limit);
+        let indefinite = if narrow { i64::from(i32::MIN as u32) } else { i64::MIN };
+        let indefinite = self.builder.ins().iconst(ity.lane_type(), indefinite);
+        let indefinite = self.splat_if_vector(ity, indefinite);
+        if ity.is_vector() {
+            self.builder.ins().bitselect(invalid, indefinite, sat)
+        } else {
+            self.builder.ins().select(invalid, indefinite, sat)
+        }
+    }
+
     /// Shared body of `CVT[T]SS2SI` / `CVT[T]SD2SI`: convert the source's low
     /// scalar float to the GPR destination's width.
     fn scalar_fp_to_si(
@@ -2938,16 +3043,7 @@ impl<'a> Lifter<'a> {
             }
         };
 
-        let src_bits = if src_ty == types::F32 {
-            self.read_scalar_f32_bits(instruction, 1, who)?
-        } else {
-            self.read_scalar_f64_bits(instruction, 1)?
-        };
-        let x = self
-            .builder
-            .ins()
-            .bitcast(src_ty, MemFlagsData::new(), src_bits);
-
+        let x = self.read_scalar_fp(instruction, 1, src_ty, who)?;
         let rounding = self.conversion_rounding(truncate);
         let res = self.fp_to_sint_x86(x, ty, rounding);
         self.set_reg_val(dst_reg, res)
@@ -3221,9 +3317,30 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /// Whether a `CMP*` predicate signals a quiet NaN operand as invalid.
+    fn cmp_signals(cc: FloatCC) -> bool {
+        matches!(
+            cc,
+            FloatCC::LessThan
+                | FloatCC::LessThanOrEqual
+                | FloatCC::UnorderedOrGreaterThanOrEqual
+                | FloatCC::UnorderedOrGreaterThan
+        )
+    }
+
     /// The `CMP*` lane op: all-ones when the predicate holds, else zero; the mask is bitcast to a float to reuse the shared lane plumbing.
-    fn fp_cmp_mask(cc: FloatCC) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
+    ///
+    /// FIXME (ACCURACY): a mask nothing reads takes the exceptions its `fcmp` would raise with it.
+    fn fp_cmp_mask(
+        fp: FpEnvironment,
+        cc: FloatCC,
+    ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
+        let raises = fp.is_native() && Self::cmp_signals(cc);
         move |b, x, y| {
+            // A scalar `fcmp` signals only signaling NaNs.
+            if raises {
+                b.ins().fcmp_raise_signaling(x, y);
+            }
             let fty = b.func.dfg.value_type(x);
             let ity = if fty == types::F32 {
                 types::I32
@@ -3245,7 +3362,7 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "cmpps", true, PackedFpOp::Cmp(cc))? {
             return Ok(());
         }
-        self.packed_single_arith(instruction, "cmpps", Self::fp_cmp_mask(cc))
+        self.packed_single_arith(instruction, "cmpps", Self::fp_cmp_mask(self.fp_environment(), cc))
     }
 
     /// CMPPD - packed double-precision compare.
@@ -3254,21 +3371,21 @@ impl<'a> Lifter<'a> {
         if self.try_packed_fp_vec(instruction, "cmppd", false, PackedFpOp::Cmp(cc))? {
             return Ok(());
         }
-        self.packed_double_arith(instruction, "cmppd", Self::fp_cmp_mask(cc))
+        self.packed_double_arith(instruction, "cmppd", Self::fp_cmp_mask(self.fp_environment(), cc))
     }
 
     /// CMPSS - scalar single-precision compare; bits[127:32] of the destination
     /// are preserved.
     pub(super) fn handle_cmpss(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let cc = Self::cmp_predicate(instruction.immediate8());
-        self.scalar_single_arith(instruction, "cmpss", Self::fp_cmp_mask(cc))
+        self.scalar_single_arith(instruction, "cmpss", Self::fp_cmp_mask(self.fp_environment(), cc))
     }
 
     /// CMPSD (SSE2 form) - scalar double-precision compare; the high 64 bits of
     /// the destination are preserved.
     pub(super) fn handle_cmpsd_sse(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let cc = Self::cmp_predicate(instruction.immediate8());
-        self.scalar_double_arith(instruction, "cmpsd", Self::fp_cmp_mask(cc))
+        self.scalar_double_arith(instruction, "cmpsd", Self::fp_cmp_mask(self.fp_environment(), cc))
     }
 
     /// SHUFPS - the destination's low two dwords are selected from the
@@ -3426,11 +3543,29 @@ impl<'a> Lifter<'a> {
         sqrt: bool,
     ) -> crate::Result<()> {
         let who = if sqrt { "rsqrtps" } else { "rcpps" };
-        if self.try_packed_fp_vec(instruction, who, true, PackedFpOp::Rcp { sqrt })? {
-            return Ok(());
+        self.without_exceptions(|this| {
+            if this.try_packed_fp_vec(instruction, who, true, PackedFpOp::Rcp { sqrt })? {
+                return Ok(());
+            }
+            let nan = this.generated_nan();
+            this.packed_single_arith(instruction, who, Self::fp_reciprocal(nan, sqrt))
+        })
+    }
+
+    /// Emit `op`, whose instruction raises no exception, so that its lowering does not either.
+    fn without_exceptions(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        let status = self
+            .fp_environment()
+            .is_native()
+            .then(|| self.builder.ins().get_fp_status());
+        op(self)?;
+        if let Some(status) = status {
+            self.builder.ins().swap_fp_status(status);
         }
-        let nan = self.generated_nan();
-        self.packed_single_arith(instruction, who, Self::fp_reciprocal(nan, sqrt))
+        Ok(())
     }
 
     /// RCPSS / RSQRTSS - scalar approximate reciprocal (of the square root);
@@ -3442,7 +3577,9 @@ impl<'a> Lifter<'a> {
     ) -> crate::Result<()> {
         let who = if sqrt { "rsqrtss" } else { "rcpss" };
         let nan = self.generated_nan();
-        self.scalar_single_arith(instruction, who, Self::fp_reciprocal(nan, sqrt))
+        self.without_exceptions(|this| {
+            this.scalar_single_arith(instruction, who, Self::fp_reciprocal(nan, sqrt))
+        })
     }
 
     /// MOVSLDUP / MOVSHDUP - duplicate the source's even (`sldup`) or odd
@@ -3479,6 +3616,7 @@ impl<'a> Lifter<'a> {
 
     /// STMXCSR m32 (and AVX alias `VSTMXCSR`) - store `MXCSR` to memory; the register form is `#UD`, so a non-memory operand is rejected.
     pub(super) fn handle_stmxcsr(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        self.publish_fp_status();
         let ctx = self.builder.use_var(self.state.context_ptr);
         let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
         let mxcsr = self.ctx_load(types::I32, ctx, off);
@@ -3498,15 +3636,23 @@ impl<'a> Lifter<'a> {
 
     /// `MXCSR.RC` as the rounding of the instruction being lifted.
     pub(super) fn mxcsr_rounding(&mut self) -> Rounding {
+        if self.fp_environment().is_native() {
+            return Rounding::Host;
+        }
         Rounding::Mxcsr(self.mxcsr_rc())
     }
 
     /// The rounding a `ROUND*` `imm8` selects.
-    fn imm_rounding(&mut self, imm: u8) -> Rounding {
-        if imm & ROUND_IMM_USE_MXCSR != 0 {
+    fn round_op(&mut self, imm: u8) -> RoundOp {
+        let rounding = if imm & ROUND_IMM_USE_MXCSR != 0 {
             self.mxcsr_rounding()
         } else {
             Rounding::Fixed(imm_round_mode(imm))
+        };
+        RoundOp {
+            rounding,
+            raises_precision: self.fp_environment().is_native()
+                && imm & ROUND_IMM_SUPPRESS_PRECISION == 0,
         }
     }
 
@@ -3531,6 +3677,7 @@ impl<'a> Lifter<'a> {
         let ctx = self.builder.use_var(self.state.context_ptr);
         let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
         self.ctx_store(val, ctx, off);
+        self.reload_fp_environment();
         Ok(())
     }
 
