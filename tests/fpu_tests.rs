@@ -206,6 +206,21 @@ fn test_fldt_fstpt_full_precision() {
 }
 
 #[test]
+fn a_store_to_a_single_rounds_once() {
+    // Just above halfway between two singles, and exactly halfway once rounded to a double.
+    let mut src = [0u8; 16];
+    src[0..8].copy_from_slice(&0x8000_0080_0000_0001u64.to_le_bytes());
+    src[8..10].copy_from_slice(&0x3FFFu16.to_le_bytes());
+    let mut dst = 0f32;
+    let mut ctx = RegisterContext::default();
+    ctx.rax = src.as_ptr() as u64;
+    ctx.rcx = &mut dst as *mut f32 as u64;
+    // fld tbyte [rax] ; fstp dword [rcx] ; ret
+    run_test(&[0xDB, 0x28, 0xD9, 0x19, 0xC3], ctx);
+    assert_eq!(dst, 1.0 + f32::EPSILON);
+}
+
+#[test]
 fn test_fild_large_i64_exact() {
     // More than 53 significant bits: exact in 80-bit, would round through f64.
     let bytes = [0xDF, 0x28, 0xDF, 0x39, 0xC3]; // fild qword[rax]; fistp qword[rcx]

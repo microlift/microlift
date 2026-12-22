@@ -37,6 +37,46 @@ const SW_CC_MASK: i64 = SW_C0 | SW_C1 | SW_C2 | SW_C3;
 /// Significand with only the explicit integer bit set: the mantissa of `1.0` (biased exponent `0x3FFF`).
 const F80_INT_BIT: i64 = 0x8000_0000_0000_0000u64 as i64;
 
+/// An IEEE interchange format, for conversions to and from the x87's own.
+#[derive(Copy, Clone)]
+struct FloatFormat {
+    fraction_bits: i64,
+    /// The all-ones exponent field of infinities and NaNs.
+    special_exponent: i64,
+}
+
+impl FloatFormat {
+    const SINGLE: Self = Self {
+        fraction_bits: 23,
+        special_exponent: 0xFF,
+    };
+    const DOUBLE: Self = Self {
+        fraction_bits: 52,
+        special_exponent: 0x7FF,
+    };
+    const X87_BIAS: i64 = 16383;
+    /// Fraction bits of an x87 significand, whose integer bit is explicit.
+    const X87_FRACTION_BITS: i64 = 63;
+
+    /// The x87 exponent field of a normal number less this format's.
+    const fn rebias(self) -> i64 {
+        Self::X87_BIAS - self.special_exponent / 2
+    }
+
+    /// Low significand bits an x87 value has over this format.
+    const fn dropped_bits(self) -> i64 {
+        Self::X87_FRACTION_BITS - self.fraction_bits
+    }
+
+    const fn fraction_mask(self) -> i64 {
+        (1 << self.fraction_bits) - 1
+    }
+
+    const fn sign_shift(self) -> i64 {
+        self.fraction_bits + self.special_exponent.count_ones() as i64
+    }
+}
+
 impl<'a> Lifter<'a> {
     fn fpu_ctx_ptr(&mut self) -> Value {
         self.builder.use_var(self.state.context_ptr)
@@ -158,18 +198,18 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// Convert a raw 80-bit value to `f64`, rounding to nearest-even (the control word's rounding mode is not modelled).
-    /// Inf/NaN keep the top 52 payload bits; overflow gives infinity; underflow gives correctly rounded denormals or zero.
-    fn f80_to_f64(&mut self, mant: Value, se: Value) -> Value {
+    /// Convert a raw 80-bit value to the bits of a `format` number, rounding to nearest-even (the control word's rounding
+    /// mode is not modelled). NaNs are quieted and keep their top payload bits; overflow gives infinity; underflow gives
+    /// correctly rounded denormals or zero. Integer arithmetic only: a host conversion would obey and update `MXCSR`.
+    fn f80_to_float(&mut self, mant: Value, se: Value, format: FloatFormat) -> Value {
         let sign_i32 = self.builder.ins().ushr_imm_u(se, 15);
         let sign_i32 = self.builder.ins().band_imm_u(sign_i32, 1);
         let sign = self.builder.ins().uextend(types::I64, sign_i32);
-        let sign_bit = self.builder.ins().ishl_imm_u(sign, 63);
+        let sign_bit = self.builder.ins().ishl_imm_u(sign, format.sign_shift());
 
         let exp80 = self.builder.ins().band_imm_u(se, 0x7FFF);
         let exp80_64 = self.builder.ins().uextend(types::I64, exp80);
-        // Biased f64 exponent of the integer bit: exp80 - 16383 + 1023.
-        let e = self.builder.ins().iadd_imm_s(exp80_64, -15360);
+        let e = self.builder.ins().iadd_imm_s(exp80_64, -format.rebias());
 
         let is_special = self
             .builder
@@ -179,20 +219,30 @@ impl<'a> Lifter<'a> {
         let overflow = self
             .builder
             .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, e, 0x7FF);
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, e, format.special_exponent);
         let subnormal = self
             .builder
             .ins()
             .icmp_imm_s(IntCC::SignedLessThanOrEqual, e, 0);
 
-        // 53 significand bits survive: normals drop 11, a subnormal result drops 11 + (1 - e) against the fixed 2^-1022 scale.
-        let c11 = self.builder.ins().iconst(types::I64, 11);
-        let shift_sub = {
-            let twelve = self.builder.ins().iconst(types::I64, 12);
-            self.builder.ins().isub(twelve, e)
+        // Halved, keeping a set low bit sticky, so that dropping all 64 bits is still a shift; it can round up to one.
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let halved = {
+            let sticky = self.builder.ins().band(mant, one);
+            let halved = self.builder.ins().ushr_imm_u(mant, 1);
+            self.builder.ins().bor(halved, sticky)
         };
-        let shift = self.builder.ins().select(subnormal, shift_sub, c11);
-        // Shifts of 64+ round to zero.
+        // Normals drop the bits past the fraction, a subnormal result `1 - e` more, against the format's fixed scale.
+        let dropped = format.dropped_bits() - 1;
+        let shift_normal = self.builder.ins().iconst(types::I64, dropped);
+        let shift_sub = {
+            let scale = self.builder.ins().iconst(types::I64, dropped + 1);
+            self.builder.ins().isub(scale, e)
+        };
+        let shift = self
+            .builder
+            .ins()
+            .select(subnormal, shift_sub, shift_normal);
         let too_small = self
             .builder
             .ins()
@@ -200,13 +250,12 @@ impl<'a> Lifter<'a> {
         let c63 = self.builder.ins().iconst(types::I64, 63);
         let sh = self.builder.ins().select(too_small, c63, shift);
 
-        let keep = self.builder.ins().ushr(mant, sh);
-        let one = self.builder.ins().iconst(types::I64, 1);
+        let keep = self.builder.ins().ushr(halved, sh);
         let mask = {
             let m = self.builder.ins().ishl(one, sh);
             self.builder.ins().iadd_imm_s(m, -1)
         };
-        let rem = self.builder.ins().band(mant, mask);
+        let rem = self.builder.ins().band(halved, mask);
         let half = {
             let shm1 = self.builder.ins().iadd_imm_s(sh, -1);
             self.builder.ins().ishl(one, shm1)
@@ -225,16 +274,39 @@ impl<'a> Lifter<'a> {
         let zero64 = self.builder.ins().iconst(types::I64, 0);
         let keep_final = self.builder.ins().select(too_small, zero64, keep_r);
 
-        // combined = (base_exp << 52) + significand; a rounding carry bumps the exponent, as IEEE requires (0x7FE rounds to infinity).
+        // combined = (base_exp << 52) + significand; a rounding carry bumps the exponent, as IEEE requires (the largest rounds to infinity).
         let e_minus_1 = self.builder.ins().iadd_imm_s(e, -1);
         let base_exp = self.builder.ins().select(subnormal, zero64, e_minus_1);
-        let exp_field = self.builder.ins().ishl_imm_u(base_exp, 52);
+        let exp_field = self
+            .builder
+            .ins()
+            .ishl_imm_u(base_exp, format.fraction_bits);
         let combined = self.builder.ins().iadd(exp_field, keep_final);
 
-        // Specials: exponent 0x7FF, top 52 significand bits as the payload.
-        let inf_bits = self.builder.ins().iconst(types::I64, 0x7FFi64 << 52);
-        let frac = self.builder.ins().ushr_imm_u(mant, 11);
-        let frac = self.builder.ins().band_imm_u(frac, 0x000F_FFFF_FFFF_FFFF);
+        // Specials: the top significand bits are the payload.
+        let inf_bits = self
+            .builder
+            .ins()
+            .iconst(types::I64, format.special_exponent << format.fraction_bits);
+        let frac = self
+            .builder
+            .ins()
+            .ushr_imm_u(mant, format.dropped_bits());
+        let frac = self
+            .builder
+            .ins()
+            .band_imm_u(frac, format.fraction_mask());
+        let payload = self.builder.ins().ishl(mant, one);
+        let is_nan = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, payload, 0);
+        let quiet = self.builder.ins().uextend(types::I64, is_nan);
+        let quiet = self
+            .builder
+            .ins()
+            .ishl_imm_u(quiet, format.fraction_bits - 1);
+        let frac = self.builder.ins().bor(frac, quiet);
         let special_bits = self.builder.ins().bor(inf_bits, frac);
 
         let magnitude = self.builder.ins().select(overflow, inf_bits, combined);
@@ -244,26 +316,24 @@ impl<'a> Lifter<'a> {
             .select(is_special, special_bits, magnitude);
         let magnitude = self.builder.ins().select(is_zero_mant, zero64, magnitude);
 
-        let bits = self.builder.ins().bor(sign_bit, magnitude);
-        self.builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), bits)
+        self.builder.ins().bor(sign_bit, magnitude)
     }
 
-    /// Convert an `f64` to a raw 80-bit value; exact.
-    fn f64_to_f80(&mut self, val: Value) -> (Value, Value) {
-        let bits = self
+    /// Convert the bits of a `format` number, an `I64`, to a raw 80-bit value; exact, but for quieting NaNs.
+    fn float_to_f80(&mut self, bits: Value, format: FloatFormat) -> (Value, Value) {
+        let sign = self.builder.ins().ushr_imm_u(bits, format.sign_shift());
+        let sign = self.builder.ins().band_imm_u(sign, 1);
+        let exp64 = self.builder.ins().ushr_imm_u(bits, format.fraction_bits);
+        let exp64 = self
             .builder
             .ins()
-            .bitcast(types::I64, MemFlagsData::new(), val);
+            .band_imm_u(exp64, format.special_exponent);
+        let frac = self.builder.ins().band_imm_u(bits, format.fraction_mask());
 
-        let sign = self.builder.ins().ushr_imm_u(bits, 63);
-        let sign = self.builder.ins().band_imm_u(sign, 1);
-        let exp64 = self.builder.ins().ushr_imm_u(bits, 52);
-        let exp64 = self.builder.ins().band_imm_u(exp64, 0x7FF);
-        let frac = self.builder.ins().band_imm_u(bits, 0x000F_FFFF_FFFF_FFFF);
-
-        let frac_sh = self.builder.ins().ishl_imm_u(frac, 11);
+        let frac_sh = self
+            .builder
+            .ins()
+            .ishl_imm_u(frac, format.dropped_bits());
         let int_bit = self.builder.ins().iconst(types::I64, (1u64 << 63) as i64);
         let mant_normal = self.builder.ins().bor(int_bit, frac_sh);
 
@@ -271,17 +341,27 @@ impl<'a> Lifter<'a> {
         let is_frac_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, frac, 0);
         let is_zero = self.builder.ins().band(is_exp_zero, is_frac_zero);
         let is_subnormal = self.builder.ins().band_not(is_exp_zero, is_frac_zero);
-        let is_special = self.builder.ins().icmp_imm_s(IntCC::Equal, exp64, 0x7FF);
+        let is_special = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, exp64, format.special_exponent);
+        let is_nan = self.builder.ins().band_not(is_special, is_frac_zero);
+        let quiet = self.builder.ins().uextend(types::I64, is_nan);
+        let quiet = self.builder.ins().ishl_imm_u(quiet, 62);
+        let mant_normal = self.builder.ins().bor(mant_normal, quiet);
 
-        // Subnormal f64: normalise the fraction's top bit to bit 63; the integer-bit biased exponent is 15372 - clz.
+        // Subnormal: normalise the fraction's top bit to bit 63, which `clz` counts from.
         let clz = self.builder.ins().clz(frac);
         let mant_sub = self.builder.ins().ishl(frac, clz);
         let exp80_sub = {
-            let base = self.builder.ins().iconst(types::I64, 15372);
+            let base = self
+                .builder
+                .ins()
+                .iconst(types::I64, format.rebias() + format.dropped_bits() + 1);
             self.builder.ins().isub(base, clz)
         };
 
-        let exp80_normal = self.builder.ins().iadd_imm_s(exp64, 15360);
+        let exp80_normal = self.builder.ins().iadd_imm_s(exp64, format.rebias());
         let special_exp = self.builder.ins().iconst(types::I64, 0x7FFF);
         let zero_val = self.builder.ins().iconst(types::I64, 0);
         let exp80 = self
@@ -419,19 +499,18 @@ impl<'a> Lifter<'a> {
         let ptr = self.get_mem_ptr(instruction, op_index)?;
         match instruction.memory_size() {
             MemorySize::Float32 => {
-                let f32v = self
+                let bits = self
                     .builder
                     .ins()
-                    .load(types::F32, self.guest_flags, ptr, 0);
-                let f64v = self.builder.ins().fpromote(types::F64, f32v);
-                Ok(self.f64_to_f80(f64v))
+                    .uload32(self.guest_flags, ptr, 0);
+                Ok(self.float_to_f80(bits, FloatFormat::SINGLE))
             }
             MemorySize::Float64 => {
-                let f64v = self
+                let bits = self
                     .builder
                     .ins()
-                    .load(types::F64, self.guest_flags, ptr, 0);
-                Ok(self.f64_to_f80(f64v))
+                    .load(types::I64, self.guest_flags, ptr, 0);
+                Ok(self.float_to_f80(bits, FloatFormat::DOUBLE))
             }
             MemorySize::Float80 => {
                 let mant = self
@@ -528,14 +607,12 @@ impl<'a> Lifter<'a> {
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 match instruction.memory_size() {
                     MemorySize::Float32 => {
-                        // Narrow via f64 (double rounding is possible for >53 significant bits).
-                        let f64v = self.f80_to_f64(mant, se);
-                        let f32v = self.builder.ins().fdemote(types::F32, f64v);
-                        self.builder.ins().store(self.guest_flags, f32v, ptr, 0);
+                        let bits = self.f80_to_float(mant, se, FloatFormat::SINGLE);
+                        self.builder.ins().istore32(self.guest_flags, bits, ptr, 0);
                     }
                     MemorySize::Float64 => {
-                        let f64v = self.f80_to_f64(mant, se);
-                        self.builder.ins().store(self.guest_flags, f64v, ptr, 0);
+                        let bits = self.f80_to_float(mant, se, FloatFormat::DOUBLE);
+                        self.builder.ins().store(self.guest_flags, bits, ptr, 0);
                     }
                     MemorySize::Float80 => {
                         let se16 = self.builder.ins().ireduce(types::I16, se);
