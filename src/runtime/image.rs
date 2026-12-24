@@ -6,7 +6,6 @@
 //! running the same file and never copied. Elsewhere it is mapped too, unless the
 //! file system forbids it, in which case it is copied once into anonymous memory.
 
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +14,7 @@ use crate::core::link::{BlockLinkEntry, LinkSite};
 use crate::core::srcloc::{GuestCodeMap, GuestCodeRange};
 use crate::core::symbol::{HostSymbol, ImportDecision};
 use crate::image::file::{GOT_SPAN, Header, PAGE, REGION_SLOTS, SharedEntry, View};
-use crate::runtime::{CodeOwner, Translation};
+use crate::runtime::{CodeOwner, Translation, pages};
 
 /// What an image's symbols mean in this process.
 pub trait SymbolResolver {
@@ -55,9 +54,9 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: the last translation that could run this code is being dropped.
         unsafe {
-            libc::munmap(self.file.cast(), self.file_len);
+            pages::unmap_file(self.file, self.file_len);
             if !self.reservation.is_null() {
-                libc::munmap(self.reservation.cast(), self.reservation_len);
+                pages::release(self.reservation, self.reservation_len);
             }
         }
     }
@@ -84,26 +83,14 @@ pub struct MappedImage {
 unsafe impl Send for MappedImage {}
 unsafe impl Sync for MappedImage {}
 
-fn os_error(what: &str) -> crate::MicroliftError {
-    crate::MicroliftError::CraneliftError(format!("{what}: {}", std::io::Error::last_os_error()))
+fn os_error(what: &str) -> impl Fn(std::io::Error) -> crate::MicroliftError {
+    move |e| crate::MicroliftError::CraneliftError(format!("{what}: {e}"))
 }
 
-fn map_anonymous(at: *mut u8, len: usize, prot: libc::c_int) -> crate::Result<()> {
-    // SAFETY: `at..at + len` lies inside a reservation this module owns.
-    let mapped = unsafe {
-        libc::mmap(
-            at.cast(),
-            len,
-            prot,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
-            -1,
-            0,
-        )
-    };
-    match mapped == libc::MAP_FAILED {
-        true => Err(os_error("mapping an image")),
-        false => Ok(()),
-    }
+/// Zeroed, writable memory at `at`, which lies inside a reservation this module owns.
+fn commit(at: *mut u8, len: usize) -> crate::Result<()> {
+    // SAFETY: every caller passes a page-aligned part of its own reservation.
+    unsafe { pages::commit(at, len) }.map_err(os_error("mapping an image"))
 }
 
 fn page_round(len: u64) -> usize {
@@ -115,26 +102,12 @@ impl MappedImage {
     /// Its GOT is empty until [`bind`](Self::bind), and its code unmapped until
     /// [`map_code`](Self::map_code).
     pub fn open(file: &std::fs::File) -> crate::Result<Self> {
-        let fd = file.as_raw_fd();
         let file_len = file
             .metadata()
             .map_err(|e| crate::MicroliftError::CraneliftError(e.to_string()))?
             .len() as usize;
-        // SAFETY: a fresh read-only mapping of the whole file.
-        let bytes = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                file_len.max(1),
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                fd,
-                0,
-            )
-        };
-        if bytes == libc::MAP_FAILED {
-            return Err(os_error("mapping an image"));
-        }
-        let bytes = bytes.cast::<u8>();
+        let bytes =
+            pages::map_file(file, file_len.max(1)).map_err(os_error("mapping an image"))?;
         // Owned from here, so an error below unmaps what was mapped.
         let mut mapping = Mapping {
             file: bytes,
@@ -148,21 +121,8 @@ impl MappedImage {
         let text_len = page_round(header.text_len);
         let bss_len = page_round(header.bss_len);
         let reservation_len = GOT_SPAN as usize + text_len + bss_len;
-        // SAFETY: a fresh inaccessible reservation.
-        let reservation = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                reservation_len,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if reservation == libc::MAP_FAILED {
-            return Err(os_error("reserving an image"));
-        }
-        mapping.reservation = reservation.cast();
+        mapping.reservation =
+            pages::reserve(reservation_len).map_err(os_error("reserving an image"))?;
         mapping.reservation_len = reservation_len;
         let base = mapping.reservation;
         // SAFETY: every offset below is within the reservation just made.
@@ -170,17 +130,17 @@ impl MappedImage {
         let shared_len = page_round(header.shared_count * 8);
         let own_len = page_round(header.region_count * REGION_SLOTS);
         if shared_len > 0 {
-            map_anonymous(base, shared_len, libc::PROT_READ | libc::PROT_WRITE)?;
+            commit(base, shared_len)?;
         }
         if own_len > 0 {
             // SAFETY: within the reservation, below the code.
             let own = unsafe { text.sub(own_len) };
-            map_anonymous(own, own_len, libc::PROT_READ | libc::PROT_WRITE)?;
+            commit(own, own_len)?;
         }
         // SAFETY: within the reservation, after the code.
         let bss = unsafe { text.add(text_len) };
         if bss_len > 0 {
-            map_anonymous(bss, bss_len, libc::PROT_READ | libc::PROT_WRITE)?;
+            commit(bss, bss_len)?;
         }
         let sites = view.sites()?;
         Ok(MappedImage {
@@ -214,24 +174,16 @@ impl MappedImage {
         }
         let text_len = page_round(self.header.text_len);
         let view = self.view();
-        let in_place = text_len > 0 && map_code(self.file.as_raw_fd(), &view, self.text);
+        let in_place = text_len > 0 && pages::map_image_code(&self.file, &view, self.text);
         if !in_place && text_len > 0 {
-            map_anonymous(self.text, text_len, libc::PROT_READ | libc::PROT_WRITE)?;
+            commit(self.text, text_len)?;
             // SAFETY: the anonymous pages just mapped hold `text_len` bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(view.text().as_ptr(), self.text, view.text().len())
             };
-            // SAFETY: as above.
-            let protected = unsafe {
-                libc::mprotect(
-                    self.text.cast(),
-                    text_len,
-                    libc::PROT_READ | libc::PROT_EXEC,
-                )
-            };
-            if protected != 0 {
-                return Err(os_error("protecting an image's code"));
-            }
+            // SAFETY: as above; nothing writes it again.
+            unsafe { pages::protect_exec(self.text, text_len) }
+                .map_err(os_error("protecting an image's code"))?;
             // SAFETY: the range just written.
             unsafe {
                 wasmtime_internal_jit_icache_coherence::clear_cache(
@@ -404,55 +356,4 @@ impl MappedImage {
             code_len: record.code_len,
         }))
     }
-}
-
-/// Maps the code from the file at `at`; `false` where the host will not run it so.
-fn map_code(fd: libc::c_int, view: &View<'_>, at: *mut u8) -> bool {
-    let header = view.header();
-    #[cfg(target_os = "macos")]
-    if !attach_signature(fd, view) {
-        return false;
-    }
-    // SAFETY: `at` begins the code's part of a reservation this module owns.
-    let mapped = unsafe {
-        libc::mmap(
-            at.cast(),
-            header.text_len as usize,
-            libc::PROT_READ | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_FIXED,
-            fd,
-            header.text_offset as libc::off_t,
-        )
-    };
-    mapped != libc::MAP_FAILED
-}
-
-/// Gives the kernel the file's signature over its code, without which Darwin will
-/// not map it executable.
-#[cfg(target_os = "macos")]
-fn attach_signature(fd: libc::c_int, view: &View<'_>) -> bool {
-    const F_ADDSIGS: libc::c_int = 59;
-    #[repr(C)]
-    struct FSignatures {
-        file_start: libc::off_t,
-        blob_start: *mut libc::c_void,
-        blob_size: libc::size_t,
-        fsignatures_size: libc::size_t,
-        cdhash: [u8; 20],
-        hash_type: libc::c_int,
-    }
-    let signature = view.signature();
-    if signature.is_empty() {
-        return false;
-    }
-    let mut request = FSignatures {
-        file_start: view.header().text_offset as libc::off_t,
-        blob_start: signature.as_ptr().cast_mut().cast(),
-        blob_size: signature.len(),
-        fsignatures_size: 0,
-        cdhash: [0; 20],
-        hash_type: 0,
-    };
-    // SAFETY: `request` names a blob that stays mapped for the call.
-    unsafe { libc::fcntl(fd, F_ADDSIGS, &mut request) == 0 }
 }

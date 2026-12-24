@@ -226,10 +226,7 @@ fn arena_error(e: std::io::Error) -> crate::MicroliftError {
 pub fn libcall(symbol: &HostSymbol) -> crate::Result<u64> {
     let missing = || crate::MicroliftError::CraneliftError(format!("no libcall {symbol}"));
     let name = std::ffi::CString::new(&*symbol.name).map_err(|_| missing())?;
-    // SAFETY: a lookup in the default namespace with a NUL-terminated name.
-    let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-    match address.is_null() {
-        true => Err(missing()),
-        false => Ok(address as u64),
-    }
+    super::pages::c_library_symbol(&name)
+        .map(|address| address as u64)
+        .ok_or_else(missing)
 }

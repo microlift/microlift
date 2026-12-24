@@ -13,6 +13,8 @@
 
 use std::sync::Mutex;
 
+use super::pages;
+
 /// Address space reserved per chunk; pages cost nothing until they are written.
 const CHUNK: usize = 64 << 20;
 
@@ -114,7 +116,7 @@ fn bump(
         offset(c).and_then(|at| at.checked_add(len)).is_some_and(|end| end <= c.len)
     }) {
         // Allow for leading padding when the mapping itself need not have the requested alignment.
-        let page = page_size();
+        let page = pages::page_size();
         let padding = if page.is_multiple_of(align) { 0 } else { align - 1 };
         let size = len.checked_add(padding).and_then(|n| n.checked_next_multiple_of(page));
         *chunk = Some(map(CHUNK.max(size.ok_or_else(invalid)?))?);
@@ -126,30 +128,8 @@ fn bump(
     Ok(unsafe { (chunk.exec.add(at), chunk.write.add(at)) })
 }
 
-fn page_size() -> usize {
-    // SAFETY: no preconditions.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-}
-
-fn mapped(ptr: *mut libc::c_void) -> std::io::Result<*mut u8> {
-    match ptr == libc::MAP_FAILED {
-        true => Err(std::io::Error::last_os_error()),
-        false => Ok(ptr.cast()),
-    }
-}
-
 fn map_data(len: usize) -> std::io::Result<Chunk> {
-    // SAFETY: a fresh anonymous mapping.
-    let ptr = mapped(unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        )
-    })?;
+    let ptr = pages::map_data(len)?;
     Ok(Chunk {
         exec: ptr,
         write: ptr,
@@ -158,89 +138,11 @@ fn map_data(len: usize) -> std::io::Result<Chunk> {
     })
 }
 
-#[cfg(target_os = "macos")]
 fn map_code(len: usize) -> std::io::Result<Chunk> {
-    // SAFETY: a fresh anonymous mapping.
-    let ptr = mapped(unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-            -1,
-            0,
-        )
-    })?;
+    let pages::CodeMapping { exec, write } = pages::map_code(len)?;
     Ok(Chunk {
-        exec: ptr,
-        write: ptr,
-        len,
-        used: 0,
-    })
-}
-
-/// Maps a shared memory object twice: executable, and writable elsewhere.
-#[cfg(not(target_os = "macos"))]
-fn map_code(len: usize) -> std::io::Result<Chunk> {
-    let Some(fd) = memory_object() else {
-        return map_writable_code(len);
-    };
-    let map = |prot| {
-        // SAFETY: a fresh shared mapping of the object.
-        mapped(unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, fd, 0) })
-    };
-    // SAFETY: `fd` is the object just created and owned here.
-    let sized = unsafe { libc::ftruncate(fd, len as libc::off_t) } == 0;
-    let chunk = match sized {
-        false => Err(std::io::Error::last_os_error()),
-        true => map(libc::PROT_READ | libc::PROT_EXEC).and_then(|exec| {
-            Ok(Chunk {
-                exec,
-                write: map(libc::PROT_READ | libc::PROT_WRITE)?,
-                len,
-                used: 0,
-            })
-        }),
-    };
-    // SAFETY: the mappings keep the object alive; the descriptor is no longer needed.
-    unsafe { libc::close(fd) };
-    chunk.or_else(|_| map_writable_code(len))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-fn memory_object() -> Option<libc::c_int> {
-    // SAFETY: a NUL-terminated name and valid flags.
-    let fd = unsafe { libc::memfd_create(c"microlift-code".as_ptr(), libc::MFD_CLOEXEC) };
-    (fd >= 0).then_some(fd)
-}
-
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd"
-)))]
-fn memory_object() -> Option<libc::c_int> {
-    None
-}
-
-/// Where no memory object can be had: one mapping, writable and executable at once.
-#[cfg(not(target_os = "macos"))]
-fn map_writable_code(len: usize) -> std::io::Result<Chunk> {
-    // SAFETY: a fresh anonymous mapping.
-    let ptr = mapped(unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        )
-    })?;
-    Ok(Chunk {
-        exec: ptr,
-        write: ptr,
+        exec,
+        write,
         len,
         used: 0,
     })

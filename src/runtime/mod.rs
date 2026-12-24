@@ -11,6 +11,7 @@ mod callret;
 pub mod image;
 pub mod jit;
 mod links;
+mod pages;
 mod sidestack;
 mod table;
 mod thread;
