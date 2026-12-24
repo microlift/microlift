@@ -308,6 +308,7 @@ fn test_div_matches_apfloat() {
 }
 
 /// Reference sqrt via the host x87 FPU (APFloat lacks sqrt); x86-64 hosts only.
+/// Windows starts a thread rounding x87 results to 53 bits, so the control word is set.
 #[cfg(target_arch = "x86_64")]
 fn host_sqrt(a: u128) -> u128 {
     let (mant, se) = parts(a);
@@ -315,11 +316,18 @@ fn host_sqrt(a: u128) -> u128 {
     inb[0..8].copy_from_slice(&mant.to_le_bytes());
     inb[8..10].copy_from_slice(&se.to_le_bytes());
     let mut outb = [0u8; 10];
+    const EXTENDED_PRECISION_MASKED: u16 = 0x037F;
+    let mut previous = 0u16;
     unsafe {
         std::arch::asm!(
+            "fnstcw word ptr [{previous}]",
+            "fldcw word ptr [{extended}]",
             "fld tbyte ptr [{i}]",
             "fsqrt",
             "fstp tbyte ptr [{o}]",
+            "fldcw word ptr [{previous}]",
+            previous = in(reg) &mut previous,
+            extended = in(reg) &EXTENDED_PRECISION_MASKED,
             i = in(reg) inb.as_ptr(),
             o = in(reg) outb.as_mut_ptr(),
             options(nostack),

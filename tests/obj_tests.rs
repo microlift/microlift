@@ -34,14 +34,17 @@ fn test_compile_host_object() {
         .expect("failed to compile to object");
     assert!(!obj_bytes.is_empty());
 
-    // ELF, Mach-O or PE magic
+    // ELF or Mach-O magic, or the machine type a COFF object begins with
     let magic = &obj_bytes[0..4];
     let is_elf = magic == b"\x7fELF";
     let is_macho = magic == b"\xce\xfa\xed\xfe" || magic == b"\xcf\xfa\xed\xfe";
-    let is_pe = &obj_bytes[0..2] == b"MZ";
+    let is_coff = matches!(
+        u16::from_le_bytes([obj_bytes[0], obj_bytes[1]]),
+        object::pe::IMAGE_FILE_MACHINE_AMD64 | object::pe::IMAGE_FILE_MACHINE_ARM64
+    );
 
     assert!(
-        is_elf || is_macho || is_pe,
+        is_elf || is_macho || is_coff,
         "Should be a valid object file format, got magic: {:02X?}",
         magic
     );
