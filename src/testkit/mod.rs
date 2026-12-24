@@ -32,6 +32,10 @@ pub const EXIT_TRAMPOLINE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
 pub const DEFAULT_LIFT_BASE: u64 = 0x1000;
 
+/// Words mapped past the guest's stack top: a 16-byte operand at the entry `rsp` covers
+/// the return address and the word after it.
+const READABLE_ABOVE_STACK: usize = 1;
+
 pub const DEFAULT_STACK_WORDS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -353,7 +357,7 @@ impl<'a> LiftTest<'a> {
         let code_ptr = region.entry;
 
         // The Vec's allocation address is stable across moves, so `rsp` stays valid in the `Harness`.
-        let stack = vec![0u64; self.stack_words];
+        let stack = vec![0u64; self.stack_words + READABLE_ABOVE_STACK];
         let stack_top = stack.as_ptr() as u64 + (self.stack_words as u64) * 8;
 
         let mut ctx = self.init;
