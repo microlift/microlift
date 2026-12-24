@@ -325,21 +325,37 @@ pub fn differential<A: CpuOracle, B: CpuOracle>(
     Some(diff_states(oa.state(), ob.state(), opts))
 }
 
-/// Host buffer mapped at a fixed VA so guest VA == host VA; Unix only, never displaces a mapping
+/// Host buffer mapped at a fixed VA so guest VA == host VA; never displaces a mapping
 /// ([`IdentityArena::map`]).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct IdentityArena {
     ptr: *mut u8,
     len: usize,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl IdentityArena {
+    /// Maps `len` bytes read/write at exactly `va`; `None` if it cannot be placed there (callers skip).
+    #[cfg(windows)]
+    pub fn map(va: u64, len: usize) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: fails rather than replacing anything already at `va`.
+        let ptr = unsafe {
+            VirtualAlloc(va as *const _, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        let arena = (!ptr.is_null()).then_some(IdentityArena { ptr: ptr.cast(), len })?;
+        // A reservation is rounded down to the allocation granularity.
+        (arena.base() == va).then_some(arena)
+    }
+
     /// Maps `len` bytes read/write at exactly `va`; `None` if it cannot be placed there (callers skip).
     ///
     /// **Never `MAP_FIXED`**: it silently replaces another thread's mapping and corrupts it
     /// (an intermittent SIGSEGV under `--release`). Linux uses `MAP_FIXED_NOREPLACE`; elsewhere
     /// `va` is a hint and the exact-address check turns "elsewhere" into `None`.
+    #[cfg(unix)]
     pub fn map(va: u64, len: usize) -> Option<Self> {
         #[cfg(target_os = "linux")]
         let fixed = libc_flags::MAP_FIXED_NOREPLACE;
@@ -376,11 +392,20 @@ impl IdentityArena {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for IdentityArena {
     fn drop(&mut self) {
         // SAFETY: unmapping the range we mapped.
-        unsafe { munmap_raw(self.ptr as *mut core::ffi::c_void, self.len) };
+        #[cfg(unix)]
+        unsafe {
+            munmap_raw(self.ptr as *mut core::ffi::c_void, self.len)
+        };
+        // SAFETY: as above.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            VirtualFree(self.ptr.cast(), 0, MEM_RELEASE)
+        };
     }
 }
 
