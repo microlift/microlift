@@ -166,7 +166,17 @@ impl Aggregate {
         Ok(HostClass::Indirect)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    /// Windows passes and returns what fits a register exactly in one, and anything
+    /// else through a pointer.
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    pub fn host_class(&self) -> Result<HostClass, &'static str> {
+        Ok(match self.size {
+            1 | 2 | 4 | EIGHTBYTE => HostClass::Integer { words: 1 },
+            _ => HostClass::Indirect,
+        })
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     pub fn host_class(&self) -> Result<HostClass, &'static str> {
         let classes = match self.guest_class() {
             GuestClass::Memory => return Ok(HostClass::Indirect),
@@ -384,10 +394,11 @@ impl AggregateSignature {
 
     /// Return shape first. Unsupported conventions and layouts must use a slow import.
     pub fn new(shapes: &[Shape]) -> Option<Self> {
-        if !cfg!(all(
-            any(target_arch = "aarch64", target_arch = "x86_64"),
-            not(target_os = "windows")
-        )) {
+        if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+            return None;
+        }
+        // Windows passes most structs through a pointer, which only scalars avoid.
+        if cfg!(target_os = "windows") && shapes.iter().any(|s| matches!(s, Shape::Struct(_))) {
             return None;
         }
         let (ret, params) = shapes.split_first()?;
