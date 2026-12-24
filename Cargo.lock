@@ -638,6 +638,7 @@ dependencies = [
  "thiserror",
  "unicorn-engine",
  "wasmtime-internal-jit-icache-coherence",
+ "windows-sys 0.61.2",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]

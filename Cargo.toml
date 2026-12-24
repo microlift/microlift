@@ -11,7 +11,7 @@ serde = ["dep:serde"]
 # same lift for x86-64, aarch64 and riscv64 to prove the IR lowers everywhere.
 testkit = ["cross-targets", "runtime"]
 # A built in runtime implementation for Microlift.
-runtime = ["dep:libc", "dep:wasmtime-internal-jit-icache-coherence"]
+runtime = ["dep:libc", "dep:windows-sys", "dep:wasmtime-internal-jit-icache-coherence"]
 fuzzing = ["testkit", "dep:proptest"]
 unicorn-oracle = ["testkit", "dep:unicorn-engine"]
 
@@ -56,6 +56,15 @@ function_traits = { git = "https://github.com/microlift/function_traits.git", ve
 # features; the default build graph is unaffected.
 proptest = { version = "1", optional = true }
 unicorn-engine = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+] }
 
 [dev-dependencies]
 rustc_apfloat = "0.2"
