@@ -4,6 +4,7 @@ use microlift::core::{LifterConfig, lift_to_code, specialize::Specialization};
 use microlift::runtime::{Translation, enter};
 use microlift::testkit::EXIT_TRAMPOLINE;
 
+const QC: u32 = 1 << 27;
 const BASE: u64 = 0x1000;
 const RET: u32 = 0xd65f_03c0;
 
@@ -37,6 +38,7 @@ fn check(word: u32) {
     let split = run(&[word], input, false);
     let packed = run(&[word], input, true);
     assert_eq!(split.v, packed.v);
+    assert_eq!(split.fpsr, packed.fpsr);
     assert_eq!(split.v[1..], input.v[1..]);
     #[cfg(feature = "unicorn-oracle")]
     {
@@ -51,6 +53,8 @@ fn check(word: u32) {
                 .unwrap();
         }
         uc.emu_start(BASE, BASE + 4, 0, 1).unwrap();
+        let fpsr = uc.reg_read(Reg::FPSR).unwrap() as u32;
+        assert_eq!(split.fpsr & QC, fpsr & QC, "{word:08x} QC");
         let want = uc.reg_read_long(Reg::Q0).unwrap();
         assert_eq!(
             split.v[0].map(u64::to_le_bytes).concat(),
@@ -70,6 +74,92 @@ macro_rules! simd_cases {
 }
 
 simd_cases! {
+    neon_sqadd_v16b: 0x4e22_0c20, // sqadd v0.16b,v1.16b,v2.16b
+    neon_uqadd_v8h: 0x6e62_0c20, // uqadd v0.8h,v1.8h,v2.8h
+    neon_sqsub_v4s: 0x4ea2_2c20, // sqsub v0.4s,v1.4s,v2.4s
+    neon_uqsub_v2d: 0x6ee2_2c20, // uqsub v0.2d,v1.2d,v2.2d
+    neon_sqadd_d: 0x5ee2_0c20, // sqadd d0,d1,d2
+    neon_uqadd_b: 0x7e22_0c20, // uqadd b0,b1,b2
+    neon_sqsub_h: 0x5e62_2c20, // sqsub h0,h1,h2
+    neon_uqsub_s: 0x7ea2_2c20, // uqsub s0,s1,s2
+    neon_suqadd_v8b: 0x0e20_3820, // suqadd v0.8b,v1.8b
+    neon_usqadd_v2d: 0x6ee0_3820, // usqadd v0.2d,v1.2d
+    neon_sqabs_v8h: 0x4e60_7820, // sqabs v0.8h,v1.8h
+    neon_sqneg_v4s: 0x6ea0_7820, // sqneg v0.4s,v1.4s
+    neon_suqadd_d: 0x5ee0_3820, // suqadd d0,d1
+    neon_usqadd_h: 0x7e60_3820, // usqadd h0,h1
+    neon_sqabs_b: 0x5e20_7820, // sqabs b0,b1
+    neon_sqneg_d: 0x7ee0_7820, // sqneg d0,d1
+    neon_sqxtn_v8b: 0x0e21_4820, // sqxtn v0.8b,v1.8h
+    neon_sqxtn2_v4s: 0x4ea1_4820, // sqxtn2 v0.4s,v1.2d
+    neon_uqxtn_v4h: 0x2e61_4820, // uqxtn v0.4h,v1.4s
+    neon_uqxtn2_v16b: 0x6e21_4820, // uqxtn2 v0.16b,v1.8h
+    neon_sqxtun_v2s: 0x2ea1_2820, // sqxtun v0.2s,v1.2d
+    neon_sqxtun2_v8h: 0x6e61_2820, // sqxtun2 v0.8h,v1.4s
+    neon_sqxtn_b: 0x5e21_4820, // sqxtn b0,h1
+    neon_uqxtn_s: 0x7ea1_4820, // uqxtn s0,d1
+    neon_sqxtun_h: 0x7e61_2820, // sqxtun h0,s1
+    neon_sqshrn_v8b: 0x0f0f_9420, // sqshrn v0.8b,v1.8h,#1
+    neon_sqshrn2_v4s: 0x4f20_9420, // sqshrn2 v0.4s,v1.2d,#32
+    neon_uqshrn_v4h: 0x2f17_9420, // uqshrn v0.4h,v1.4s,#9
+    neon_uqshrn2_v16b: 0x6f08_9420, // uqshrn2 v0.16b,v1.8h,#8
+    neon_sqshrun_v2s: 0x2f39_8420, // sqshrun v0.2s,v1.2d,#7
+    neon_sqshrun2_v8h: 0x6f10_8420, // sqshrun2 v0.8h,v1.4s,#16
+    neon_sqrshrn_v8b: 0x0f0f_9c20, // sqrshrn v0.8b,v1.8h,#1
+    neon_sqrshrn2_v4s: 0x4f20_9c20, // sqrshrn2 v0.4s,v1.2d,#32
+    neon_uqrshrn_v4h: 0x2f17_9c20, // uqrshrn v0.4h,v1.4s,#9
+    neon_uqrshrn2_v16b: 0x6f08_9c20, // uqrshrn2 v0.16b,v1.8h,#8
+    neon_sqrshrun_v2s: 0x2f39_8c20, // sqrshrun v0.2s,v1.2d,#7
+    neon_sqrshrun2_v8h: 0x6f10_8c20, // sqrshrun2 v0.8h,v1.4s,#16
+    neon_sqshrn_b: 0x5f0b_9420, // sqshrn b0,h1,#5
+    neon_uqshrn_s: 0x7f3f_9420, // uqshrn s0,d1,#1
+    neon_sqshrun_h: 0x7f10_8420, // sqshrun h0,s1,#16
+    neon_sqrshrn_b: 0x5f0b_9c20, // sqrshrn b0,h1,#5
+    neon_uqrshrn_s: 0x7f3f_9c20, // uqrshrn s0,d1,#1
+    neon_sqrshrun_h: 0x7f10_8c20, // sqrshrun h0,s1,#16
+    neon_sshl_v16b: 0x4e22_4420, // sshl v0.16b,v1.16b,v2.16b
+    neon_ushl_v8h: 0x6e62_4420, // ushl v0.8h,v1.8h,v2.8h
+    neon_srshl_v4s: 0x4ea2_5420, // srshl v0.4s,v1.4s,v2.4s
+    neon_urshl_v2d: 0x6ee2_5420, // urshl v0.2d,v1.2d,v2.2d
+    neon_sqshl_v8b: 0x0e22_4c20, // sqshl v0.8b,v1.8b,v2.8b
+    neon_uqshl_v2d: 0x6ee2_4c20, // uqshl v0.2d,v1.2d,v2.2d
+    neon_sqrshl_v8h: 0x4e62_5c20, // sqrshl v0.8h,v1.8h,v2.8h
+    neon_uqrshl_v2s: 0x2ea2_5c20, // uqrshl v0.2s,v1.2s,v2.2s
+    neon_sshl_d: 0x5ee2_4420, // sshl d0,d1,d2
+    neon_ushl_d: 0x7ee2_4420, // ushl d0,d1,d2
+    neon_srshl_d: 0x5ee2_5420, // srshl d0,d1,d2
+    neon_urshl_d: 0x7ee2_5420, // urshl d0,d1,d2
+    neon_sqshl_d: 0x5ee2_4c20, // sqshl d0,d1,d2
+    neon_uqshl_d: 0x7ee2_4c20, // uqshl d0,d1,d2
+    neon_sqrshl_d: 0x5ee2_5c20, // sqrshl d0,d1,d2
+    neon_uqrshl_d: 0x7ee2_5c20, // uqrshl d0,d1,d2
+    neon_sqshl_v2d_imm: 0x4f7f_7420, // sqshl v0.2d,v1.2d,#63
+    neon_uqshl_v8h_imm: 0x6f14_7420, // uqshl v0.8h,v1.8h,#4
+    neon_sqshlu_v16b: 0x6f08_6420, // sqshlu v0.16b,v1.16b,#0
+    neon_sqshl_b_imm: 0x5f0f_7420, // sqshl b0,b1,#7
+    neon_uqshl_d_imm: 0x7f40_7420, // uqshl d0,d1,#0
+    neon_sqshlu_s: 0x7f29_6420, // sqshlu s0,s1,#9
+    neon_sqdmull_v4s: 0x0e62_d020, // sqdmull v0.4s,v1.4h,v2.4h
+    neon_sqdmull2_v2d: 0x4fa2_b820, // sqdmull2 v0.2d,v1.4s,v2.s[3]
+    neon_sqdmlal_v2d: 0x0ea2_9020, // sqdmlal v0.2d,v1.2s,v2.2s
+    neon_sqdmlal2_v4s: 0x4e62_9020, // sqdmlal2 v0.4s,v1.8h,v2.8h
+    neon_sqdmlsl_v4s: 0x0f72_7820, // sqdmlsl v0.4s,v1.4h,v2.h[7]
+    neon_sqdmlsl2_v2d: 0x4ea2_b020, // sqdmlsl2 v0.2d,v1.4s,v2.4s
+    neon_sqdmull_s: 0x5e62_d020, // sqdmull s0,h1,h2
+    neon_sqdmlal_d: 0x5fa2_3820, // sqdmlal d0,s1,v2.s[3]
+    neon_sqdmlsl_s: 0x5f42_7820, // sqdmlsl s0,h1,v2.h[4]
+    neon_sqdmulh_v8h: 0x4e62_b420, // sqdmulh v0.8h,v1.8h,v2.8h
+    neon_sqrdmulh_v4s: 0x4fa2_d820, // sqrdmulh v0.4s,v1.4s,v2.s[3]
+    neon_sqrdmlah_v4h: 0x2f62_d820, // sqrdmlah v0.4h,v1.4h,v2.h[6]
+    neon_sqrdmlsh_v4s: 0x6e82_8c20, // sqrdmlsh v0.4s,v1.4s,v2.4s
+    neon_sqdmulh_s: 0x5ea2_b420, // sqdmulh s0,s1,s2
+    neon_sqrdmulh_h: 0x5f72_d820, // sqrdmulh h0,h1,v2.h[7]
+    neon_sqrdmlah_s: 0x7f82_d820, // sqrdmlah s0,s1,v2.s[2]
+    neon_sqrdmlsh_h: 0x7e42_8c20, // sqrdmlsh h0,h1,h2
+    neon_tbl_v16b: 0x4e02_0020, // tbl v0.16b,{v1.16b},v2.16b
+    neon_tbx_v8b: 0x0e02_73e0, // tbx v0.8b,{v31.16b,v0.16b,v1.16b,v2.16b},v2.8b
+    neon_tbl_v8b: 0x0e02_2000, // tbl v0.8b,{v0.16b,v1.16b},v2.8b
+    neon_tbx_v16b: 0x4e02_53e0, // tbx v0.16b,{v31.16b,v0.16b,v1.16b},v2.16b
     neon_udot: 0x6e82_9420, // udot v0.4s,v1.16b,v2.16b
     neon_sdot: 0x4e82_9420, // sdot v0.4s,v1.16b,v2.16b
     neon_fadd: 0x4e22_d420, // fadd v0.4s,v1.4s,v2.4s
@@ -305,4 +395,94 @@ fn fault_snapshots_include_the_high_half_of_v31() {
         }
     }
     assert!(seen);
+}
+
+#[test]
+fn saturation_is_sticky_until_an_explicit_fpsr_write() {
+    for packed in [false, true] {
+        let mut ctx = Context::new();
+        ctx.fpsr = 1;
+        ctx.v[1][0] = 0x7f;
+        ctx.v[2][0] = 1;
+        // sqadd v0.16b,v1.16b,v2.16b; uqsub v0.16b,v1.16b,v2.16b
+        // mrs x0,fpsr; msr fpsr,xzr; mrs x1,fpsr
+        let out = run(
+            &[
+                0x4e22_0c20,
+                0x6e22_2c20,
+                0xd53b_4420,
+                0xd51b_443f,
+                0xd53b_4421,
+            ],
+            ctx,
+            packed,
+        );
+        assert_eq!(out.x[0], u64::from(QC | 1));
+        assert_eq!((out.x[1], out.fpsr), (0, 0));
+    }
+}
+
+#[test]
+fn long_doubling_multiply_saturates_before_add_but_rounded_high_saturates_after() {
+    for packed in [false, true] {
+        let mut ctx = Context::new();
+        ctx.v[0][0] = u64::MAX;
+        ctx.v[1][0] = 0x8000;
+        ctx.v[2][0] = 0x8000;
+        // sqdmlal s0,h1,h2
+        let long = run(&[0x5e62_9020], ctx, packed);
+        assert_eq!(long.v[0], [0x7fff_fffe, 0]);
+        assert_eq!(long.fpsr, QC);
+        // sqrdmlah h0,h1,h2
+        let high = run(&[0x7e42_8420], ctx, packed);
+        assert_eq!(high.v[0], [0x7fff, 0]);
+        assert_eq!(high.fpsr, 0);
+    }
+}
+
+#[test]
+fn rounded_variable_shifts_use_the_signed_low_byte_even_past_the_lane_width() {
+    for packed in [false, true] {
+        let mut ctx = Context::new();
+        ctx.v[1] = [u64::MAX; 2];
+        ctx.v[2] = [0x1234_56c0, 0x1234_56bf];
+        // uqrshl v0.2d,v1.2d,v2.2d
+        let out = run(&[0x6ee2_5c20], ctx, packed);
+        assert_eq!(out.v[0], [1, 0]);
+        assert_eq!(out.fpsr, 0);
+        ctx.v[2] = [0x80, 0x7f];
+        // sqshl v0.2d,v1.2d,v2.2d
+        let out = run(&[0x4ee2_4c20], ctx, packed);
+        assert_eq!(out.v[0], [u64::MAX, 1 << 63]);
+        assert_eq!(out.fpsr, QC);
+    }
+}
+
+#[test]
+fn tbx_wraps_the_table_at_v31_and_reads_aliased_sources_before_writing() {
+    for packed in [false, true] {
+        let mut ctx = Context::new();
+        ctx.v[31] = [11, 12];
+        ctx.v[0] = [0xaaaa_aaaa_aaaa_aa15, 22];
+        ctx.v[1] = [31, 32];
+        ctx.v[2] = [u64::from_le_bytes([0, 8, 16, 24, 32, 40, 48, 64]), 0];
+        // tbx v0.8b,{v31.16b,v0.16b,v1.16b,v2.16b},v2.8b
+        let out = run(&[0x0e02_73e0], ctx, packed);
+        assert_eq!(
+            out.v[0],
+            [u64::from_le_bytes([11, 12, 21, 22, 31, 32, 0, 0xaa]), 0]
+        );
+    }
+}
+
+#[test]
+fn rounding_unsigned_maximum_before_narrowing_sets_qc_without_wrapping() {
+    for packed in [false, true] {
+        let mut ctx = Context::new();
+        ctx.v[0] = [0x1234_5678_9abc_def0, u64::MAX];
+        // uqrshrn2 v0.16b,v0.8h,#8
+        let out = run(&[0x6f08_9c00], ctx, packed);
+        assert_eq!(out.v[0], [ctx.v[0][0], 0xffff_ffff_1256_9bdf]);
+        assert_eq!(out.fpsr, QC);
+    }
 }

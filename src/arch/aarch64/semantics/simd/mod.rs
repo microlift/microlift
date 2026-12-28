@@ -2,6 +2,8 @@
 
 mod float;
 mod integer;
+mod saturating;
+mod table;
 mod transfer;
 
 use super::{A64Instr, Lifter64, size_ty};
@@ -275,6 +277,20 @@ impl Lifter64<'_> {
                 self.put_lanes(reg, ty, &[result]);
                 Ok(())
             }
+            (TBL | TBX, ..) => self.table_lookup(op, Shape::decode(dst)?, a, b),
+            (
+                SQXTN | SQXTN2 | UQXTN | UQXTN2 | SQXTUN | SQXTUN2 | SQSHRN | SQSHRN2 | UQSHRN
+                | UQSHRN2 | SQSHRUN | SQSHRUN2 | SQRSHRN | SQRSHRN2 | UQRSHRN | UQRSHRN2 | SQRSHRUN
+                | SQRSHRUN2,
+                ..,
+            ) => self.sat_narrow(op, Shape::decode(dst)?, a, b),
+            (
+                SQADD | UQADD | SQSUB | UQSUB | SUQADD | USQADD | SQABS | SQNEG | SQDMULL
+                | SQDMULL2 | SQDMLAL | SQDMLAL2 | SQDMLSL | SQDMLSL2 | SQDMULH | SQRDMULH
+                | SQRDMLAH | SQRDMLSH | SSHL | USHL | SRSHL | URSHL | SQSHL | UQSHL | SQSHLU
+                | SQRSHL | UQRSHL,
+                ..,
+            ) => self.simd_saturating(op, Shape::decode(dst)?, a, b),
             _ => self.simd_integer(op, Shape::decode(dst)?, a, b, c),
         }
     }

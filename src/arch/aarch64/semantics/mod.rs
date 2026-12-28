@@ -34,6 +34,7 @@ fn size_ty(sz: SizeCode) -> Type {
 
 const FPCR: u16 = 0x5a20;
 const FPSR: u16 = 0x5a21;
+const FPSR_QC: u32 = 1 << 27;
 
 impl<'a> Lifter64<'a> {
     pub fn handle_instruction(&mut self, instr: &A64Instr) -> crate::Result<()> {
@@ -209,10 +210,9 @@ impl<'a> Lifter64<'a> {
                         FP_ENVIRONMENT.host_control(u32::MAX),
                     )
                 } else {
-                    const QC: u64 = 1 << 27;
                     (
                         FP_ENVIRONMENT.guest_status_offset,
-                        u64::from(FP_ENVIRONMENT.guest_flags(u64::MAX)) | QC,
+                        u64::from(FP_ENVIRONMENT.guest_flags(u64::MAX) | FPSR_QC),
                     )
                 };
                 let val = self.builder.ins().band_imm_u(val, mask as i64);

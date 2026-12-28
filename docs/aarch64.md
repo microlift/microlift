@@ -21,14 +21,15 @@ encodings covered by the [integer](../tests/aarch64_decode_execution_tests.rs) a
 | Integer and control | W/X arithmetic with carry, logical and bitfield operations, shifts, multiply and divide, conditional selects and compares, branches, calls, returns and SVC |
 | Memory | Integer and SIMD loads and stores, pairs, literals, indexing and writeback, LD1 through LD4 and ST1 through ST4 including lane forms, replicate loads |
 | Ordering | Acquire loads, release stores, DMB and DSB fences, scalar LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
-| Advanced SIMD | Moves, lane insertion and extraction, logical selects, integer arithmetic and comparison, widening and narrowing, multiply-accumulate, dot products, immediate shifts, reductions, permutes and reversals |
+| Advanced SIMD | Moves, lane insertion and extraction, logical selects, integer arithmetic and comparison, widening and narrowing, multiply-accumulate, dot products, immediate and register shifts, reductions, permutes, reversals and TBL/TBX byte lookups |
+| Saturation | Signed, unsigned and mixed adds, subtracts, absolute value, negate, shifts, narrowing conversions, doubling multiplies and multiply-accumulates, including indexed and rounded forms |
 | Floating point | Single and double arithmetic, square root, comparisons, conditional select, integer conversions, precision changes, native fused operations |
 | State | NZCV, TPIDR_EL0, FPCR and FPSR, register snapshots for fault recovery |
 
 Cranelift atomics use stronger sequentially consistent ordering on naturally aligned ordinary
 memory. Exclusive-monitor operations such as LDXR/STXR, pair CAS, device memory and full
 system barrier semantics are outside this implementation. There is no SVE or SME support,
-general FP16 arithmetic, complete saturating SIMD or pointer authentication enforcement.
+general FP16 arithmetic or pointer authentication enforcement.
 PACIASP and AUTIASP currently act as hints. For unsupported instructions, configure the
 interpreter callback and enable `interpreter_fallback` or handle the lift error.
 
@@ -68,8 +69,13 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   broadcast the selected element. The split representation uses two 64-bit
   halves per V register and supports targets without vector lowering. Lazy vector links
   use V0-V15 in order on AArch64 PIC code. Keep host call frames disabled in that mode.
+* Integer saturation sets FPSR.QC (bit 27) in both FP modes. Any saturated lane sets
+  the bit, and it stays set until explicitly cleared. [Long doubling multiply-add](https://www.scs.stanford.edu/~zyedidia/arm64/sqdmlal_advsimd_vec.html)
+  can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)
+  saturate only the final result. Packed byte and halfword adds, subtracts and narrowing
+  operations check saturation in vector IR. QC survives links and merges with native FP exceptions.
 * Default FP arithmetic assumes the host's default modes. FPCR and FPSR writes are stored,
-  but emulated arithmetic does not apply guest modes or accrue exceptions. On AArch64 hosts,
+  but emulated FP arithmetic does not apply guest modes or accrue exceptions. On AArch64 hosts,
   configure `FpEnvironment::Native { afp: false }` on both the lift and the backend as in
   [floating-point.md](floating-point.md). This enables guest rounding, flush and default
   NaN modes and sticky exception flags. Exception traps and alternate handling are unsupported.

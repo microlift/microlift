@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn shift_count(op: Operand) -> crate::Result<i64> {
+pub(super) fn shift_count(op: Operand) -> crate::Result<i64> {
     match op {
         Immediate(n) => Ok(n.into()),
         Imm16(n) => Ok(n.into()),

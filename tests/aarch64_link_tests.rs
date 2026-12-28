@@ -420,3 +420,24 @@ fn indexed_native_multiply_uses_the_selected_lane_for_every_product() {
     assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
     assert_eq!(runtime.ctx.v[0], [8f64.to_bits(), 12f64.to_bits()]);
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn saturation_crosses_a_pinned_link_and_merges_with_native_fp_exceptions() {
+    use microlift::core::fpenv::{FpEnvironment, fpsr};
+    let mut config = config(true);
+    config.fp_environment = FpEnvironment::Native { afp: false };
+    // sqadd v0.16b,v1.16b,v2.16b; b CALLEE; fdiv d0,d3,d4; mrs x3,fpsr; ret x9
+    let mut runtime = guest(
+        &config,
+        &[0x4e22_0c20, 0x1400_03ff],
+        &[0x1e64_1860, 0xd53b_4423, RET_X9],
+    );
+    runtime.ctx.v[1][1] = 127;
+    runtime.ctx.v[2][1] = 1;
+    runtime.ctx.v[3][0] = 1f64.to_bits();
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    const QC: u64 = 1 << 27;
+    assert_eq!(runtime.ctx.x[3], QC | (1 << fpsr::DZC));
+    assert_eq!(runtime.ctx.fpsr as u64, runtime.ctx.x[3]);
+}
