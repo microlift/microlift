@@ -991,6 +991,7 @@ impl<'a> Lifter64<'a> {
         let Operand::Imm16(imm) = op else {
             return Err(Self::bad_operand("svc", op));
         };
+        self.clear_exclusive();
         self.write_exit_code(u32::from(imm));
         self.emit_syscall_callback(None)
     }

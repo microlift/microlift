@@ -20,7 +20,7 @@ encodings covered by the [integer](../tests/aarch64_decode_execution_tests.rs) a
 | --- | --- |
 | Integer and control | W/X arithmetic with carry, logical and bitfield operations, shifts, multiply and divide, conditional selects and compares, branches, calls, returns and SVC |
 | Memory | Integer and SIMD loads and stores, pairs, literals, indexing and writeback, LD1 through LD4 and ST1 through ST4 including lane forms, replicate loads |
-| Ordering | Acquire loads, release stores, DMB and DSB fences, scalar and paired LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
+| Ordering | Acquire loads, release stores, scalar exclusives, CLREX, DMB and DSB fences, scalar and paired LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
 | Advanced SIMD | Moves, lane insertion and extraction, logical selects, integer arithmetic and comparison, widening and narrowing, multiply-accumulate, dot products, immediate and register shifts, reductions, permutes, reversals and TBL/TBX byte lookups |
 | Saturation | Signed, unsigned and mixed adds, subtracts, absolute value, negate, shifts, narrowing conversions, doubling multiplies and multiply-accumulates, including indexed and rounded forms |
 | Floating point | Single and double arithmetic, square root, comparisons, conditional select, integer conversions, precision changes, native fused operations |
@@ -33,8 +33,18 @@ on W registers use a single 64-bit atomic operation. X pairs follow
 `Emulated` mode is not atomic.** For concurrent guests, use `Native` on a supported
 target or `Interpret` with an interpreter callback that implements atomic pair CAS.
 
-Exclusive-monitor operations such as LDXR/STXR, device memory and full system barrier
-semantics are outside this implementation. There is no SVE or SME support, general FP16
+[LDXR](https://www.scs.stanford.edu/~zyedidia/arm64/ldxr.html) and LDAXR reserve the
+address, width and value in the guest context. [STXR](https://www.scs.stanford.edu/~zyedidia/arm64/stxr.html)
+and STLXR consume the reservation and write zero on success or one on failure. All four
+support byte, halfword, word and doubleword accesses. The reservation survives region
+changes. CLREX and SVC clear it. Hosts can clear it by setting `exclusive_size` to zero.
+
+The store uses atomic compare-and-swap after checking the virtual address and width.
+It cannot detect a same-value write or a change followed by restoration of the original
+value (ABA). Code that depends on detecting those writes requires a full global monitor.
+
+Paired exclusives, device memory and full system barrier semantics are outside this
+implementation. There is no SVE or SME support, general FP16
 arithmetic or pointer authentication enforcement.
 PACIASP and AUTIASP currently act as hints. For unsupported instructions, configure the
 interpreter callback and enable `interpreter_fallback` or handle the lift error.

@@ -2,6 +2,7 @@
 
 use super::{A64Instr, Lifter64, size_ty};
 use crate::MicroliftError;
+use crate::arch::aarch64::context::{EXCLUSIVE_ADDRESS, EXCLUSIVE_SIZE, EXCLUSIVE_VALUE};
 use crate::core::Atomic128Mode;
 use cranelift::prelude::*;
 use cranelift_codegen::ir::AtomicRmwOp as Rmw;
@@ -13,6 +14,10 @@ impl Lifter64<'_> {
         let unsupported = || MicroliftError::UnsupportedInstruction {
             mnemonic: format!("{op:?}"),
         };
+        if op == CLREX {
+            self.clear_exclusive();
+            return Ok(());
+        }
         if matches!(op, DMB(_) | DSB(_)) {
             self.builder.ins().fence();
             return Ok(());
@@ -44,16 +49,47 @@ impl Lifter64<'_> {
         };
         let reg_ty = size_ty(size);
         let ty = match op {
-            LDARB | LDAPRB | LDLARB | STLRB | STLLRB | CASB(_) | SWPB(_) | LDADDB(_)
-            | LDCLRB(_) | LDEORB(_) | LDSETB(_) | LDSMINB(_) | LDSMAXB(_) | LDUMINB(_)
-            | LDUMAXB(_) => types::I8,
-            LDARH | LDAPRH | LDLARH | STLRH | STLLRH | CASH(_) | SWPH(_) | LDADDH(_)
-            | LDCLRH(_) | LDEORH(_) | LDSETH(_) | LDSMINH(_) | LDSMAXH(_) | LDUMINH(_)
-            | LDUMAXH(_) => types::I16,
+            LDXRB | LDAXRB | STXRB | STLXRB | LDARB | LDAPRB | LDLARB | STLRB | STLLRB
+            | CASB(_) | SWPB(_) | LDADDB(_) | LDCLRB(_) | LDEORB(_) | LDSETB(_) | LDSMINB(_)
+            | LDSMAXB(_) | LDUMINB(_) | LDUMAXB(_) => types::I8,
+            LDXRH | LDAXRH | STXRH | STLXRH | LDARH | LDAPRH | LDLARH | STLRH | STLLRH
+            | CASH(_) | SWPH(_) | LDADDH(_) | LDCLRH(_) | LDEORH(_) | LDSETH(_) | LDSMINH(_)
+            | LDSMAXH(_) | LDUMINH(_) | LDUMAXH(_) => types::I16,
+            // The first operand of STXR is always a W status register.
+            STXR | STLXR => match second {
+                Operand::Register(size, _) => size_ty(size),
+                _ => return Err(unsupported()),
+            },
             _ => reg_ty,
         };
         let flags = self.guest_flags;
         let (dest, val) = match op {
+            LDXR | LDAXR | LDXRB | LDAXRB | LDXRH | LDAXRH => {
+                let (addr, _) = self.mem_address(second)?;
+                let val = self.builder.ins().atomic_load(ty, flags, addr);
+                let word = if ty == types::I64 {
+                    val
+                } else {
+                    self.builder.ins().uextend(types::I64, val)
+                };
+                let ctx = self.builder.use_var(self.state.context_ptr);
+                let size = self.builder.ins().iconst(types::I64, i64::from(ty.bytes()));
+                self.ctx_store(addr, ctx, EXCLUSIVE_ADDRESS);
+                self.ctx_store(word, ctx, EXCLUSIVE_VALUE);
+                self.ctx_store(size, ctx, EXCLUSIVE_SIZE);
+                self.write_reg_val(rs, false, types::I64, word);
+                return Ok(());
+            }
+            STXR | STLXR | STXRB | STLXRB | STXRH | STLXRH => {
+                let Operand::Register(_, rt) = second else {
+                    return Err(unsupported());
+                };
+                let (addr, _) = self.mem_address(third)?;
+                let new = self.read_reg_val(rt, false, ty);
+                let status = self.store_exclusive(addr, ty, new);
+                self.write_reg_val(rs, false, types::I32, status);
+                return Ok(());
+            }
             LDAR | LDARB | LDARH | LDAPR | LDAPRB | LDAPRH | LDLAR | LDLARB | LDLARH => {
                 let (addr, _) = self.mem_address(second)?;
                 (rs, self.builder.ins().atomic_load(ty, flags, addr))
@@ -102,5 +138,50 @@ impl Lifter64<'_> {
         };
         self.write_reg_val(dest, false, reg_ty, val);
         Ok(())
+    }
+
+    pub(super) fn clear_exclusive(&mut self) {
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        self.ctx_store(zero, ctx, EXCLUSIVE_SIZE);
+    }
+
+    fn store_exclusive(&mut self, addr: Value, ty: Type, new: Value) -> Value {
+        let ctx = self.builder.use_var(self.state.context_ptr);
+        let reserved = self.ctx_load(types::I64, ctx, EXCLUSIVE_ADDRESS);
+        let size = self.ctx_load(types::I64, ctx, EXCLUSIVE_SIZE);
+        let same_addr = self.builder.ins().icmp(IntCC::Equal, reserved, addr);
+        let same_size = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, size, i64::from(ty.bytes()));
+        let matches = self.builder.ins().band(same_addr, same_size);
+
+        // A failed local check must not touch guest memory.
+        let attempt = self.builder.create_block();
+        let done = self.builder.create_block();
+        let status = self.builder.append_block_param(done, types::I32);
+        let failure = self.builder.ins().iconst(types::I32, 1);
+        self.builder
+            .ins()
+            .brif(matches, attempt, &[], done, &[failure.into()]);
+        self.builder.switch_to_block(attempt);
+        let saved = self.ctx_load(types::I64, ctx, EXCLUSIVE_VALUE);
+        let expected = if ty == types::I64 {
+            saved
+        } else {
+            self.builder.ins().ireduce(ty, saved)
+        };
+        // FIXME (ACCURACY): CAS cannot detect same-value or ABA writes by another PE.
+        let old = self
+            .builder
+            .ins()
+            .atomic_cas(self.guest_flags, addr, expected, new);
+        let failed = self.builder.ins().icmp(IntCC::NotEqual, old, expected);
+        let failed = self.builder.ins().uextend(types::I32, failed);
+        self.builder.ins().jump(done, &[failed.into()]);
+        self.builder.switch_to_block(done);
+        self.clear_exclusive();
+        status
     }
 }

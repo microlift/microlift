@@ -69,6 +69,10 @@ pub struct Aarch64RegisterContext {
     pub fpcr: u32,
     pub fpsr: u32,
     pub host_fp_control: u64,
+    pub exclusive_address: u64,
+    pub exclusive_value: u64,
+    /// Reserved byte count. Set to zero to clear the local monitor.
+    pub exclusive_size: u64,
 }
 
 impl Default for Aarch64RegisterContext {
@@ -97,6 +101,9 @@ impl Default for Aarch64RegisterContext {
             fpcr: 0,
             fpsr: 0,
             host_fp_control: 0,
+            exclusive_address: 0,
+            exclusive_value: 0,
+            exclusive_size: 0,
         }
     }
 }
@@ -126,6 +133,13 @@ use crate::core::fpenv::{BitMap, GuestFpEnvironment, fpcr, fpsr};
 const DEFAULT_NAN: u32 = 25;
 const ALT_HALF: u32 = 26;
 const FLUSH_HALF: u32 = 19;
+
+pub(super) const EXCLUSIVE_ADDRESS: i32 =
+    std::mem::offset_of!(Aarch64RegisterContext, exclusive_address) as i32;
+pub(super) const EXCLUSIVE_VALUE: i32 =
+    std::mem::offset_of!(Aarch64RegisterContext, exclusive_value) as i32;
+pub(super) const EXCLUSIVE_SIZE: i32 =
+    std::mem::offset_of!(Aarch64RegisterContext, exclusive_size) as i32;
 
 pub const FP_ENVIRONMENT: GuestFpEnvironment = GuestFpEnvironment {
     guest_control_offset: std::mem::offset_of!(Aarch64RegisterContext, fpcr) as i32,

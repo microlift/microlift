@@ -628,7 +628,7 @@ fn bic_and_with_inverted() {
 }
 
 #[test]
-fn interpreter_fallback_handles_an_unsupported_exclusive_load() {
+fn interpreter_fallback_handles_an_unsupported_exclusive_pair() {
     unsafe extern "C" fn interpret(ctx: *mut Aarch64RegisterContext, count: u64) {
         let ctx = unsafe { &mut *ctx };
         ctx.x[0] = ctx.pc;
@@ -638,12 +638,12 @@ fn interpreter_fallback_handles_an_unsupported_exclusive_load() {
 
     let mut ctx = Aarch64RegisterContext::default();
     ctx.callbacks.interpreter_fallback = interpret;
-    let ldxr = 0xc85f_7c00u32.to_le_bytes(); // ldxr x0, [x0]
+    let ldxp = 0xc87f_0400u32.to_le_bytes(); // ldxp x0, x1, [x0]
     let config = LifterConfig {
         interpreter_fallback: true,
         ..LifterConfig::default()
     };
-    let ctx = run_with_config(&program(&[ldxr, RET]), ctx, config);
+    let ctx = run_with_config(&program(&[ldxp, RET]), ctx, config);
     assert_eq!((ctx.x[0], ctx.x[1]), (BASE, 1));
     assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
 }
@@ -932,5 +932,132 @@ fn casp_lowers_on_portable_and_native_atomic_targets() {
         code.func.signature.call_conv = CallConv::triple_default(&triple.parse().unwrap());
         ArtifactBackend::compile_lifted_to_object(code, Some(triple), None, isa_settings)
             .unwrap_or_else(|err| panic!("{triple} {atomic128:?}: {err}"));
+    }
+}
+
+mod exclusives {
+    use super::*;
+    use Aarch64RegisterContext as Context;
+
+    const LDXR: u32 = 0xc85f_7c01; // ldxr x1, [x0]
+    const STXR: u32 = 0xc802_7c03; // stxr w2, x3, [x0]
+    const CLREX: u32 = 0xd503_3f5f;
+    const ACQUIRE_RELEASE: u32 = 1 << 15;
+    const WIDTH_SHIFT: u32 = 30;
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .chain(RET)
+            .collect()
+    }
+
+    #[test]
+    fn exclusive_widths_zero_extend_loads_and_only_replace_the_reserved_bytes() {
+        const OLD: u64 = 0x9876_5432_fedc_ba98;
+        const NEW: u64 = 0x1234_5678_9abc_def0;
+        for width in 0..=3 {
+            for order in [0, ACQUIRE_RELEASE] {
+                let encode = |op| (op & !(3 << WIDTH_SHIFT)) | (width << WIDTH_SHIFT) | order;
+                let code = bytes(&[encode(LDXR), encode(STXR)]);
+                let mut mem = OLD;
+                let mut ctx = Context::new();
+                ctx.x[0] = &raw mut mem as u64;
+                ctx.x[1] = u64::MAX;
+                ctx.x[2] = u64::MAX;
+                ctx.x[3] = NEW;
+                let out = run(&code, ctx);
+                let mask = u64::MAX >> (64 - (8 << width));
+                assert_eq!((out.x[1], out.x[2]), (OLD & mask, 0));
+                assert_eq!(mem, (OLD & !mask) | (NEW & mask));
+
+                #[cfg(feature = "unicorn-oracle")]
+                {
+                    use unicorn_engine::{Arch, Mode, Prot, RegisterARM64 as Reg, Unicorn};
+                    const DATA: u64 = BASE + 0x800;
+                    let mut uc = Unicorn::new(Arch::ARM64, Mode::ARM).unwrap();
+                    uc.mem_map(BASE, 4096, Prot::ALL).unwrap();
+                    uc.mem_write(BASE, &code).unwrap();
+                    uc.mem_write(DATA, &OLD.to_le_bytes()).unwrap();
+                    uc.reg_write(Reg::X0, DATA).unwrap();
+                    uc.reg_write(Reg::X3, NEW).unwrap();
+                    uc.emu_start(BASE, BASE + 8, 0, 2).unwrap();
+                    assert_eq!(uc.reg_read(Reg::X1).unwrap(), out.x[1]);
+                    assert_eq!(uc.reg_read(Reg::X2).unwrap(), out.x[2]);
+                    assert_eq!(uc.mem_read_as_vec(DATA, 8).unwrap(), mem.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_local_check_skips_memory_and_consumes_the_reservation() {
+        let mut mem = 42u64;
+        let mut ctx = Context::new();
+        ctx.x[0] = &raw mut mem as u64;
+        ctx.x[2] = u64::MAX;
+        for words in [
+            vec![STXR],
+            vec![LDXR, CLREX, STXR],
+            vec![LDXR, 0xc802_7c83], // stxr w2,x3,[x4] with x4 = null
+            vec![LDXR, 0x8802_7c03], // stxr w2,w3,[x0]
+        ] {
+            let out = run(&bytes(&words), ctx);
+            assert_eq!((mem, out.x[2], out.exclusive_size), (42, 1, 0));
+        }
+    }
+
+    #[test]
+    fn a_reservation_survives_reentry_but_rejects_an_intervening_change() {
+        let mut mem = 42u64;
+        let mut ctx = Context::new();
+        ctx.x[0] = &raw mut mem as u64;
+        ctx.x[3] = 55;
+        let loaded = run(&bytes(&[LDXR]), ctx);
+        mem = 43;
+        let failed = run(&bytes(&[STXR]), loaded);
+        assert_eq!((mem, failed.x[2], failed.exclusive_size), (43, 1, 0));
+        let loaded = run(&bytes(&[LDXR]), failed);
+        let stored = run(&bytes(&[STXR]), loaded);
+        assert_eq!((mem, stored.x[2]), (55, 0));
+        assert_eq!(run(&bytes(&[STXR]), stored).x[2], 1);
+    }
+
+    #[test]
+    fn a_new_load_to_xzr_replaces_the_previous_reservation() {
+        let mut first = 42u64;
+        let mut second = 10u64;
+        let mut ctx = Context::new();
+        ctx.x[0] = &raw mut first as u64;
+        ctx.sp = &raw mut second as u64;
+        let code = bytes(&[LDXR, 0xc85f_7fff, 0xc802_7fff]); // ldxr xzr,[sp]; stxr w2,xzr,[sp]
+        let out = run(&code, ctx);
+        assert_eq!((first, second, out.x[1], out.x[2]), (42, 0, 42, 0));
+    }
+
+    #[test]
+    fn an_exclusive_retry_loop_lowers_on_every_target() {
+        use microlift::arch::aarch64::Aarch64;
+        use microlift::backend::ArtifactBackend;
+        use microlift::core::lift_to_code;
+        use microlift::cranelift_codegen::isa::CallConv;
+        // ldaxr x1,[x0]; add x3,x1,#1; stlxr w2,x3,[x0]; cbnz w2,-12
+        let code = bytes(&[
+            LDXR | ACQUIRE_RELEASE,
+            0x9100_0423,
+            STXR | ACQUIRE_RELEASE,
+            0x35ff_ffa2,
+        ]);
+        for triple in [
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "riscv64-unknown-linux-gnu",
+        ] {
+            let mut lifted = lift_to_code::<Aarch64>(&code, BASE, Default::default()).unwrap();
+            lifted.func.signature.call_conv = CallConv::triple_default(&triple.parse().unwrap());
+            ArtifactBackend::compile_lifted_to_object(lifted, Some(triple), None, &[]).unwrap();
+        }
     }
 }

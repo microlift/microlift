@@ -74,11 +74,18 @@ fn guest(config: &LifterConfig, caller: &[u32], callee: &[u32]) -> ThreadRuntime
                 region.link_sites,
                 JitRegion::owner(),
             )
-        } else if config.side_stack.is_some() || config.fp_environment.is_native() {
+        } else if config.side_stack.is_some()
+            || config.fp_environment.is_native()
+            || cfg!(target_arch = "x86_64")
+        {
             use microlift::backend::CraneliftBackend;
             use microlift::cranelift_codegen::settings::{self, Configurable};
             let mut flags = settings::builder();
             config.fp_environment.configure(&mut flags);
+            if cfg!(target_arch = "x86_64") {
+                // Cranelift uses the frame pointer to tear down x86 tail calls.
+                flags.set("preserve_frame_pointers", "true").unwrap();
+            }
             if config.side_stack.is_some() {
                 flags.set("enable_pinned_reg", "true").unwrap();
             }
@@ -440,4 +447,54 @@ fn saturation_crosses_a_pinned_link_and_merges_with_native_fp_exceptions() {
     const QC: u64 = 1 << 27;
     assert_eq!(runtime.ctx.x[3], QC | (1 << fpsr::DZC));
     assert_eq!(runtime.ctx.fpsr as u64, runtime.ctx.x[3]);
+}
+
+#[test]
+fn concurrent_exclusive_increments_count_only_successful_stores() {
+    use microlift::runtime::enter;
+    use std::sync::atomic::AtomicU64;
+
+    // ldaxr x1,[x0]; add x1,x1,#1; stlxr w2,x1,[x0]; ret x9
+    let bytes = [0xc85f_fc01, 0x9100_0421, 0xc802_fc01, RET_X9]
+        .map(u32::to_le_bytes)
+        .concat();
+    let code = lift_to_code::<Aarch64>(&bytes, CALLER, Default::default()).unwrap();
+    let translation = Translation::compile(code, CALLER).unwrap();
+    let memory = AtomicU64::new(0);
+    let increment = || {
+        let mut ctx = Context::new();
+        ctx.x[0] = memory.as_ptr() as u64;
+        ctx.x[9] = EXIT_TRAMPOLINE;
+        let mut successes = 0;
+        for _ in 0..1024 {
+            ctx.pc = CALLER;
+            unsafe { enter(&translation, &mut ctx) };
+            assert_eq!(ctx.pc, EXIT_TRAMPOLINE);
+            assert!(ctx.x[2] <= 1);
+            successes += 1 - ctx.x[2];
+        }
+        successes
+    };
+    let successes = std::thread::scope(|scope| {
+        let other = scope.spawn(increment);
+        increment() + other.join().unwrap()
+    });
+    assert!(successes > 0);
+    assert_eq!(memory.into_inner(), successes);
+}
+
+#[test]
+fn an_exclusive_reservation_survives_a_pinned_branch_to_another_region() {
+    // ldxr x1,[x0]; b callee
+    // add x1,x1,#1; stxr w2,x1,[x0]; ret x9
+    let mut runtime = guest(
+        &config(true),
+        &[0xc85f_7c01, 0x1400_03ff],
+        &[0x9100_0421, 0xc802_7c01, RET_X9],
+    );
+    let mut memory = 41u64;
+    runtime.ctx.x[0] = &raw mut memory as u64;
+    runtime.ctx.x[2] = u64::MAX;
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!((runtime.ctx.x[2], memory), (0, 42));
 }

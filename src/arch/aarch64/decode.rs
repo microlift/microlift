@@ -85,6 +85,15 @@ fn valid_encoding(word: u32, inst: &RawInst) -> bool {
             _,
         ) => word & 0x001f_7c00 == 0x001f_7c00,
         (
+            Opcode::STXR
+            | Opcode::STXRB
+            | Opcode::STXRH
+            | Opcode::STLXR
+            | Opcode::STLXRB
+            | Opcode::STLXRH,
+            _,
+        ) => word & 0x7c00 == 0x7c00, // Rt2
+        (
             Opcode::LDAR
             | Opcode::LDARB
             | Opcode::LDARH

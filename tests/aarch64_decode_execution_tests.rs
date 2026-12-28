@@ -494,8 +494,10 @@ fn ordered_scalar_transfers_require_the_fixed_register_fields() {
 }
 
 #[test]
-fn single_exclusive_loads_require_fixed_status_and_pair_registers() {
+fn single_exclusives_require_their_fixed_register_fields() {
     for (bad, good) in [
+        (0xc802_7820, 0xc802_7c20), // stxr w2, x0, [x1]
+        (0x0802_f820, 0x0802_fc20), // stlxrb w2, w0, [x1]
         (0xc85e_7c20, 0xc85f_7c20), // ldxr x0, [x1]
         (0x085f_f820, 0x085f_fc20), // ldaxrb w0, [x1]
         (0x485f_7820, 0x485f_7c20), // ldxrh w0, [x1]
