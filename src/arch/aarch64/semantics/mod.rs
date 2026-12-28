@@ -1,5 +1,6 @@
 //! A64 dispatch, integer arithmetic and condition codes.
 
+mod aggregate;
 mod atomics;
 mod control;
 mod imports;

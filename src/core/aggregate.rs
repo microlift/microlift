@@ -7,7 +7,7 @@ use crate::function_traits::FunctionArgumentType as T;
 
 /// The eightbyte, which is SysV AMD64's unit of classification.
 pub(crate) const EIGHTBYTE: usize = 8;
-const AAPCS64_REGISTERS_PER_CLASS: usize = 8;
+pub(crate) const AAPCS64_REGISTERS_PER_CLASS: usize = 8;
 
 /// One scalar member of a flattened aggregate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +152,10 @@ impl Aggregate {
 
     #[cfg(target_arch = "aarch64")]
     pub fn host_class(&self) -> Result<HostClass, &'static str> {
+        self.aapcs64_class()
+    }
+
+    pub(crate) fn aapcs64_class(&self) -> Result<HostClass, &'static str> {
         if self.align > EIGHTBYTE {
             return Err("an aggregate aligned to sixteen bytes needs an even register pair");
         }
@@ -196,7 +200,6 @@ impl Aggregate {
         Err("unsupported native aggregate calling convention")
     }
 
-    #[cfg(target_arch = "aarch64")]
     fn hfa(&self) -> Option<HostClass> {
         let first = self.leaves.first()?.ty;
         if !is_fp(first) || self.leaves.len() > 4 {
@@ -359,7 +362,11 @@ impl Passing {
         if cfg!(target_arch = "x86_64") && matches!(place, Some(Place::Memory { .. })) {
             return Some(Self::Stack);
         }
-        Some(match agg.host_class().ok()? {
+        Some(Self::from_class(agg.host_class().ok()?))
+    }
+
+    pub(crate) fn from_class(class: HostClass) -> Self {
+        match class {
             HostClass::Indirect => Self::Indirect,
             HostClass::Hfa { ty, count } => Self::Registers(vec![ty; count]),
             HostClass::Integer { words } => Self::Registers(vec![T::UnsignedDoubleword; words]),
@@ -373,11 +380,12 @@ impl Passing {
                     })
                     .collect(),
             ),
-        })
+        }
     }
 }
 
-/// A checked SysV AMD64 guest signature and its native C lowering.
+/// A checked signature and its native C lowering. The saved SysV placements also
+/// determine which arguments an x86-64 host must receive on the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateSignature {
     shapes: Vec<Shape>,
@@ -442,10 +450,21 @@ impl AggregateSignature {
                     // AAPCS64 spills the whole group if its register bank is full.
                     if cfg!(target_arch = "aarch64") {
                         let bank = &mut used[usize::from(is_fp(regs[0]))];
-                        *bank += regs.len();
-                        if *bank > AAPCS64_REGISTERS_PER_CLASS {
-                            return None;
+                        let limit = AAPCS64_REGISTERS_PER_CLASS;
+                        if *bank + regs.len() > limit {
+                            // Only complete eight-byte pieces have the same stack layout
+                            // under both base AAPCS64 and Apple's packed stack convention.
+                            let Shape::Struct(agg) = shape else {
+                                unreachable!()
+                            };
+                            if *bank < limit
+                                || agg.size != regs.len() * EIGHTBYTE
+                                || agg.align != EIGHTBYTE
+                            {
+                                return None;
+                            }
                         }
+                        *bank += regs.len();
                     }
                     for &ty in regs {
                         signature.params.push(AbiParam::new(fat_to_cl_type(ty)?));

@@ -55,12 +55,21 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   [BLR through X30](https://www.scs.stanford.edu/~zyedidia/arm64/blr.html) takes its target
   from the original register. On an indirect miss the host gets that address in
   `imported_function_va`, with PC ready to resume after the call.
-* Use `CallAbi::aapcs64()` for scalar fast imports following the
+* Use `CallAbi::aapcs64()` for scalar and aggregate fast imports following the
   [base procedure call standard](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst).
   Integer and FP arguments use independent X0-X7 and V0-V7 sequences, then eight-byte stack
-  slots. Use slow imports or bridges for aggregates, variadics and platform-specific layouts
+  slots. Use slow imports or bridges for variadics and platform-specific guest layouts
   such as Darwin's packed stack arguments. Bridge masks use GPR bit 31 for SP and
   `segment_bases` for TPIDR_EL0.
+* For [by-value C structs](../tests/aarch64_link_tests.rs), pass the return shape first
+  to `AggregateSignature::new`, then register the checked plan with
+  `FastImport::aggregate_with_abi(provider, name, address, plan.into(), CallAbi::aapcs64())`
+  and `LifterConfig::register_fast`. The shorter `FastImport::aggregate` selects SysV AMD64.
+  Homogeneous aggregates of up to four floats or doubles use one V register per member.
+  Other structs up to 16 bytes use X registers. Larger structs use a pointer argument
+  and an independent X8 result buffer. A group that does not fit spills as a whole.
+  Use a slow import if the plan returns `None`. This includes alignments above eight bytes
+  and native AArch64 calls where a group would straddle the register and stack arguments.
 * Set `block_link` on the lift and use the same configuration with
   `ThreadRuntime::with_context(Aarch64RegisterContext::new(), link, cache)`.
   Set `exit_trampoline_address` to a reserved guest address and initialize the outer

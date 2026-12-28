@@ -498,3 +498,228 @@ fn an_exclusive_reservation_survives_a_pinned_branch_to_another_region() {
     assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
     assert_eq!((runtime.ctx.x[2], memory), (0, 42));
 }
+
+#[cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    not(target_os = "windows")
+))]
+mod aggregates {
+    use super::*;
+    use microlift::core::FastImport;
+    use microlift::core::abi::CallAbi;
+    use microlift::core::aggregate::{Aggregate, AggregateSignature, Shape, Shape::Scalar};
+    use microlift::function_traits::FunctionArgumentType::{
+        self as T, DoublePrecisionFp as D, SinglePrecisionFp as F, UnsignedDoubleword as U,
+    };
+    use microlift::runtime::enter;
+
+    fn structure(fields: &[T]) -> Shape {
+        Shape::Struct(Aggregate::from_fields(fields))
+    }
+
+    fn import(address: *const (), shapes: &[Shape]) -> FastImport {
+        FastImport::aggregate_with_abi(
+            "test",
+            "native",
+            address as usize,
+            AggregateSignature::new(shapes).unwrap().into(),
+            CallAbi::aapcs64(),
+        )
+    }
+
+    fn run(import: FastImport, mut ctx: Context, packed: bool) -> Context {
+        let mut config = LifterConfig {
+            use_vector_xmm: packed,
+            ..Default::default()
+        };
+        config.register_fast(CALLEE, import);
+        let bytes = [BL, RET_X9].map(u32::to_le_bytes).concat();
+        let code = lift_to_code::<Aarch64>(&bytes, CALLER, config).unwrap();
+        let translation = Translation::compile(code, CALLER).unwrap();
+        ctx.pc = CALLER;
+        ctx.x[9] = EXIT_TRAMPOLINE;
+        unsafe { enter(&translation, &mut ctx) };
+        assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
+        assert_eq!((ctx.pc, ctx.x[30]), (EXIT_TRAMPOLINE, CALLER + 4));
+        ctx
+    }
+
+    #[test]
+    fn a_float_triple_uses_three_v_registers_without_changing_nan_bits() {
+        #[repr(C)]
+        struct Triple(f32, f32, f32);
+        extern "C" fn rotate(t: Triple) -> Triple {
+            Triple(t.1, t.2, t.0)
+        }
+        let ty = structure(&[F; 3]);
+        let call = import(rotate as *const (), &[ty.clone(), ty]);
+        for packed in [false, true] {
+            let mut ctx = Context::new();
+            ctx.v[0] = [0xdead_beef_7fc1_2345, u64::MAX];
+            ctx.v[1] = [0x8000_0000, u64::MAX];
+            ctx.v[2] = [0x3f80_0000, u64::MAX];
+            let out = run(call.clone(), ctx, packed);
+            assert_eq!(
+                out.v[..3],
+                [[0x8000_0000, 0], [0x3f80_0000, 0], [0x7fc1_2345, 0]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_mixed_pair_uses_two_consecutive_gprs_and_leaves_v0_for_a_scalar() {
+        #[repr(C)]
+        struct Pair(f64, u64);
+        extern "C" fn adjust(i: u64, p: Pair, d: f64) -> Pair {
+            Pair(p.0 + d, p.1 + i)
+        }
+        let ty = structure(&[D, U]);
+        let call = import(adjust as *const (), &[ty.clone(), Scalar(U), ty, Scalar(D)]);
+        let mut ctx = Context::new();
+        ctx.x[..3].copy_from_slice(&[5, 2f64.to_bits(), 7]);
+        ctx.v[0][0] = 0.5f64.to_bits();
+        let out = run(call, ctx, false);
+        assert_eq!(out.x[..2], [2.5f64.to_bits(), 12]);
+    }
+
+    #[test]
+    fn a_large_hfa_returns_in_v0_through_v3_without_using_x8() {
+        #[repr(C)]
+        struct Rect([f64; 4]);
+        extern "C" fn shift(n: u64, rect: Rect, delta: f64) -> Rect {
+            Rect([
+                rect.0[0] + n as f64,
+                rect.0[1],
+                rect.0[2],
+                rect.0[3] - delta,
+            ])
+        }
+        let ty = structure(&[D; 4]);
+        let call = import(shift as *const (), &[ty.clone(), Scalar(U), ty, Scalar(D)]);
+        let mut ctx = Context::new();
+        ctx.x[0] = 7;
+        for (v, n) in ctx.v.iter_mut().zip([1f64, 2., 3., 4., 0.5]) {
+            v[0] = n.to_bits();
+        }
+        let out = run(call, ctx, true);
+        assert_eq!(out.v[..4], [8f64, 2., 3., 3.5].map(|n| [n.to_bits(), 0]));
+    }
+
+    #[test]
+    fn x8_selects_the_result_buffer_and_an_indirect_argument_is_copied() {
+        #[repr(C)]
+        struct Large([u64; 3]);
+        extern "C" fn change(mut arg: Large, n: u64) -> Large {
+            unsafe { std::ptr::write_volatile(&mut arg.0[1], n) };
+            arg
+        }
+        let ty = structure(&[U; 3]);
+        let call = import(change as *const (), &[ty.clone(), ty, Scalar(U)]);
+        let mut ctx = Context::new();
+        let mut src = [11u64, 22, 33];
+        let mut result = [0u64; 3];
+        ctx.x[0] = src.as_mut_ptr() as u64;
+        ctx.x[1] = 42;
+        ctx.x[8] = result.as_mut_ptr() as u64;
+        let out = run(call, ctx, false);
+        assert_eq!(result, [11, 42, 33]);
+        assert_eq!(src, [11, 22, 33]);
+        assert_eq!(out.x[0], ctx.x[0]);
+    }
+
+    #[test]
+    fn a_spilled_pair_and_a_trailing_scalar_are_read_relative_to_sp() {
+        #[repr(C)]
+        struct Pair(u64, u64);
+        extern "C" fn sum(
+            a: u64,
+            b: u64,
+            c: u64,
+            d: u64,
+            e: u64,
+            f: u64,
+            g: u64,
+            h: u64,
+            p: Pair,
+            i: u64,
+        ) -> u64 {
+            a + b + c + d + e + f + g + h + p.0 + p.1 + i
+        }
+        let mut shapes = vec![Scalar(U); 9];
+        shapes.extend([structure(&[U; 2]), Scalar(U)]);
+        let call = import(sum as *const (), &shapes);
+        let mut stack = [9u64, 10, 11];
+        let mut ctx = Context::new();
+        ctx.sp = stack.as_mut_ptr() as u64;
+        ctx.x[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let out = run(call, ctx, false);
+        assert_eq!((out.x[0], out.sp), (66, ctx.sp));
+    }
+
+    #[test]
+    fn a_pinned_hfa_result_is_available_to_the_caller() {
+        #[repr(C)]
+        struct Pair(f64, f64);
+        extern "C" fn swap(p: Pair) -> Pair {
+            Pair(p.1, p.0)
+        }
+        let ty = structure(&[D; 2]);
+        let mut config = config(true);
+        config.register_fast(CALLEE, import(swap as *const (), &[ty.clone(), ty]));
+        let mut runtime = guest(&config, &[BL, RET_X9], &[]);
+        runtime.ctx.v[0][0] = 3f64.to_bits();
+        runtime.ctx.v[1][0] = 5f64.to_bits();
+        assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+        assert_eq!(
+            runtime.ctx.v[..2],
+            [[5f64.to_bits(), 0], [3f64.to_bits(), 0]]
+        );
+    }
+
+    #[test]
+    fn a_two_word_import_lowers_on_every_target() {
+        use microlift::backend::ArtifactBackend;
+        use microlift::cranelift_codegen::isa::CallConv;
+        let bytes = [BL, RET_X9].map(u32::to_le_bytes).concat();
+        let mut config = LifterConfig::default();
+        let pair = structure(&[U; 2]);
+        config.register_fast(CALLEE, import(std::ptr::null(), &[pair.clone(), pair]));
+        for triple in [
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "riscv64-unknown-linux-gnu",
+        ] {
+            let mut code = lift_to_code::<Aarch64>(&bytes, CALLER, config.clone()).unwrap();
+            let cc = CallConv::triple_default(&triple.parse().unwrap());
+            code.func.signature.call_conv = cc;
+            assert_eq!(code.imports.len(), 1);
+            code.imports[0].signature.call_conv = cc;
+            for sig in code.func.dfg.signatures.values_mut() {
+                sig.call_conv = cc;
+            }
+            ArtifactBackend::compile_lifted_to_object(code, Some(triple), None, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_sysv_aggregate_import_stays_slow_for_an_aarch64_guest() {
+        let mut config = config(false);
+        config.register_fast(
+            CALLEE,
+            FastImport::aggregate(
+                "test",
+                "sysv",
+                0,
+                AggregateSignature::new(&[structure(&[U; 2])])
+                    .unwrap()
+                    .into(),
+            ),
+        );
+        let mut runtime = guest(&config, &[BL, RET_X9], &[]);
+        assert_eq!(
+            unsafe { runtime.step() },
+            Step::Exit(ExitReason::ImportedFunctionCall)
+        );
+        assert_eq!(runtime.ctx.pc, CALLER + 4);
+    }
+}

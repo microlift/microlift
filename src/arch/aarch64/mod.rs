@@ -29,6 +29,10 @@ impl GuestArch for Aarch64 {
     type Instr = A64Instr;
     type RegState = Aarch64RegState;
 
+    fn supports_aggregate_abi(abi: &crate::core::abi::CallAbi) -> bool {
+        *abi == crate::core::abi::CallAbi::aapcs64()
+    }
+
     fn image_base_offset() -> i32 {
         std::mem::offset_of!(Aarch64RegisterContext, control.image_base) as i32
     }

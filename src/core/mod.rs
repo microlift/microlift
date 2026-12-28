@@ -80,6 +80,11 @@ pub trait GuestArch: Sized {
     fn image_base_offset() -> i32;
     fn imported_function_va_offset() -> i32;
 
+    /// Whether this frontend can marshal aggregate imports under this convention.
+    fn supports_aggregate_abi(_abi: &CallAbi) -> bool {
+        false
+    }
+
     /// Host-callback fields; every guest has them (see [`crate::core::callback`]).
     fn callback_offsets() -> CallbackOffsets;
 
@@ -986,7 +991,7 @@ fn build_fast_call<A: GuestArch>(
 ) -> Option<FastCall> {
     let sym = &import.symbol;
     let supported = match &import.aggregate {
-        Some(_) => import.abi == CallAbi::sysv_amd64(),
+        Some(_) => A::supports_aggregate_abi(&import.abi),
         None => import.abi.can_fast_call(&sym.arg_types),
     };
     if sym.is_ellipsis_function || !supported {
@@ -1031,6 +1036,17 @@ impl FastImport {
         address: usize,
         signature: Arc<aggregate::AggregateSignature>,
     ) -> Self {
+        Self::aggregate_with_abi(provider, name, address, signature, CallAbi::sysv_amd64())
+    }
+
+    /// A native C function taking or returning structs under the given guest ABI.
+    pub fn aggregate_with_abi(
+        provider: &str,
+        name: &'static str,
+        address: usize,
+        signature: Arc<aggregate::AggregateSignature>,
+        abi: CallAbi,
+    ) -> Self {
         Self {
             provider: provider.into(),
             symbol: DynamicSymbol {
@@ -1040,7 +1056,7 @@ impl FastImport {
                 is_ellipsis_function: false,
                 has_execution_side_effects: false,
             },
-            abi: CallAbi::sysv_amd64(),
+            abi,
             aggregate: Some(signature),
         }
     }
