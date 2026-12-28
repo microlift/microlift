@@ -11,7 +11,7 @@ use cranelift::prelude::*;
 use cranelift_codegen::ir::{FuncRef, Inst};
 
 impl CallAbi {
-    /// Base AAPCS64 convention. Darwin's packed stack arguments require a different layout.
+    /// Base AAPCS64 with eight-byte stack slots.
     pub fn aapcs64() -> Self {
         Self {
             name: "aapcs64",
@@ -22,9 +22,20 @@ impl CallAbi {
                 reserved_bytes: 0,
                 slot_bytes: 8,
             }),
+            extend_narrow_returns: false,
             int_ret_reg: GuestReg(0),
             fp_ret_reg: 0,
             host_call_conv: None,
+        }
+    }
+
+    /// Apple's fixed-argument ABI uses naturally aligned stack arguments.
+    pub fn apple_aapcs64() -> Self {
+        Self {
+            name: "apple_aapcs64",
+            stack_args: Some(StackArgs::NATURAL),
+            extend_narrow_returns: true,
+            ..Self::aapcs64()
         }
     }
 }
@@ -39,7 +50,7 @@ impl Lifter64<'_> {
             && let Some(call) = self.fast_call_for(va)
         {
             if let Some(plan) = &call.aggregate {
-                self.aggregate_import(call.target, plan);
+                self.aggregate_import(call.target, plan, &call.abi);
             } else {
                 self.fast_import(call);
             }
@@ -74,7 +85,7 @@ impl Lifter64<'_> {
             } else {
                 call.abi.int_ret_reg.0 as u16
             };
-            self.import_result(reg, val);
+            self.scalar_result(reg, val, call.arg_types[0], &call.abi);
         }
     }
 
@@ -100,6 +111,16 @@ impl Lifter64<'_> {
         let inst = self.builder.ins().call(target, values);
         self.end_host_call(host);
         inst
+    }
+
+    pub(super) fn scalar_result(&mut self, reg: u16, val: Value, ty: T, abi: &CallAbi) {
+        // Apple callers consume narrow signed results as an extended W register.
+        let val = if abi.extend_narrow_returns && matches!(ty, T::SignedByte | T::SignedHalfword) {
+            self.builder.ins().sextend(types::I32, val)
+        } else {
+            val
+        };
+        self.import_result(reg, val);
     }
 
     pub(super) fn import_result(&mut self, reg: u16, val: Value) {

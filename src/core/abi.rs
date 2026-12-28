@@ -15,8 +15,34 @@ pub struct GuestReg(pub u32);
 pub struct StackArgs {
     /// Bytes reserved below the first stack argument (SysV 0, Win64 shadow space 32).
     pub reserved_bytes: u32,
-    /// Bytes per stack slot.
+    /// Bytes per fixed slot, or zero for [`StackArgs::NATURAL`].
     pub slot_bytes: u32,
+}
+
+impl StackArgs {
+    /// Each scalar occupies its own width, aligned to that width.
+    pub const NATURAL: Self = Self {
+        reserved_bytes: 0,
+        slot_bytes: 0,
+    };
+
+    pub(crate) fn place(self, next: &mut Option<u32>, width: u32, count: u32) -> Option<u32> {
+        let start = (*next)?;
+        let (offset, size) = match self.slot_bytes {
+            0 => (
+                start.checked_next_multiple_of(width)?,
+                width.checked_mul(count)?,
+            ),
+            slot if slot >= width => (
+                start,
+                width.checked_mul(count)?.checked_next_multiple_of(slot)?,
+            ),
+            _ => return None,
+        };
+        // A final slot can fit even when the next offset is unrepresentable.
+        *next = offset.checked_add(size);
+        Some(offset)
+    }
 }
 
 /// Where one argument lives at the moment the guest executes its `CALL`.
@@ -42,6 +68,8 @@ pub struct CallAbi {
     pub unified_arg_slots: bool,
     /// `None`: an argument that runs out of registers demotes the import to slow.
     pub stack_args: Option<StackArgs>,
+    /// Extend sub-word integer results to 32 bits according to signedness.
+    pub extend_narrow_returns: bool,
     pub int_ret_reg: GuestReg,
     pub fp_ret_reg: u8,
     /// Host callee's convention; `None` uses [`crate::os::get_host_calling_conv`].
@@ -102,13 +130,8 @@ impl CallAbi {
                     loc
                 }
                 None => {
-                    let stack = self.stack_args?;
-                    if stack.slot_bytes < super::fat_to_cl_type(ty)?.bytes() {
-                        return None;
-                    }
-                    let offset = stack_off?;
-                    stack_off = offset.checked_add(stack.slot_bytes);
-                    ArgLocation::Stack(offset)
+                    let width = super::fat_to_cl_type(ty)?.bytes();
+                    ArgLocation::Stack(self.stack_args?.place(&mut stack_off, width, 1)?)
                 }
             };
             placed.push((ty, loc));

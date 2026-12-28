@@ -963,6 +963,16 @@ pub(crate) fn fat_to_cl_type(ty: FunctionArgumentType) -> Option<types::Type> {
     }
 }
 
+fn extended_param(ty: FunctionArgumentType) -> Option<AbiParam> {
+    use FunctionArgumentType as T;
+    let param = AbiParam::new(fat_to_cl_type(ty)?);
+    Some(match ty {
+        T::SignedByte | T::SignedHalfword => param.sext(),
+        T::UnsignedByte | T::UnsignedHalfword => param.uext(),
+        _ => param,
+    })
+}
+
 /// Signature from a `DynamicSymbol`'s `arg_types` (`[0]` return, `[1..]` params),
 /// stopping at the first `VariadicList`/`None`.
 pub(crate) fn build_import_sig(
@@ -974,8 +984,13 @@ pub(crate) fn build_import_sig(
         sig.returns.push(AbiParam::new(ret_ty));
     }
     for &ty in arg_types.iter().skip(1) {
-        match fat_to_cl_type(ty) {
-            Some(param_ty) => sig.params.push(AbiParam::new(param_ty)),
+        let param = if call_conv == CallConv::AppleAarch64 {
+            extended_param(ty)
+        } else {
+            fat_to_cl_type(ty).map(AbiParam::new)
+        };
+        match param {
+            Some(param) => sig.params.push(param),
             None => break,
         }
     }

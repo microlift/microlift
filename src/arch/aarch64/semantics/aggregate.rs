@@ -1,7 +1,7 @@
-//! Base AAPCS64 guest placement, independent of the native C register classes.
+//! AAPCS64 guest placement, independent of the native C register classes.
 
 use super::Lifter64;
-use crate::core::abi::{ArgLocation, GuestReg};
+use crate::core::abi::{ArgLocation, CallAbi, GuestReg, StackArgs};
 use crate::core::aggregate::{
     AAPCS64_REGISTERS_PER_CLASS, Aggregate, AggregateSignature, EIGHTBYTE, Passing, Shape, is_fp,
     width_of,
@@ -13,10 +13,10 @@ use cranelift_codegen::ir::{FuncRef, StackSlot};
 
 const INDIRECT_RESULT: u16 = 8;
 
-#[derive(Default)]
 struct Arguments {
     next: [usize; 2],
-    stack: usize,
+    stack: Option<u32>,
+    layout: StackArgs,
 }
 
 impl Arguments {
@@ -25,17 +25,21 @@ impl Arguments {
         let fp = is_fp(ty);
         let bank = &mut self.next[usize::from(fp)];
         let first = *bank;
-        let fits = first + count <= AAPCS64_REGISTERS_PER_CLASS;
-        let offset = self.stack;
-        if fits {
+        let width = width_of(ty) as u32;
+        let offset = if first + count <= AAPCS64_REGISTERS_PER_CLASS {
             *bank += count;
+            None
         } else {
             *bank = AAPCS64_REGISTERS_PER_CLASS;
-            self.stack += (width_of(ty) * count).next_multiple_of(EIGHTBYTE);
-        }
+            Some(
+                self.layout
+                    .place(&mut self.stack, width, count as u32)
+                    .expect("validated AAPCS64 group"),
+            )
+        };
         (0..count).map(move |i| {
-            if !fits {
-                ArgLocation::Stack((offset + i * width_of(ty)) as u32)
+            if let Some(offset) = offset {
+                ArgLocation::Stack(offset + i as u32 * width)
             } else if fp {
                 ArgLocation::FpReg((first + i) as u8)
             } else {
@@ -54,7 +58,13 @@ fn guest_passing(agg: &Aggregate) -> Passing {
 }
 
 impl Lifter64<'_> {
-    pub(super) fn aggregate_import(&mut self, target: FuncRef, plan: &AggregateSignature) {
+    pub(super) fn aggregate_import(
+        &mut self,
+        target: FuncRef,
+        plan: &AggregateSignature,
+        abi: &CallAbi,
+    ) {
+        let layout = abi.stack_args.expect("validated AAPCS64 stack layout");
         let (result, params) = plan.shapes().split_first().unwrap();
         let mut args = Vec::with_capacity(plan.signature.params.len());
         let mut result_slot = None;
@@ -72,7 +82,11 @@ impl Lifter64<'_> {
             args.push(ptr);
         }
 
-        let mut cursor = Arguments::default();
+        let mut cursor = Arguments {
+            next: [0; 2],
+            stack: Some(layout.reserved_bytes),
+            layout,
+        };
         for (shape, (_, host)) in params.iter().zip(&plan.args) {
             let Shape::Struct(agg) = shape else {
                 let ty = shape.scalar().unwrap();
@@ -108,9 +122,9 @@ impl Lifter64<'_> {
         let inst = self.call_native(target, &args);
         let values = self.builder.inst_results(inst).to_vec();
         match result {
-            Shape::Scalar(_) => {
+            Shape::Scalar(ty) => {
                 if let Some(&value) = values.first() {
-                    self.import_result(0, value);
+                    self.scalar_result(0, value, *ty, abi);
                 }
             }
             Shape::Struct(agg) => {

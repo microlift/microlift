@@ -12,7 +12,7 @@ An import is registered per virtual address on `LifterConfig`.
 | Slow | `register_slow_import(va)` | Always a VM exit (`ImportedFunctionCall`). The host runs the call and resumes at the next instruction. |
 | Bridge | `register_bridge_import(va, bridge)` | Calls `extern "C" fn(*mut RegisterContext, extra: u64) -> u32`. `0` falls through; nonzero returns now; `RESUME_LINKED` returns through a linkable exit. |
 
-Fast imports need a describable `CallAbi` (see `arch/x86_64/abi.rs` or [AArch64 scalar and aggregate calls](aarch64.md#calls-and-linking) with `CallAbi::aapcs64()`). Variadics are demoted to slow automatically.
+Fast imports need a describable `CallAbi` (see `arch/x86_64/abi.rs` or [AArch64 scalar and aggregate calls](aarch64.md#calls-and-linking) with `CallAbi::aapcs64()` or `CallAbi::apple_aapcs64()`). Variadics are demoted to slow automatically.
 
 `BridgeEffects { reads, writes }` narrows the register sync done around a bridge. Bridges are slated for removal; prefer a fast or slow import for new code.
 

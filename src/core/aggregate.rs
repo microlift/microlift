@@ -439,12 +439,7 @@ impl AggregateSignature {
             match &passing {
                 Passing::Scalar(ty) => {
                     used[usize::from(is_fp(*ty))] += 1;
-                    let param = AbiParam::new(fat_to_cl_type(*ty)?);
-                    signature.params.push(match ty {
-                        T::SignedByte | T::SignedHalfword => param.sext(),
-                        T::UnsignedByte | T::UnsignedHalfword => param.uext(),
-                        _ => param,
-                    });
+                    signature.params.push(super::extended_param(*ty)?);
                 }
                 Passing::Registers(regs) => {
                     // AAPCS64 spills the whole group if its register bank is full.
@@ -452,15 +447,16 @@ impl AggregateSignature {
                         let bank = &mut used[usize::from(is_fp(regs[0]))];
                         let limit = AAPCS64_REGISTERS_PER_CLASS;
                         if *bank + regs.len() > limit {
-                            // Only complete eight-byte pieces have the same stack layout
-                            // under both base AAPCS64 and Apple's packed stack convention.
+                            // Apple packs spilled HFA members just like scalar FP arguments.
+                            // Base AAPCS64 gives each spilled scalar a full eightbyte.
                             let Shape::Struct(agg) = shape else {
                                 unreachable!()
                             };
-                            if *bank < limit
-                                || agg.size != regs.len() * EIGHTBYTE
-                                || agg.align != EIGHTBYTE
-                            {
+                            let packed = signature.call_conv
+                                == cranelift_codegen::isa::CallConv::AppleAarch64;
+                            let words =
+                                agg.size == regs.len() * EIGHTBYTE && agg.align == EIGHTBYTE;
+                            if *bank < limit || !(packed || words) {
                                 return None;
                             }
                         }

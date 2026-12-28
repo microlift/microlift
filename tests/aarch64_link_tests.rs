@@ -233,6 +233,77 @@ fn aapcs64_fast_calls_use_independent_integer_and_fp_registers() {
 }
 
 #[test]
+fn apple_aapcs64_packs_and_aligns_spills_after_x7() {
+    use microlift::core::abi::CallAbi;
+    use microlift::function_traits::{DynamicSymbol, FunctionArgumentType as T};
+
+    extern "C" fn combine(
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        last: u64,
+        a: i8,
+        b: u8,
+        c: i16,
+        d: u8,
+        e: u64,
+    ) -> u64 {
+        last + (a as i64 + b as i64 + c as i64 + d as i64) as u64 + e
+    }
+    let mut arg_types = vec![T::UnsignedDoubleword; 9];
+    arg_types.extend([
+        T::SignedByte,
+        T::UnsignedByte,
+        T::SignedHalfword,
+        T::UnsignedByte,
+        T::UnsignedDoubleword,
+    ]);
+    let symbol = DynamicSymbol {
+        name: "combine",
+        value: combine as *mut _,
+        arg_types,
+        is_ellipsis_function: false,
+        has_execution_side_effects: false,
+    };
+    let mut config = config(true);
+    config.register_fast_import(CALLEE, symbol, CallAbi::apple_aapcs64());
+    let mut runtime = guest(&config, &[BL, RET_X9], &[]);
+    let stack = [0xaaaa_aa11_fffe_07ffu64, 10, 0, 0, 0];
+    runtime.ctx.sp = stack.as_ptr() as u64;
+    runtime.ctx.x[7] = 11;
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.x[0], 42);
+}
+
+#[test]
+fn apple_aapcs64_extends_signed_byte_results_to_w0() {
+    use microlift::core::abi::CallAbi;
+    use microlift::function_traits::{DynamicSymbol, trampoline_func};
+
+    unsafe extern "C" fn negative() -> i8 {
+        -2
+    }
+    for (abi, expected) in [
+        (CallAbi::apple_aapcs64(), 0xffff_fffe),
+        (CallAbi::aapcs64(), 0xfe),
+    ] {
+        let mut config = config(false);
+        config.register_fast_import(
+            CALLEE,
+            DynamicSymbol::new("negative", trampoline_func!(negative)),
+            abi,
+        );
+        let mut runtime = guest(&config, &[BL, RET_X9], &[]);
+        assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+        assert_eq!(runtime.ctx.x[0], expected);
+    }
+}
+
+#[test]
 fn slow_import_publishes_lr_and_resumes_at_the_next_instruction() {
     let mut config = config(true);
     config.register_slow_import(CALLEE);
@@ -656,6 +727,37 @@ mod aggregates {
         assert_eq!((out.x[0], out.sp), (66, ctx.sp));
     }
 
+    #[cfg(any(target_arch = "x86_64", target_vendor = "apple"))]
+    #[test]
+    fn apple_aapcs64_packs_a_spilled_float_triple_between_scalars() {
+        #[repr(C)]
+        struct Triple(f32, f32, f32);
+        extern "C" fn sum(
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            first: f32,
+            t: Triple,
+            last: f32,
+        ) -> f32 {
+            first + t.0 + t.1 + t.2 + last
+        }
+        let mut shapes = vec![Scalar(F); 10];
+        shapes.extend([structure(&[F; 3]), Scalar(F)]);
+        let mut call = import(sum as *const (), &shapes);
+        call.abi = CallAbi::apple_aapcs64();
+        let stack = [1.0f32, 2.0, 3.0, 4.0, 5.0, 0.0, 0.0, 0.0];
+        let mut ctx = Context::new();
+        ctx.sp = stack.as_ptr() as u64;
+        let out = run(call, ctx, true);
+        assert_eq!(out.v[0][0], 15.0f32.to_bits() as u64);
+    }
+
     #[test]
     fn a_pinned_hfa_result_is_available_to_the_caller() {
         #[repr(C)]
@@ -678,12 +780,30 @@ mod aggregates {
 
     #[test]
     fn a_two_word_import_lowers_on_every_target() {
+        let pair = structure(&[U; 2]);
+        check_lowering(import(std::ptr::null(), &[pair.clone(), pair]));
+    }
+
+    #[test]
+    fn apple_aapcs64_narrow_stack_arguments_lower_on_every_target() {
+        let mut shapes = vec![Scalar(T::SignedHalfword)];
+        shapes.extend(vec![Scalar(U); 8]);
+        shapes.extend([
+            Scalar(T::UnsignedByte),
+            Scalar(T::SignedHalfword),
+            structure(&[D; 2]),
+        ]);
+        let mut call = import(std::ptr::null(), &shapes);
+        call.abi = CallAbi::apple_aapcs64();
+        check_lowering(call);
+    }
+
+    fn check_lowering(call: FastImport) {
         use microlift::backend::ArtifactBackend;
         use microlift::cranelift_codegen::isa::CallConv;
         let bytes = [BL, RET_X9].map(u32::to_le_bytes).concat();
         let mut config = LifterConfig::default();
-        let pair = structure(&[U; 2]);
-        config.register_fast(CALLEE, import(std::ptr::null(), &[pair.clone(), pair]));
+        config.register_fast(CALLEE, call);
         for triple in [
             "aarch64-unknown-linux-gnu",
             "x86_64-unknown-linux-gnu",

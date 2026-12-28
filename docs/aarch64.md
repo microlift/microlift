@@ -57,13 +57,16 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   `imported_function_va`, with PC ready to resume after the call.
 * Use `CallAbi::aapcs64()` for scalar and aggregate fast imports following the
   [base procedure call standard](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst).
-  Integer and FP arguments use independent X0-X7 and V0-V7 sequences, then eight-byte stack
-  slots. Use slow imports or bridges for variadics and platform-specific guest layouts
-  such as Darwin's packed stack arguments. Bridge masks use GPR bit 31 for SP and
-  `segment_bases` for TPIDR_EL0.
+  Use `CallAbi::apple_aapcs64()` for [Apple ARM64 guests](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms).
+  Both use independent X0-X7 and V0-V7 sequences. Base AAPCS64 rounds stack arguments
+  to eight-byte slots. Apple packs spilled scalars at their natural alignment, including
+  the members of homogeneous floating-point aggregates. Integer-class structs still
+  use whole eight-byte words. Apple extends narrow integer results to 32 bits in W0.
+  The host calling convention is selected independently. Use slow imports or bridges
+  for variadics. Bridge masks use GPR bit 31 for SP and `segment_bases` for TPIDR_EL0.
 * For [by-value C structs](../tests/aarch64_link_tests.rs), pass the return shape first
   to `AggregateSignature::new`, then register the checked plan with
-  `FastImport::aggregate_with_abi(provider, name, address, plan.into(), CallAbi::aapcs64())`
+  `FastImport::aggregate_with_abi(provider, name, address, plan.into(), abi)`
   and `LifterConfig::register_fast`. The shorter `FastImport::aggregate` selects SysV AMD64.
   Homogeneous aggregates of up to four floats or doubles use one V register per member.
   Other structs up to 16 bytes use X registers. Larger structs use a pointer argument
