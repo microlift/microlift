@@ -5,6 +5,7 @@ pub mod abi;
 pub mod aggregate;
 pub mod alias;
 pub mod align;
+mod atomics;
 pub mod bridge;
 pub(crate) mod bridge_emit;
 pub mod callback;
@@ -1100,22 +1101,19 @@ pub enum AddressMode {
     Direct,
 }
 
-/// How `CMPXCHG16B` is realized.
-///
-/// Cranelift lowers `I128` `atomic_cas` only on x64 with `has_cmpxchg16b` (off in
-/// the baseline feature set; AOT callers pass it via `isa_settings`).
+/// How 128-bit compare-and-swap (CMPXCHG16B or CASP on X registers) is realized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Atomic128Mode {
     /// Plain 128-bit load/compare/store: portable, **not atomic**. Default.
     #[default]
     Emulated,
-    /// `atomic_cas` on `I128` -> `lock cmpxchg16b`. The compile **fails** on backends
-    /// that can't lower it, or on x64 without `has_cmpxchg16b`.
+    /// Use `atomic_cas` on `I128`. Requires a backend with native lowering, such as
+    /// AArch64 or x64 with `has_cmpxchg16b`.
     Native,
     /// Hand it to the host's interpreter callback: portable and concurrency-safe, one
     /// call per execution.
     ///
-    /// Follows the [`crate::core::callback`] contract: state synced, PC *at* the `CMPXCHG16B`.
+    /// Follows the [`crate::core::callback`] contract: state synced, PC *at* the instruction.
     Interpret,
 }
 
@@ -1196,7 +1194,7 @@ pub struct LifterConfig {
     pub use_vector_xmm: bool,
     /// Target-specific lowerings. Never changes results, only speed.
     pub specialization: Specialization,
-    /// How `CMPXCHG16B` is lowered. See [`Atomic128Mode`].
+    /// How 128-bit compare-and-swap is lowered. See [`Atomic128Mode`].
     pub atomic128: Atomic128Mode,
     /// Fence guest memory accesses so a weakly ordered host keeps x86's total store
     /// order. Multithreaded guests need it on AArch64; an x86 host is already TSO and

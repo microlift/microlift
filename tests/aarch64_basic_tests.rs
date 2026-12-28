@@ -815,3 +815,122 @@ fn always_condition_branches_do_not_reach_fallthrough_data() {
         );
     }
 }
+
+#[test]
+fn caspal_writes_both_observed_words_and_clears_their_upper_bits() {
+    let mut mem = 0x1234_5678_8765_4321u64;
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.x[0] = &mut mem as *mut _ as u64;
+    ctx.x[2..6].copy_from_slice(&[0xffff_ffff_8765_4321, 0xabcd_0000_1234_5678, 3, 4]);
+    // caspal w2,w3,w4,w5,[x0]
+    let bytes = program(&[0x0862_fc04u32.to_le_bytes(), RET]);
+    let out = run(&bytes, ctx);
+    assert_eq!(&out.x[2..4], &[0x8765_4321, 0x1234_5678]);
+    assert_eq!(mem, (4 << 32) | 3);
+    ctx.x[2] = 3;
+    let out = run(&bytes, ctx);
+    assert_eq!(&out.x[2..4], &[3, 4]);
+    assert_eq!(mem, (4 << 32) | 3);
+}
+
+#[test]
+fn caspa_uses_sp_as_base_and_wzr_as_the_high_replacement() {
+    #[repr(align(16))]
+    struct Stack(u64);
+    let mut mem = Stack(0);
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.sp = &mut mem.0 as *mut _ as u64;
+    ctx.x[30] = 42;
+    // caspa w2,w3,w30,wzr,[sp]
+    let out = run(&program(&[0x0862_7ffeu32.to_le_bytes(), RET]), ctx);
+    assert_eq!(mem.0, 42);
+    assert_eq!(out.sp, ctx.sp);
+}
+
+#[test]
+fn casp_returns_the_observed_doublewords_on_success_and_failure() {
+    use microlift::core::Atomic128Mode;
+    #[repr(align(16))]
+    struct Pair([u64; 2]);
+    for atomic128 in [Atomic128Mode::Emulated, Atomic128Mode::Native] {
+        if atomic128 == Atomic128Mode::Native
+            && !cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
+        {
+            continue;
+        }
+        let config = LifterConfig {
+            atomic128,
+            ..Default::default()
+        };
+        let mut mem = Pair([u64::MAX, 1 << 63]);
+        let mut ctx = Aarch64RegisterContext::default();
+        ctx.x[0] = mem.0.as_mut_ptr() as u64;
+        ctx.x[2..4].copy_from_slice(&mem.0);
+        ctx.x[4..6].copy_from_slice(&[11, 12]);
+        // casp x2,x3,x4,x5,[x0]
+        let bytes = program(&[0x4822_7c04u32.to_le_bytes(), RET]);
+        let out = run_with_config(&bytes, ctx, config.clone());
+        assert_eq!(&out.x[2..4], &[u64::MAX, 1 << 63]);
+        assert_eq!(mem.0, [11, 12]);
+        ctx.x[3] = 12;
+        ctx.x[4] = 13;
+        let out = run_with_config(&bytes, ctx, config);
+        assert_eq!(&out.x[2..4], &[11, 12]);
+        assert_eq!(mem.0, [11, 12]);
+    }
+}
+
+#[test]
+fn interpreted_casp_sees_the_original_pc_and_resumes_after_the_instruction() {
+    unsafe extern "C" fn interpret(ctx: *mut Aarch64RegisterContext, count: u64) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[2] = ctx.pc;
+        ctx.x[3] = count;
+        ctx.pc += 4;
+    }
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.callbacks.interpreter_fallback = interpret;
+    let config = LifterConfig {
+        atomic128: microlift::core::Atomic128Mode::Interpret,
+        ..Default::default()
+    };
+    // caspl x2,x3,x4,x5,[x2]
+    let bytes = program(&[0x4822_fc44u32.to_le_bytes(), MOVZ_X0_42, RET]);
+    let out = run_with_config(&bytes, ctx, config);
+    assert_eq!((out.x[2], out.x[3], out.x[0]), (BASE, 1, 42));
+}
+
+#[test]
+fn casp_lowers_on_portable_and_native_atomic_targets() {
+    use microlift::arch::aarch64::Aarch64;
+    use microlift::backend::ArtifactBackend;
+    use microlift::core::{Atomic128Mode, lift_to_code};
+    use microlift::cranelift_codegen::isa::CallConv;
+
+    const ARM64: &str = "aarch64-unknown-linux-gnu";
+    const X64: &str = "x86_64-unknown-linux-gnu";
+    const RISCV: &str = "riscv64-unknown-linux-gnu";
+    // caspal w2,w3,w4,w5,[x0]; casp x2,x3,x4,x5,[x0]; ret
+    let bytes = program(&[
+        0x0862_fc04u32.to_le_bytes(),
+        0x4822_7c04u32.to_le_bytes(),
+        RET,
+    ]);
+    for (triple, atomic128, isa_settings) in [
+        (ARM64, Atomic128Mode::Emulated, &[][..]),
+        (X64, Atomic128Mode::Emulated, &[]),
+        (RISCV, Atomic128Mode::Emulated, &[]),
+        (ARM64, Atomic128Mode::Native, &[]),
+        (ARM64, Atomic128Mode::Native, &[("has_lse", "true")]),
+        (X64, Atomic128Mode::Native, &[("has_cmpxchg16b", "true")]),
+    ] {
+        let config = LifterConfig {
+            atomic128,
+            ..Default::default()
+        };
+        let mut code = lift_to_code::<Aarch64>(&bytes, BASE, config).unwrap();
+        code.func.signature.call_conv = CallConv::triple_default(&triple.parse().unwrap());
+        ArtifactBackend::compile_lifted_to_object(code, Some(triple), None, isa_settings)
+            .unwrap_or_else(|err| panic!("{triple} {atomic128:?}: {err}"));
+    }
+}

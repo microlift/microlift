@@ -2,6 +2,7 @@
 
 use super::{A64Instr, Lifter64, size_ty};
 use crate::MicroliftError;
+use crate::core::Atomic128Mode;
 use cranelift::prelude::*;
 use cranelift_codegen::ir::AtomicRmwOp as Rmw;
 use yaxpeax_arm::armv8::a64::{Opcode::*, Operand};
@@ -14,6 +15,28 @@ impl Lifter64<'_> {
         };
         if matches!(op, DMB(_) | DSB(_)) {
             self.builder.ins().fence();
+            return Ok(());
+        }
+        if let (
+            CASP(_),
+            [
+                Operand::RegisterPair(size, rs),
+                Operand::RegisterPair(_, rt),
+                mem,
+                _,
+            ],
+        ) = (op, instr.inst.operands)
+        {
+            let ty = size_ty(size);
+            if ty == types::I64 && self.config.atomic128 == Atomic128Mode::Interpret {
+                return self.interpret_unimplemented(instr);
+            }
+            let (addr, _) = self.mem_address(mem)?;
+            let expected = [rs, rs + 1].map(|r| self.read_reg_val(r, false, ty));
+            let replacement = [rt, rt + 1].map(|r| self.read_reg_val(r, false, ty));
+            let ([lo, hi], _) = self.compare_exchange_pair(addr, expected, replacement);
+            self.write_reg_val(rs, false, ty, lo);
+            self.write_reg_val(rs + 1, false, ty, hi);
             return Ok(());
         }
         let [Operand::Register(size, rs), second, third, _] = instr.inst.operands else {

@@ -42,10 +42,12 @@ A specialization may not change a single result bit. `specialize_tests` and the 
 
 ## Atomic 128-bit operations
 
+`LifterConfig::atomic128` applies to x86-64 CMPXCHG16B and AArch64 CASP with X registers.
+
 | Mode | Behavior |
 | --- | --- |
 | `Emulated` (default) | Portable, not atomic. |
-| `Native` | `lock cmpxchg16b` on x86-64, `caspal` on AArch64 with LSE. |
+| `Native` | `lock cmpxchg16b` on x86-64, `caspal` on AArch64 with LSE or an exclusive loop without LSE. |
 | `Interpret` | Portable and concurrency-safe, through the interpreter callback. |
 
 ## Memory ordering

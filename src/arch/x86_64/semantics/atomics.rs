@@ -1,12 +1,12 @@
 //! Atomic semantics: fences, `PAUSE`, the `CMPXCHG` family and LOCK-prefixed arithmetic/bit ops.
 //!
 //! Up to 64 bits maps onto `atomic_cas`/`atomic_rmw`, shared with the unlocked form.
-//! `CMPXCHG16B` is an [`Atomic128Mode`] choice: only the x64 backend can express a 128-bit CAS.
+//! `CMPXCHG8B` and `CMPXCHG16B` use the shared register pair lowering.
 
 use crate::MicroliftError;
 use crate::arch::x86_64::semantics::helpers::size_to_type;
 use crate::core::specialize::Spec;
-use crate::lifter::{Atomic128Mode, Lifter, X86Flag};
+use crate::lifter::{Lifter, X86Flag};
 use cranelift::prelude::*;
 use cranelift_codegen::ir::AtomicRmwOp;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
@@ -118,31 +118,13 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_cmpxchg8b(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let ptr = self.get_mem_ptr(instruction, 0)?;
 
-        let eax = self.get_reg_val(Register::EAX)?; // I32
-        let edx = self.get_reg_val(Register::EDX)?; // I32
-        let eax64 = self.builder.ins().uextend(types::I64, eax);
-        let edx64 = self.builder.ins().uextend(types::I64, edx);
-        let edx_hi = self.builder.ins().ishl_imm_u(edx64, 32);
-        let expected = self.builder.ins().bor(edx_hi, eax64);
-
-        let ebx = self.get_reg_val(Register::EBX)?; // I32
-        let ecx = self.get_reg_val(Register::ECX)?; // I32
-        let ebx64 = self.builder.ins().uextend(types::I64, ebx);
-        let ecx64 = self.builder.ins().uextend(types::I64, ecx);
-        let ecx_hi = self.builder.ins().ishl_imm_u(ecx64, 32);
-        let replacement = self.builder.ins().bor(ecx_hi, ebx64);
-
-        let old = self
-            .builder
-            .ins()
-            .atomic_cas(self.guest_flags, ptr, expected, replacement);
-
-        let succeeded = self.builder.ins().icmp(IntCC::Equal, old, expected);
+        let eax = self.get_reg_val(Register::EAX)?;
+        let edx = self.get_reg_val(Register::EDX)?;
+        let ebx = self.get_reg_val(Register::EBX)?;
+        let ecx = self.get_reg_val(Register::ECX)?;
+        let ([old_eax32, old_edx32], succeeded) =
+            self.compare_exchange_pair(ptr, [eax, edx], [ebx, ecx]);
         self.set_flag(X86Flag::Zero, succeeded)?;
-
-        let old_eax32 = self.builder.ins().ireduce(types::I32, old);
-        let old_edx_shifted = self.builder.ins().ushr_imm_u(old, 32);
-        let old_edx32 = self.builder.ins().ireduce(types::I32, old_edx_shifted);
         let failed = self.builder.ins().icmp_imm_s(IntCC::Equal, succeeded, 0);
         self.cmpxchg_write_if(Register::EAX, failed, old_eax32)?;
         self.cmpxchg_write_if(Register::EDX, failed, old_edx32)?;
@@ -154,7 +136,7 @@ impl<'a> Lifter<'a> {
     ///
     /// Compares RDX:RAX with the 128-bit value at [mem]. Equal: ZF=1, [mem] <- RCX:RBX. Otherwise: ZF=0, RDX:RAX <- [mem].
     /// Only ZF is affected; misaligned operands do not fault.
-    /// Realization is an [`Atomic128Mode`] choice; the default is portable and non-atomic.
+    /// Realization is an [`crate::core::Atomic128Mode`] choice; the default is portable and non-atomic.
     pub(super) fn handle_cmpxchg16b(&mut self, instruction: &Instruction) -> crate::Result<()> {
         if instruction.op0_kind() != OpKind::Memory {
             return Err(MicroliftError::UnsupportedInstruction {
@@ -168,35 +150,7 @@ impl<'a> Lifter<'a> {
         let rbx = self.get_reg_val(Register::RBX)?;
         let rcx = self.get_reg_val(Register::RCX)?;
 
-        let (old_lo, old_hi, succeeded) = match self.config.atomic128 {
-            Atomic128Mode::Native => {
-                // `iconcat` takes (low, high); x64 lowers I128 `atomic_cas` to `lock cmpxchg16b`.
-                let expected = self.builder.ins().iconcat(rax, rdx);
-                let replacement = self.builder.ins().iconcat(rbx, rcx);
-                let old =
-                    self.builder
-                        .ins()
-                        .atomic_cas(self.guest_flags, ptr, expected, replacement);
-                let succeeded = self.builder.ins().icmp(IntCC::Equal, old, expected);
-                let (lo, hi) = self.builder.ins().isplit(old);
-                (lo, hi, succeeded)
-            }
-            Atomic128Mode::Interpret => unreachable!("`lowering` hands it to the interpreter"),
-            // Emulated: two 64-bit halves; the store is unconditional since `CMPXCHG16B` writes the destination back on failure.
-            Atomic128Mode::Emulated => {
-                let flags = self.guest_flags;
-                let lo = self.builder.ins().load(types::I64, flags, ptr, 0);
-                let hi = self.builder.ins().load(types::I64, flags, ptr, 8);
-                let lo_eq = self.builder.ins().icmp(IntCC::Equal, lo, rax);
-                let hi_eq = self.builder.ins().icmp(IntCC::Equal, hi, rdx);
-                let succeeded = self.builder.ins().band(lo_eq, hi_eq);
-                let new_lo = self.builder.ins().select(succeeded, rbx, lo);
-                let new_hi = self.builder.ins().select(succeeded, rcx, hi);
-                self.builder.ins().store(flags, new_lo, ptr, 0);
-                self.builder.ins().store(flags, new_hi, ptr, 8);
-                (lo, hi, succeeded)
-            }
-        };
+        let ([old_lo, old_hi], succeeded) = self.compare_exchange_pair(ptr, [rax, rdx], [rbx, rcx]);
 
         self.set_flag(X86Flag::Zero, succeeded)?;
         // On failure RDX:RAX takes the observed value.
