@@ -77,10 +77,11 @@ pub struct CallAbi {
 }
 
 impl CallAbi {
-    /// Where each argument is passed; `arg_types[0]` (return type) is skipped and the
-    /// walk stops at the first `VariadicList`/`None`.
+    /// Place arguments after the return type in `arg_types[0]`.
+    /// Apple AAPCS64 applies C promotions to a typed tail following `VariadicList`.
+    /// Other conventions stop at the marker.
     ///
-    /// `None` when registers run out and there is no `stack_args` rule.
+    /// Returns `None` for an unknown Apple tail or an unplaceable argument.
     pub fn place_args(
         &self,
         arg_types: &[FunctionArgumentType],
@@ -90,11 +91,23 @@ impl CallAbi {
         let mut fp_idx = 0usize;
         let mut stack_off = self.stack_args.map(|s| s.reserved_bytes);
 
-        for &ty in arg_types.iter().skip(1) {
-            if matches!(
-                ty,
-                FunctionArgumentType::VariadicList | FunctionArgumentType::None
-            ) {
+        let mut params = arg_types.iter().skip(1).copied();
+        while let Some(ty) = params.next() {
+            if ty == FunctionArgumentType::VariadicList {
+                let Some(slot) = self.anonymous_stack_slot() else {
+                    break;
+                };
+                if params.len() == 0 {
+                    return None;
+                }
+                let mut offset = stack_off?.checked_next_multiple_of(slot)?;
+                for ty in params {
+                    placed.push((super::aggregate::promoted(ty)?, ArgLocation::Stack(offset)));
+                    offset = offset.checked_add(slot)?;
+                }
+                break;
+            }
+            if ty == FunctionArgumentType::None {
                 break;
             }
             let is_fp = matches!(

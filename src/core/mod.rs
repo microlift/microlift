@@ -81,7 +81,7 @@ pub trait GuestArch: Sized {
     fn imported_function_va_offset() -> i32;
 
     /// Whether this frontend can marshal aggregate imports under this convention.
-    fn supports_aggregate_abi(_abi: &CallAbi) -> bool {
+    fn supports_aggregate_abi(_abi: &CallAbi, _plan: &aggregate::AggregateSignature) -> bool {
         false
     }
 
@@ -1006,10 +1006,17 @@ fn build_fast_call<A: GuestArch>(
 ) -> Option<FastCall> {
     let sym = &import.symbol;
     let supported = match &import.aggregate {
-        Some(_) => A::supports_aggregate_abi(&import.abi),
-        None => import.abi.can_fast_call(&sym.arg_types),
+        Some(plan) => {
+            A::supports_aggregate_abi(&import.abi, plan)
+                && sym.is_ellipsis_function == plan.variadic_start.is_some()
+        }
+        None => {
+            !sym.is_ellipsis_function
+                && !sym.arg_types.contains(&FunctionArgumentType::VariadicList)
+                && import.abi.can_fast_call(&sym.arg_types)
+        }
     };
-    if sym.is_ellipsis_function || !supported {
+    if !supported {
         return None;
     }
     let sig = import.host_signature();
@@ -1036,11 +1043,26 @@ pub struct FastImport {
 
 impl FastImport {
     pub fn new(provider: &str, symbol: DynamicSymbol, abi: CallAbi) -> Self {
+        let aggregate = if symbol.is_ellipsis_function
+            && symbol
+                .arg_types
+                .contains(&FunctionArgumentType::VariadicList)
+        {
+            let shapes: Vec<_> = symbol
+                .arg_types
+                .iter()
+                .copied()
+                .map(aggregate::Shape::Scalar)
+                .collect();
+            aggregate::AggregateSignature::new(&shapes).map(Arc::new)
+        } else {
+            None
+        };
         Self {
             provider: provider.into(),
             symbol,
             abi,
-            aggregate: None,
+            aggregate,
         }
     }
 
@@ -1068,7 +1090,7 @@ impl FastImport {
                 name,
                 value: address as *mut _,
                 arg_types: Vec::new(),
-                is_ellipsis_function: false,
+                is_ellipsis_function: signature.variadic_start.is_some(),
                 has_execution_side_effects: false,
             },
             abi,
@@ -1372,7 +1394,7 @@ impl LifterConfig {
     /// Register an import with fast-call metadata; `abi` is the *guest's* convention
     /// (e.g. [`CallAbi::sysv_amd64`](crate::core::abi::CallAbi::sysv_amd64)).
     ///
-    /// Demoted to a slow exit when variadic or unplaceable.
+    /// A variadic import needs a supported ABI and an explicit tail after `VariadicList`.
     ///
     /// The callee must not touch the `RegisterContext` (UB): a fast call runs with state
     /// in machine registers. Use a [bridge](crate::core::bridge) or
@@ -1542,7 +1564,7 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     /// Condition-flag values before dead-code removal; seeds the candidate graph.
     flag_values: Vec<Value>,
     callback_sigs: HashMap<usize, SigRef>,
-    /// Fast-call data for non-variadic imports by VA, filled lazily.
+    /// Fast-call data for supported imports by VA, filled lazily.
     pub fast_calls: HashMap<u64, FastCall>,
     /// One callee per [`HostSymbol`] (a PLT stub and its GOT slot share one); a
     /// duplicate would break `FuncId(i) == i` in the module backends.
@@ -2350,7 +2372,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     /// The [`FastCall`] for import `va`, built and cached on first use. `None` falls back
-    /// to the slow exit (no metadata, variadic, or unplaceable arguments).
+    /// to the slow exit (no metadata, unknown variadic tail, or unplaceable arguments).
     pub fn fast_call_for(&mut self, va: u64) -> Option<FastCall> {
         if let Some(fc) = self.fast_calls.get(&va) {
             return Some(fc.clone());

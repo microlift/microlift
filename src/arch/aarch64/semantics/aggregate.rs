@@ -3,8 +3,8 @@
 use super::Lifter64;
 use crate::core::abi::{ArgLocation, CallAbi, GuestReg, StackArgs};
 use crate::core::aggregate::{
-    AAPCS64_REGISTERS_PER_CLASS, Aggregate, AggregateSignature, EIGHTBYTE, Passing, Shape, is_fp,
-    width_of,
+    AAPCS64_REGISTERS_PER_CLASS, Aggregate, AggregateSignature, EIGHTBYTE, Passing, QUADWORD,
+    Shape, is_fp, width_of,
 };
 use crate::core::fat_to_cl_type;
 use crate::function_traits::FunctionArgumentType as T;
@@ -20,8 +20,21 @@ struct Arguments {
 }
 
 impl Arguments {
+    fn begin_variadic(&mut self) {
+        self.next = [AAPCS64_REGISTERS_PER_CLASS; 2];
+        self.stack = self
+            .stack
+            .and_then(|n| n.checked_next_multiple_of(EIGHTBYTE as u32));
+        self.layout.slot_bytes = EIGHTBYTE as u32;
+    }
+
     // A group uses consecutive registers or exhausts that bank and spills in full.
-    fn take(&mut self, ty: T, count: usize) -> impl Iterator<Item = ArgLocation> + use<> {
+    fn take(
+        &mut self,
+        ty: T,
+        count: usize,
+        align_pair: bool,
+    ) -> impl Iterator<Item = ArgLocation> + use<> {
         let fp = is_fp(ty);
         let bank = &mut self.next[usize::from(fp)];
         let first = *bank;
@@ -31,6 +44,11 @@ impl Arguments {
             None
         } else {
             *bank = AAPCS64_REGISTERS_PER_CLASS;
+            if align_pair {
+                self.stack = self
+                    .stack
+                    .and_then(|n| n.checked_next_multiple_of(QUADWORD as u32));
+            }
             Some(
                 self.layout
                     .place(&mut self.stack, width, count as u32)
@@ -49,7 +67,7 @@ impl Arguments {
     }
 
     fn scalar(&mut self, ty: T) -> ArgLocation {
-        self.take(ty, 1).next().unwrap()
+        self.take(ty, 1, false).next().unwrap()
     }
 }
 
@@ -87,18 +105,51 @@ impl Lifter64<'_> {
             stack: Some(layout.reserved_bytes),
             layout,
         };
-        for (shape, (_, host)) in params.iter().zip(&plan.args) {
+        let params = params
+            .iter()
+            .filter(|s| s.scalar() != Some(T::VariadicList));
+        for (index, (shape, (_, host))) in params.zip(&plan.args).enumerate() {
+            if plan.variadic_start == Some(index) {
+                cursor.begin_variadic();
+                for _ in 0..plan.padding_registers {
+                    args.push(self.builder.ins().iconst(types::I64, 0));
+                }
+            }
+            if let Passing::VariadicBytes(bytes) = *host {
+                // Preserve the stack representation without reading trailing slot padding.
+                for offset in (0..bytes).step_by(EIGHTBYTE) {
+                    let loc = cursor.scalar(T::UnsignedDoubleword);
+                    let word = if bytes - offset < EIGHTBYTE {
+                        let low = self.import_arg(T::UnsignedWord, loc);
+                        self.builder.ins().uextend(types::I64, low)
+                    } else {
+                        self.import_arg(T::UnsignedDoubleword, loc)
+                    };
+                    args.push(word);
+                }
+                continue;
+            }
             let Shape::Struct(agg) = shape else {
-                let ty = shape.scalar().unwrap();
+                let Passing::Scalar(ty) = *host else {
+                    unreachable!()
+                };
                 args.push(self.import_arg(ty, cursor.scalar(ty)));
                 continue;
             };
             let slot = match guest_passing(agg) {
                 Passing::Registers(regs) => {
                     let values: Vec<_> = cursor
-                        .take(regs[0], regs.len())
+                        .take(
+                            regs[0],
+                            regs.len(),
+                            agg.align == QUADWORD && !is_fp(regs[0]),
+                        )
                         .map(|loc| self.import_arg(regs[0], loc))
                         .collect();
+                    if *host == Passing::Pair128 {
+                        args.push(self.builder.ins().iconcat(values[0], values[1]));
+                        continue;
+                    }
                     if matches!(host, Passing::Registers(native) if native == &regs) {
                         args.extend(values);
                         continue;
@@ -116,7 +167,7 @@ impl Lifter64<'_> {
                 Passing::Stack | Passing::Indirect => {
                     args.push(self.builder.ins().stack_addr(types::I64, slot, 0))
                 }
-                Passing::Scalar(_) => unreachable!(),
+                Passing::Scalar(_) | Passing::Pair128 | Passing::VariadicBytes(_) => unreachable!(),
             }
         }
         let inst = self.call_native(target, &args);
@@ -150,7 +201,7 @@ impl Lifter64<'_> {
         self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             agg.size.next_multiple_of(EIGHTBYTE) as u32,
-            EIGHTBYTE.trailing_zeros() as u8,
+            agg.align.max(EIGHTBYTE).trailing_zeros() as u8,
         ))
     }
 

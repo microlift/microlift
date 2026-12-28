@@ -62,8 +62,18 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   to eight-byte slots. Apple packs spilled scalars at their natural alignment, including
   the members of homogeneous floating-point aggregates. Integer-class structs still
   use whole eight-byte words. Apple extends narrow integer results to 32 bits in W0.
-  The host calling convention is selected independently. Use slow imports or bridges
-  for variadics. Bridge masks use GPR bit 31 for SP and `segment_bases` for TPIDR_EL0.
+  The host calling convention is selected independently. Bridge masks use GPR bit 31
+  for SP and `segment_bases` for TPIDR_EL0.
+* For a variadic Apple call, append the anonymous types after the `VariadicList` marker
+  in a variadic `DynamicSymbol`, or put `Shape::Scalar(VariadicList)` before the anonymous
+  shapes in `AggregateSignature::new`. For example, a call to `printf("%d %g", n, x)`
+  can use `[SignedWord, Pointer, VariadicList, SignedByte, SinglePrecisionFp]`.
+  The guest has already promoted the last two arguments to `int` and `double`. Read them
+  from eight-byte stack slots following the fixed arguments, even with free registers.
+  Only register a tail that matches every call to that import address. A bare ellipsis
+  has no count or types and stays slow. Native variadic calls currently require a
+  non-Windows AArch64 host. SysV x86-64 needs a vector count in AL that the fixed
+  Cranelift signature cannot express.
 * For [by-value C structs](../tests/aarch64_link_tests.rs), pass the return shape first
   to `AggregateSignature::new`, then register the checked plan with
   `FastImport::aggregate_with_abi(provider, name, address, plan.into(), abi)`
@@ -71,8 +81,11 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   Homogeneous aggregates of up to four floats or doubles use one V register per member.
   Other structs up to 16 bytes use X registers. Larger structs use a pointer argument
   and an independent X8 result buffer. A group that does not fit spills as a whole.
-  Use a slow import if the plan returns `None`. This includes alignments above eight bytes
-  and native AArch64 calls where a group would straddle the register and stack arguments.
+  For an Apple struct with 16-byte alignment, set `Aggregate::align` to 16 and include
+  trailing padding in `size`. An integer pair can start in an odd X register. If it
+  spills, it occupies a 16-byte-aligned slot. Larger indirect arguments get an aligned
+  private copy. Base AAPCS64 still requires a slow import for these alignments.
+  Use a slow import if the plan returns `None`, including unsupported host layouts.
 * Set `block_link` on the lift and use the same configuration with
   `ThreadRuntime::with_context(Aarch64RegisterContext::new(), link, cache)`.
   Set `exit_trampoline_address` to a reserved guest address and initialize the outer

@@ -29,9 +29,12 @@ impl GuestArch for Aarch64 {
     type Instr = A64Instr;
     type RegState = Aarch64RegState;
 
-    fn supports_aggregate_abi(abi: &crate::core::abi::CallAbi) -> bool {
+    fn supports_aggregate_abi(
+        abi: &crate::core::abi::CallAbi,
+        plan: &crate::core::aggregate::AggregateSignature,
+    ) -> bool {
         use crate::core::abi::CallAbi;
-        *abi == CallAbi::aapcs64() || *abi == CallAbi::apple_aapcs64()
+        *abi == CallAbi::apple_aapcs64() || (!plan.requires_apple() && *abi == CallAbi::aapcs64())
     }
 
     fn image_base_offset() -> i32 {

@@ -29,7 +29,7 @@ impl CallAbi {
         }
     }
 
-    /// Apple's fixed-argument ABI uses naturally aligned stack arguments.
+    /// Apple packs fixed stack arguments and passes anonymous values in stack words.
     pub fn apple_aapcs64() -> Self {
         Self {
             name: "apple_aapcs64",
@@ -37,6 +37,10 @@ impl CallAbi {
             extend_narrow_returns: true,
             ..Self::aapcs64()
         }
+    }
+
+    pub(crate) fn anonymous_stack_slot(&self) -> Option<u32> {
+        (*self == Self::apple_aapcs64()).then_some(crate::core::aggregate::EIGHTBYTE as u32)
     }
 }
 

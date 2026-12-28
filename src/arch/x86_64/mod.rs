@@ -40,8 +40,11 @@ impl GuestArch for X86_64 {
     type Instr = Instruction;
     type RegState = RegisterState;
 
-    fn supports_aggregate_abi(abi: &crate::core::abi::CallAbi) -> bool {
-        *abi == crate::core::abi::CallAbi::sysv_amd64()
+    fn supports_aggregate_abi(
+        abi: &crate::core::abi::CallAbi,
+        plan: &crate::core::aggregate::AggregateSignature,
+    ) -> bool {
+        !plan.requires_apple() && *abi == crate::core::abi::CallAbi::sysv_amd64()
     }
 
     fn image_base_offset() -> i32 {

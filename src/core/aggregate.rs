@@ -7,6 +7,7 @@ use crate::function_traits::FunctionArgumentType as T;
 
 /// The eightbyte, which is SysV AMD64's unit of classification.
 pub(crate) const EIGHTBYTE: usize = 8;
+pub(crate) const QUADWORD: usize = 2 * EIGHTBYTE;
 pub(crate) const AAPCS64_REGISTERS_PER_CLASS: usize = 8;
 
 /// One scalar member of a flattened aggregate.
@@ -107,7 +108,7 @@ impl Aggregate {
     fn valid(&self) -> bool {
         if self.leaves.is_empty()
             || !self.align.is_power_of_two()
-            || self.align > EIGHTBYTE
+            || self.align > QUADWORD
             || !self.size.is_multiple_of(self.align)
             || self.size > i32::MAX as usize
         {
@@ -156,8 +157,8 @@ impl Aggregate {
     }
 
     pub(crate) fn aapcs64_class(&self) -> Result<HostClass, &'static str> {
-        if self.align > EIGHTBYTE {
-            return Err("an aggregate aligned to sixteen bytes needs an even register pair");
+        if self.align > QUADWORD {
+            return Err("unsupported AAPCS64 alignment");
         }
         if let Some(hfa) = self.hfa() {
             return Ok(hfa);
@@ -182,6 +183,13 @@ impl Aggregate {
 
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     pub fn host_class(&self) -> Result<HostClass, &'static str> {
+        // A padding-only eightbyte has no SysV register class.
+        if self.align == QUADWORD
+            && self.size == QUADWORD
+            && self.leaves.iter().all(|l| l.offset < EIGHTBYTE)
+        {
+            return Err("unsupported trailing padding in an aligned SysV aggregate");
+        }
         let classes = match self.guest_class() {
             GuestClass::Memory => return Ok(HostClass::Indirect),
             GuestClass::Registers(classes) => classes,
@@ -222,6 +230,16 @@ impl Aggregate {
             count: self.leaves.len(),
         })
     }
+}
+
+/// C default argument promotions for the anonymous part of a prototype.
+pub(crate) fn promoted(ty: T) -> Option<T> {
+    Some(match ty {
+        T::None | T::VariadicList => return None,
+        T::SignedByte | T::UnsignedByte | T::SignedHalfword | T::UnsignedHalfword => T::SignedWord,
+        T::SinglePrecisionFp => T::DoublePrecisionFp,
+        _ => ty,
+    })
 }
 
 pub fn is_fp(ty: T) -> bool {
@@ -351,6 +369,10 @@ pub(crate) enum Passing {
     Registers(Vec<T>),
     Indirect,
     Stack,
+    // Preserve the alignment and indivisibility of a native register pair.
+    Pair128,
+    // Bytes of an Apple anonymous argument, rounded up to words at the call.
+    VariadicBytes(usize),
 }
 
 impl Passing {
@@ -362,7 +384,15 @@ impl Passing {
         if cfg!(target_arch = "x86_64") && matches!(place, Some(Place::Memory { .. })) {
             return Some(Self::Stack);
         }
-        Some(Self::from_class(agg.host_class().ok()?))
+        let class = agg.host_class().ok()?;
+        if cfg!(target_arch = "aarch64")
+            && place.is_some()
+            && agg.align == QUADWORD
+            && matches!(class, HostClass::Integer { .. })
+        {
+            return Some(Self::Pair128);
+        }
+        Some(Self::from_class(class))
     }
 
     pub(crate) fn from_class(class: HostClass) -> Self {
@@ -392,6 +422,8 @@ pub struct AggregateSignature {
     pub(crate) signature: Signature,
     pub(crate) args: Vec<(Place, Passing)>,
     pub(crate) result: Passing,
+    pub(crate) variadic_start: Option<usize>,
+    pub(crate) padding_registers: usize,
     pub(crate) guest_result: Option<GuestClass>,
 }
 
@@ -400,7 +432,16 @@ impl AggregateSignature {
         &self.shapes
     }
 
-    /// Return shape first. Unsupported conventions and layouts must use a slow import.
+    pub(crate) fn requires_apple(&self) -> bool {
+        self.variadic_start.is_some()
+            || self
+                .shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Struct(a) if a.align == QUADWORD))
+    }
+
+    /// Return shape first. Put `Scalar(VariadicList)` before a known anonymous tail.
+    /// Unsupported conventions and layouts must use a slow import.
     pub fn new(shapes: &[Shape]) -> Option<Self> {
         if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
             return None;
@@ -409,14 +450,38 @@ impl AggregateSignature {
         if cfg!(target_os = "windows") && shapes.iter().any(|s| matches!(s, Shape::Struct(_))) {
             return None;
         }
-        let (ret, params) = shapes.split_first()?;
         if shapes
             .iter()
             .any(|s| matches!(s, Shape::Struct(agg) if !agg.valid()))
         {
             return None;
         }
-        let layout = Layout::of(shapes);
+        let marker = shapes
+            .iter()
+            .position(|s| s.scalar() == Some(T::VariadicList));
+        let mut normalized;
+        let (prototype, variadic_start) = if let Some(marker) = marker {
+            // Cranelift cannot set the SysV x86-64 variadic vector count in AL.
+            if !cfg!(target_arch = "aarch64")
+                || cfg!(target_os = "windows")
+                || marker == 0
+                || marker + 1 == shapes.len()
+            {
+                return None;
+            }
+            normalized = shapes.to_vec();
+            normalized.remove(marker);
+            for shape in &mut normalized[marker..] {
+                if let Shape::Scalar(ty) = shape {
+                    *ty = promoted(*ty)?;
+                }
+            }
+            (normalized.as_slice(), Some(marker - 1))
+        } else {
+            (shapes, None)
+        };
+        let (ret, params) = prototype.split_first()?;
+        let layout = Layout::of(prototype);
         let mut signature = Signature::new(get_host_calling_conv());
         let result = Passing::of(ret, None)?;
         match &result {
@@ -430,13 +495,43 @@ impl AggregateSignature {
             Passing::Indirect => signature
                 .params
                 .push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn)),
-            Passing::Stack => return None,
+            Passing::Stack | Passing::Pair128 | Passing::VariadicBytes(_) => return None,
         }
         let mut args = Vec::with_capacity(params.len());
         let mut used = [0usize; 2];
-        for (shape, place) in params.iter().zip(layout.places) {
-            let passing = Passing::of(shape, Some(&place))?;
+        let apple = signature.call_conv == cranelift_codegen::isa::CallConv::AppleAarch64;
+        let mut padding_registers = 0;
+        for (index, (shape, place)) in params.iter().zip(layout.places).enumerate() {
+            let anonymous = apple && variadic_start.is_some_and(|start| index >= start);
+            if apple && variadic_start == Some(index) {
+                // Force the word-shaped tail onto the native stack.
+                padding_registers = AAPCS64_REGISTERS_PER_CLASS.saturating_sub(used[0]);
+                signature.params.extend(std::iter::repeat_n(
+                    AbiParam::new(types::I64),
+                    padding_registers,
+                ));
+            }
+            let mut passing = Passing::of(shape, Some(&place))?;
+            if anonymous {
+                passing = match passing {
+                    Passing::Scalar(ty) => Passing::VariadicBytes(width_of(ty)),
+                    Passing::Registers(ref regs) => {
+                        Passing::VariadicBytes(regs.len() * width_of(regs[0]))
+                    }
+                    other => other,
+                };
+            }
             match &passing {
+                Passing::Pair128 => {
+                    used[0] += 2;
+                    signature.params.push(AbiParam::new(types::I128));
+                }
+                Passing::VariadicBytes(bytes) => {
+                    signature.params.extend(std::iter::repeat_n(
+                        AbiParam::new(types::I64),
+                        bytes.div_ceil(EIGHTBYTE),
+                    ));
+                }
                 Passing::Scalar(ty) => {
                     used[usize::from(is_fp(*ty))] += 1;
                     signature.params.push(super::extended_param(*ty)?);
@@ -452,11 +547,9 @@ impl AggregateSignature {
                             let Shape::Struct(agg) = shape else {
                                 unreachable!()
                             };
-                            let packed = signature.call_conv
-                                == cranelift_codegen::isa::CallConv::AppleAarch64;
                             let words =
                                 agg.size == regs.len() * EIGHTBYTE && agg.align == EIGHTBYTE;
-                            if *bank < limit || !(packed || words) {
+                            if *bank < limit || !(apple || words) {
                                 return None;
                             }
                         }
@@ -471,9 +564,13 @@ impl AggregateSignature {
                     signature.params.push(AbiParam::new(types::I64));
                 }
                 Passing::Stack => {
-                    let Place::Memory { size, .. } = place else {
+                    let Place::Memory { size, offset } = place else {
                         return None;
                     };
+                    if matches!(shape, Shape::Struct(agg) if !offset.is_multiple_of(agg.align as u64))
+                    {
+                        return None;
+                    }
                     signature.params.push(AbiParam::special(
                         types::I64,
                         ArgumentPurpose::StructArgument(size.next_multiple_of(EIGHTBYTE) as u32),
@@ -492,6 +589,8 @@ impl AggregateSignature {
         }
         Some(Self {
             shapes: shapes.to_vec(),
+            variadic_start,
+            padding_registers,
             signature,
             args,
             result,

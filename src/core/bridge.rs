@@ -246,7 +246,7 @@ impl BridgeImport {
 pub enum ImportKind {
     /// Always an `ImportedFunctionCall` VM exit.
     Slow,
-    /// Inline call using the import's [`CallAbi`](crate::core::abi::CallAbi); demoted to slow for variadics and unplaceable arguments.
+    /// Inline call using the import's [`CallAbi`](crate::core::abi::CallAbi); demoted to slow for unknown variadic tails and unplaceable arguments.
     Fast(crate::core::FastImport),
     Bridge(BridgeImport),
 }

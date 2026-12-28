@@ -758,6 +758,196 @@ mod aggregates {
         assert_eq!(out.v[0][0], 15.0f32.to_bits() as u64);
     }
 
+    #[repr(C, align(16))]
+    struct AlignedPair(u64, u64);
+
+    fn aligned_pair() -> Shape {
+        let mut pair = Aggregate::from_fields(&[U, U]);
+        pair.align = align_of::<AlignedPair>();
+        Shape::Struct(pair)
+    }
+
+    #[test]
+    fn apple_aapcs64_starts_an_aligned_pair_in_x1_and_returns_it_in_x0_x1() {
+        extern "C" fn add(n: u64, pair: AlignedPair) -> AlignedPair {
+            AlignedPair(pair.0 + n, pair.1 + n)
+        }
+        let mut call = import(
+            add as *const (),
+            &[aligned_pair(), Scalar(U), aligned_pair()],
+        );
+        call.abi = CallAbi::apple_aapcs64();
+        let mut ctx = Context::new();
+        ctx.x[..4].copy_from_slice(&[5, 11, 21, 31]);
+        let out = run(call, ctx, false);
+        assert_eq!(&out.x[..2], &[16, 26]);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn apple_aapcs64_aligns_a_spilled_pair_after_a_byte() {
+        extern "C" fn sum(
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            first: u8,
+            pair: AlignedPair,
+            last: u8,
+        ) -> u64 {
+            first as u64 + pair.0 + pair.1 + last as u64
+        }
+        let mut shapes = vec![Scalar(U); 9];
+        shapes.extend([
+            Scalar(T::UnsignedByte),
+            aligned_pair(),
+            Scalar(T::UnsignedByte),
+        ]);
+        let mut call = import(sum as *const (), &shapes);
+        call.abi = CallAbi::apple_aapcs64();
+        let stack = [3u64, 99, 11, 21, 7, 0];
+        let mut ctx = Context::new();
+        ctx.sp = stack.as_ptr() as u64;
+        let out = run(call, ctx, true);
+        assert_eq!(out.x[0], 42);
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(target_os = "windows")))]
+    #[test]
+    fn apple_aapcs64_forwards_promoted_stack_arguments_to_snprintf() {
+        use microlift::function_traits::DynamicSymbol;
+        let symbol = DynamicSymbol {
+            name: "snprintf",
+            value: libc::snprintf as *mut _,
+            arg_types: vec![
+                T::SignedWord,
+                T::Pointer,
+                U,
+                T::Pointer,
+                T::VariadicList,
+                T::SignedByte,
+                F,
+                U,
+            ],
+            is_ellipsis_function: true,
+            has_execution_side_effects: false,
+        };
+        let call = FastImport::new("test", symbol, CallAbi::apple_aapcs64());
+        let mut buf = [0u8; 32];
+        let stack = [0xaaaa_aaaa_ffff_fff9u64, 1.25f64.to_bits(), 42];
+        let mut ctx = Context::new();
+        ctx.x[0] = buf.as_mut_ptr() as u64;
+        ctx.x[1] = buf.len() as u64;
+        ctx.x[2] = c"%d %.2f %llu".as_ptr() as u64;
+        ctx.sp = stack.as_ptr() as u64;
+        let out = run(call, ctx, true);
+        assert_eq!(&buf[..11], b"-7 1.25 42\0");
+        assert_eq!(out.x[0], 10);
+    }
+
+    #[test]
+    fn apple_aapcs64_unknown_variadic_tail_stays_slow() {
+        use microlift::function_traits::{DynamicSymbol, trampoline_func};
+        let mut cfg = config(false);
+        cfg.register_fast_import(
+            CALLEE,
+            DynamicSymbol::new("printf", trampoline_func!(libc::printf, _, ...)),
+            CallAbi::apple_aapcs64(),
+        );
+        let mut runtime = guest(&cfg, &[BL, RET_X9], &[]);
+        assert_eq!(
+            unsafe { runtime.step() },
+            Step::Exit(ExitReason::ImportedFunctionCall)
+        );
+    }
+
+    #[test]
+    fn apple_aapcs64_rounds_up_the_fixed_stack_area_before_the_promoted_tail() {
+        use microlift::core::abi::ArgLocation::Stack;
+        let mut types = vec![U; 9];
+        types.extend([T::UnsignedByte, T::VariadicList, T::UnsignedHalfword, F]);
+        let placed = CallAbi::apple_aapcs64().place_args(&types).unwrap();
+        assert_eq!(
+            &placed[8..],
+            &[
+                (T::UnsignedByte, Stack(0)),
+                (T::SignedWord, Stack(8)),
+                (D, Stack(16))
+            ]
+        );
+        types.push(T::VariadicList);
+        assert!(CallAbi::apple_aapcs64().place_args(&types).is_none());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn apple_aapcs64_spills_the_whole_aligned_pair_when_only_x7_is_free() {
+        extern "C" fn sum(
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            pair: AlignedPair,
+            tail: u64,
+        ) -> u64 {
+            pair.0 + pair.1 + tail
+        }
+        let mut shapes = vec![Scalar(U); 8];
+        shapes.extend([aligned_pair(), Scalar(U)]);
+        let mut call = import(sum as *const (), &shapes);
+        call.abi = CallAbi::apple_aapcs64();
+        let stack = [11u64, 21, 10, 0];
+        let mut ctx = Context::new();
+        ctx.x[7] = 99;
+        ctx.sp = stack.as_ptr() as u64;
+        let out = run(call, ctx, true);
+        assert_eq!(out.x[0], 42);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn apple_aapcs64_aligns_an_anonymous_pair_between_stack_words() {
+        // Consume X0-X7 so the native probe observes the anonymous stack area directly.
+        extern "C" fn probe(
+            fixed: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            first: u64,
+            pair: AlignedPair,
+            last: u64,
+        ) -> u64 {
+            fixed + first + pair.0 + pair.1 + last
+        }
+        let shapes = [
+            Scalar(U),
+            Scalar(U),
+            Scalar(T::VariadicList),
+            Scalar(U),
+            aligned_pair(),
+            Scalar(U),
+        ];
+        let mut call = import(probe as *const (), &shapes);
+        call.abi = CallAbi::apple_aapcs64();
+        let stack = [3u64, 99, 11, 21, 5, 0];
+        let mut ctx = Context::new();
+        ctx.x[0] = 2;
+        ctx.sp = stack.as_ptr() as u64;
+        let out = run(call, ctx, false);
+        assert_eq!(out.x[0], 42);
+    }
+
     #[test]
     fn a_pinned_hfa_result_is_available_to_the_caller() {
         #[repr(C)]
@@ -798,6 +988,21 @@ mod aggregates {
         check_lowering(call);
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn apple_aapcs64_anonymous_aligned_pairs_lower_on_every_target() {
+        let shapes = [
+            Scalar(U),
+            Scalar(U),
+            Scalar(T::VariadicList),
+            Scalar(D),
+            aligned_pair(),
+        ];
+        let mut call = import(std::ptr::null(), &shapes);
+        call.abi = CallAbi::apple_aapcs64();
+        check_lowering(call);
+    }
+
     fn check_lowering(call: FastImport) {
         use microlift::backend::ArtifactBackend;
         use microlift::cranelift_codegen::isa::CallConv;
@@ -817,7 +1022,20 @@ mod aggregates {
             for sig in code.func.dfg.signatures.values_mut() {
                 sig.call_conv = cc;
             }
-            ArtifactBackend::compile_lifted_to_object(code, Some(triple), None, &[]).unwrap();
+            // The AArch64 host plan uses i128 for an indivisible aligned pair.
+            let flags = (triple.starts_with("x86_64")
+                && code.imports[0]
+                    .signature
+                    .params
+                    .iter()
+                    .any(|p| p.value_type.bits() == 128))
+            .then(|| {
+                use microlift::cranelift_codegen::settings::{self, Configurable};
+                let mut flags = settings::builder();
+                flags.enable("enable_llvm_abi_extensions").unwrap();
+                settings::Flags::new(flags)
+            });
+            ArtifactBackend::compile_lifted_to_object(code, Some(triple), flags, &[]).unwrap();
         }
     }
 
