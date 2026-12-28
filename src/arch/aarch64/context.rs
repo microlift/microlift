@@ -56,6 +56,19 @@ pub struct Aarch64RegisterContext {
     pub control: ControlHeader,
     pub v: [[u64; 2]; 32],
     pub tpidr_el0: u64,
+    /// Borrowed from the entering thread for the lifetime of the chain.
+    pub link_table: *mut crate::core::link::BlockLinkEntry,
+    pub link_hit: u64,
+    pub callret_base: *mut crate::core::callret::CallRetEntry,
+    pub callret_off: u64,
+    pub host_frame_depth: u32,
+    /// Initialize with ThreadLinks::resume_side_stack before side-stack dispatch.
+    pub side_stack: u64,
+    pub matched_returns: u64,
+    pub missed_returns: u64,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    pub host_fp_control: u64,
 }
 
 impl Default for Aarch64RegisterContext {
@@ -73,6 +86,17 @@ impl Default for Aarch64RegisterContext {
             control: ControlHeader::ZERO,
             v: [[0; 2]; 32],
             tpidr_el0: 0,
+            link_table: std::ptr::null_mut(),
+            link_hit: 0,
+            callret_base: std::ptr::null_mut(),
+            callret_off: 0,
+            host_frame_depth: 0,
+            side_stack: 0,
+            matched_returns: 0,
+            missed_returns: 0,
+            fpcr: 0,
+            fpsr: 0,
+            host_fp_control: 0,
         }
     }
 }
@@ -96,3 +120,32 @@ impl std::ops::DerefMut for Aarch64RegisterContext {
         &mut self.control
     }
 }
+
+use crate::core::fpenv::{BitMap, GuestFpEnvironment, fpcr, fpsr};
+
+const DEFAULT_NAN: u32 = 25;
+const ALT_HALF: u32 = 26;
+const FLUSH_HALF: u32 = 19;
+
+pub const FP_ENVIRONMENT: GuestFpEnvironment = GuestFpEnvironment {
+    guest_control_offset: std::mem::offset_of!(Aarch64RegisterContext, fpcr) as i32,
+    guest_status_offset: std::mem::offset_of!(Aarch64RegisterContext, fpsr) as i32,
+    host_control_offset: std::mem::offset_of!(Aarch64RegisterContext, host_fp_control) as i32,
+    control: BitMap(&[
+        (fpcr::RP, fpcr::RP),
+        (fpcr::RM, fpcr::RM),
+        (fpcr::FZ, fpcr::FZ),
+        (DEFAULT_NAN, DEFAULT_NAN),
+        (ALT_HALF, ALT_HALF),
+        (FLUSH_HALF, FLUSH_HALF),
+    ]),
+    status: BitMap(&[
+        (fpsr::IOC, fpsr::IOC),
+        (fpsr::DZC, fpsr::DZC),
+        (fpsr::OFC, fpsr::OFC),
+        (fpsr::UFC, fpsr::UFC),
+        (fpsr::IXC, fpsr::IXC),
+        (fpsr::IDC, fpsr::IDC),
+    ]),
+    always: 0,
+};

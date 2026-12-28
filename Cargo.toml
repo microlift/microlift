@@ -344,3 +344,15 @@ required-features = ["testkit"]
 [[test]]
 name = "obj_tests"
 required-features = ["cross-targets"]
+
+[[test]]
+name = "aarch64_link_tests"
+required-features = ["testkit"]
+
+[[test]]
+name = "aarch64_simd_tests"
+required-features = ["testkit"]
+
+[[example]]
+name = "aarch64_links"
+required-features = ["testkit"]

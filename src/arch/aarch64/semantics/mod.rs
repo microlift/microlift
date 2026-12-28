@@ -1,17 +1,18 @@
-//! aarch64 instruction semantics, as inherent methods on `Lifter64` reached via `GuestArch::lift_instruction`.
-//!
-//! Subset: moves, integer ALU/logic, multiply/divide, shifts, CLZ/RBIT/REV, CSEL family,
-//! ADR/ADRP, LDR/STR/LDP/STP, branches, RET, NOP, SVC.
+//! A64 dispatch, integer arithmetic and condition codes.
+
+mod atomics;
+mod control;
+mod imports;
+mod memory;
+mod simd;
 
 use crate::MicroliftError;
-use crate::arch::aarch64::Aarch64;
-use crate::arch::aarch64::Lifter64;
 use crate::arch::aarch64::decode::A64Instr;
 use crate::arch::aarch64::regs::{FLAG_ORDER, Nzcv, ZR};
 use crate::arch::aarch64::sync::SP_SLOT;
+use crate::arch::aarch64::{Lifter64, context::FP_ENVIRONMENT};
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
-use crate::core::{GuestArch, LinkableExit, RegionDispatch};
 use cranelift::prelude::*;
 use yaxpeax_arm::armv8::a64::{Opcode, Operand, ShiftStyle, SizeCode};
 
@@ -31,13 +32,11 @@ fn size_ty(sz: SizeCode) -> Type {
     }
 }
 
+const FPCR: u16 = 0x5a20;
+const FPSR: u16 = 0x5a21;
+
 impl<'a> Lifter64<'a> {
     pub fn handle_instruction(&mut self, instr: &A64Instr) -> crate::Result<()> {
-        let op0 = instr.inst.operands[0];
-        let op1 = instr.inst.operands[1];
-        let op2 = instr.inst.operands[2];
-        let op3 = instr.inst.operands[3];
-
         if let Some(taken) = crate::arch::aarch64::decode::zero_register_branch(instr) {
             return if taken {
                 self.handle_b(instr, TransferKind::ConditionalJump)
@@ -45,7 +44,23 @@ impl<'a> Lifter64<'a> {
                 Ok(())
             };
         }
-        let result = match instr.inst.opcode {
+        let result = self.lift_decoded(instr);
+        match result {
+            Err(MicroliftError::UnsupportedInstruction { .. })
+                if self.config.interpreter_fallback =>
+            {
+                self.interpret_unimplemented(instr)
+            }
+            other => other,
+        }
+    }
+
+    fn lift_decoded(&mut self, instr: &A64Instr) -> crate::Result<()> {
+        let [op0, op1, op2, op3] = instr.inst.operands;
+        if crate::arch::aarch64::decode::vector_mask(instr) != 0 {
+            return self.handle_simd(instr);
+        }
+        match instr.inst.opcode {
             Opcode::MOVZ => self.handle_movz(op0, op1),
             Opcode::MOVN => self.handle_movn(op0, op1),
             Opcode::MOVK => self.handle_movk(op0, op1),
@@ -109,25 +124,31 @@ impl<'a> Lifter64<'a> {
             Opcode::REV => self.handle_bit_unary(op0, op1, BitUnary::Rev),
             Opcode::ADRP => self.handle_adrp(instr, op0),
             Opcode::ADR => self.handle_adr(instr, op0),
-            Opcode::LDR | Opcode::LDUR => self.handle_ldr(instr.ip, op0, op1, None, false),
-            Opcode::LDRB | Opcode::LDURB => {
+            Opcode::LDR | Opcode::LDTR | Opcode::LDUR => {
+                self.handle_ldr(instr.ip, op0, op1, None, false)
+            }
+            Opcode::LDRB | Opcode::LDTRB | Opcode::LDURB => {
                 self.handle_ldr(instr.ip, op0, op1, Some(types::I8), false)
             }
-            Opcode::LDRH | Opcode::LDURH => {
+            Opcode::LDRH | Opcode::LDTRH | Opcode::LDURH => {
                 self.handle_ldr(instr.ip, op0, op1, Some(types::I16), false)
             }
-            Opcode::LDRSB | Opcode::LDURSB => {
+            Opcode::LDRSB | Opcode::LDTRSB | Opcode::LDURSB => {
                 self.handle_ldr(instr.ip, op0, op1, Some(types::I8), true)
             }
-            Opcode::LDRSH | Opcode::LDURSH => {
+            Opcode::LDRSH | Opcode::LDTRSH | Opcode::LDURSH => {
                 self.handle_ldr(instr.ip, op0, op1, Some(types::I16), true)
             }
-            Opcode::LDRSW | Opcode::LDURSW => {
+            Opcode::LDRSW | Opcode::LDTRSW | Opcode::LDURSW => {
                 self.handle_ldr(instr.ip, op0, op1, Some(types::I32), true)
             }
-            Opcode::STR | Opcode::STUR => self.handle_str(op0, op1, None),
-            Opcode::STRB | Opcode::STURB => self.handle_str(op0, op1, Some(types::I8)),
-            Opcode::STRH | Opcode::STURH => self.handle_str(op0, op1, Some(types::I16)),
+            Opcode::STR | Opcode::STTR | Opcode::STUR => self.handle_str(op0, op1, None),
+            Opcode::STRB | Opcode::STTRB | Opcode::STURB => {
+                self.handle_str(op0, op1, Some(types::I8))
+            }
+            Opcode::STRH | Opcode::STTRH | Opcode::STURH => {
+                self.handle_str(op0, op1, Some(types::I16))
+            }
             Opcode::STP | Opcode::STNP => self.handle_stp(op0, op1, op2),
             Opcode::LDP | Opcode::LDNP => self.handle_ldp(op0, op1, op2, false),
             Opcode::LDPSW => self.handle_ldp(op0, op1, op2, true),
@@ -164,6 +185,40 @@ impl<'a> Lifter64<'a> {
                 let carry = self.get_flag(Nzcv::C);
                 let inverted = self.builder.ins().bxor_imm_u(carry, 1);
                 self.set_flag(Nzcv::C, inverted);
+                Ok(())
+            }
+            Opcode::MRS if matches!(op1, Operand::SystemReg(FPCR | FPSR)) => {
+                let (rd, _, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("mrs", op0))?;
+                let offset = if op1 == Operand::SystemReg(FPSR) {
+                    self.publish_fp_status();
+                    FP_ENVIRONMENT.guest_status_offset
+                } else {
+                    FP_ENVIRONMENT.guest_control_offset
+                };
+                let ctx = self.builder.use_var(self.state.context_ptr);
+                let val = self.ctx_load(types::I32, ctx, offset);
+                self.write_reg_val(rd, false, types::I32, val);
+                Ok(())
+            }
+            Opcode::MSR if matches!(op0, Operand::SystemReg(FPCR | FPSR)) => {
+                let val = self.read_source(op1, types::I32)?;
+                let (offset, mask) = if op0 == Operand::SystemReg(FPCR) {
+                    self.publish_fp_status();
+                    (
+                        FP_ENVIRONMENT.guest_control_offset,
+                        FP_ENVIRONMENT.host_control(u32::MAX),
+                    )
+                } else {
+                    const QC: u64 = 1 << 27;
+                    (
+                        FP_ENVIRONMENT.guest_status_offset,
+                        u64::from(FP_ENVIRONMENT.guest_flags(u64::MAX)) | QC,
+                    )
+                };
+                let val = self.builder.ins().band_imm_u(val, mask as i64);
+                let ctx = self.builder.use_var(self.state.context_ptr);
+                self.ctx_store(val, ctx, offset);
+                self.reload_fp_environment();
                 Ok(())
             }
             Opcode::MRS if op1 == Operand::SystemReg(0x5a10) => {
@@ -237,21 +292,20 @@ impl<'a> Lifter64<'a> {
                 Ok(())
             }
             Opcode::SVC => self.handle_svc(op0),
-            // Prefetch is an advisory hint and has no register or memory result.
-            Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
-            // Without PAC enforcement sign/authenticate round-trips; modelled as no-ops.
-            Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
-            other => Err(MicroliftError::UnsupportedInstruction {
-                mnemonic: format!("{other:?}"),
-            }),
-        };
-        match result {
-            Err(MicroliftError::UnsupportedInstruction { .. })
-                if self.config.interpreter_fallback =>
-            {
-                self.interpret_unimplemented(instr)
+            Opcode::HINT if (op0, op1) == (Operand::ControlReg(0), Operand::Immediate(1)) => {
+                if self
+                    .config
+                    .specialization
+                    .allows(crate::core::specialize::Spec::SpinLoopHint)
+                {
+                    self.builder.ins().spin_hint();
+                }
+                Ok(())
             }
-            other => other,
+            Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
+            // FIXME (ACCURACY): Signing and authentication are not enforced.
+            Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
+            _ => self.handle_atomic(instr),
         }
     }
 
@@ -348,6 +402,9 @@ impl<'a> Lifter64<'a> {
         } else {
             self.builder.ins().ireduce(types::I8, val)
         };
+        self.state.compare = None;
+        self.state.flags_dirty = true;
+        self.record_flag_value(v8);
         self.builder.def_var(self.state.flags[&flag], v8);
         let idx = FLAG_ORDER
             .iter()
@@ -468,6 +525,7 @@ impl<'a> Lifter64<'a> {
             let wrapped_less = self.get_flag(Nzcv::C);
             let out = self.builder.ins().bor(wrapped_less, wrapped_equal);
             self.set_flag(Nzcv::C, out);
+            self.defer_add(result, a, b, false);
         }
         self.write_reg_val(rd, false, ty, result);
         Ok(())
@@ -487,14 +545,41 @@ impl<'a> Lifter64<'a> {
         let a = self.read_reg_val(n, n_sp, ty);
         let b = self.read_source(op2, ty)?;
 
-        let result = if is_sub {
+        let native = set_flags
+            && self.config.eliminate_dead_flags
+            && self
+                .config
+                .specialization
+                .allows(crate::core::specialize::Spec::IntegerOverflowFlags);
+        let result = if native {
+            let (result, c, v) = if is_sub {
+                let (result, borrow) = self.builder.ins().usub_overflow(a, b);
+                let (_, overflow) = self.builder.ins().ssub_overflow(a, b);
+                let c = self.builder.ins().bxor_imm_u(borrow, 1);
+                (result, c, overflow)
+            } else {
+                let (result, c) = self.builder.ins().uadd_overflow(a, b);
+                let (_, overflow) = self.builder.ins().sadd_overflow(a, b);
+                (result, c, overflow)
+            };
+            self.set_nz(result, ty);
+            self.set_flag(Nzcv::C, c);
+            self.set_flag(Nzcv::V, v);
+            result
+        } else if is_sub {
             self.builder.ins().isub(a, b)
         } else {
             self.builder.ins().iadd(a, b)
         };
 
         if set_flags {
-            self.set_nzcv(a, b, result, ty, is_sub);
+            if !native {
+                self.set_nzcv(a, b, result, ty, is_sub);
+            }
+            self.defer_add(result, a, b, is_sub);
+            if is_sub {
+                self.state.compare = Some((a, b));
+            }
         }
         // The destination may be XZR (CMP); the write is then discarded.
         self.write_reg_val(d, d_sp, ty, result);
@@ -901,295 +986,6 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
-    /// Resolves a memory operand to `(address, optional writeback)`; the writeback is the new base value to store after the access.
-    fn mem_address(&mut self, op: Operand) -> crate::Result<(Value, Option<(u16, Value)>)> {
-        match op {
-            Operand::RegPreIndex(base, imm, writeback) => {
-                let base_val = self.read_addr_base(base);
-                let addr = self.builder.ins().iadd_imm_s(base_val, imm as i64);
-                let wb = if writeback { Some((base, addr)) } else { None };
-                Ok((addr, wb))
-            }
-            Operand::RegPostIndex(base, imm) => {
-                let base_val = self.read_addr_base(base);
-                let new_base = self.builder.ins().iadd_imm_s(base_val, imm as i64);
-                // Access uses the original base.
-                Ok((base_val, Some((base, new_base))))
-            }
-            Operand::RegRegOffset(base, index, index_size, style, amount) => {
-                let base_val = self.read_addr_base(base);
-                let idx_val = self.read_reg_val(index, false, size_ty(index_size));
-                let extended = match style {
-                    ShiftStyle::UXTW => self.builder.ins().uextend(types::I64, idx_val),
-                    ShiftStyle::SXTW => self.builder.ins().sextend(types::I64, idx_val),
-                    ShiftStyle::LSL | ShiftStyle::SXTX => idx_val,
-                    _ => return Err(Self::bad_operand("memory", op)),
-                };
-                let scaled = self.builder.ins().ishl_imm_u(extended, amount as i64);
-                let addr = self.builder.ins().iadd(base_val, scaled);
-                Ok((addr, None))
-            }
-            _ => Err(Self::bad_operand("memory", op)),
-        }
-    }
-
-    /// Reads a memory base register; 31 is SP, never XZR.
-    fn read_addr_base(&mut self, num: u16) -> Value {
-        self.read_reg_val(num, true, types::I64)
-    }
-
-    fn apply_writeback(&mut self, wb: Option<(u16, Value)>) {
-        if let Some((base, val)) = wb {
-            self.write_reg_val(base, true, types::I64, val);
-        }
-    }
-
-    fn handle_ldr(
-        &mut self,
-        ip: u64,
-        op0: Operand,
-        op1: Operand,
-        mem_ty: Option<Type>,
-        signed: bool,
-    ) -> crate::Result<()> {
-        let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldr", op0))?;
-        let ty = size_ty(sz);
-        let (addr, wb) = match op1 {
-            Operand::PCOffset(offset) => (self.runtime_addr(ip.wrapping_add_signed(offset)), None),
-            _ => self.mem_address(op1)?,
-        };
-        let mem_ty = mem_ty.unwrap_or(ty);
-        let val = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
-        let val = if mem_ty == ty {
-            val
-        } else if signed {
-            self.builder.ins().sextend(ty, val)
-        } else {
-            self.builder.ins().uextend(ty, val)
-        };
-        self.write_reg_val(t, false, ty, val);
-        self.apply_writeback(wb);
-        Ok(())
-    }
-
-    fn handle_str(
-        &mut self,
-        op0: Operand,
-        op1: Operand,
-        mem_ty: Option<Type>,
-    ) -> crate::Result<()> {
-        let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("str", op0))?;
-        let ty = mem_ty.unwrap_or(size_ty(sz));
-        let val = self.read_reg_val(t, false, ty);
-        let (addr, wb) = self.mem_address(op1)?;
-        self.builder.ins().store(self.guest_flags, val, addr, 0);
-        self.apply_writeback(wb);
-        Ok(())
-    }
-
-    /// `STP Rt, Rt2, [addr]`: store a pair to consecutive slots; writeback applied once after both.
-    fn handle_stp(&mut self, op0: Operand, op1: Operand, op2: Operand) -> crate::Result<()> {
-        let (t1, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("stp", op0))?;
-        let (t2, _, _) = decode_reg(op1).ok_or_else(|| Self::bad_operand("stp", op1))?;
-        let ty = size_ty(sz);
-        let elem = ty.bytes() as i32;
-        let v1 = self.read_reg_val(t1, false, ty);
-        let v2 = self.read_reg_val(t2, false, ty);
-        let (addr, wb) = self.mem_address(op2)?;
-        self.builder.ins().store(self.guest_flags, v1, addr, 0);
-        self.builder.ins().store(self.guest_flags, v2, addr, elem);
-        self.apply_writeback(wb);
-        Ok(())
-    }
-
-    /// `LDP Rt, Rt2, [addr]`: load a pair from consecutive slots, original address; writeback applied once after. See [`Self::handle_stp`].
-    fn handle_ldp(
-        &mut self,
-        op0: Operand,
-        op1: Operand,
-        op2: Operand,
-        signed_words: bool,
-    ) -> crate::Result<()> {
-        let (t1, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("ldp", op0))?;
-        let (t2, _, _) = decode_reg(op1).ok_or_else(|| Self::bad_operand("ldp", op1))?;
-        let ty = size_ty(sz);
-        let mem_ty = if signed_words { types::I32 } else { ty };
-        let (addr, wb) = self.mem_address(op2)?;
-        let v1 = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
-        let v2 = self
-            .builder
-            .ins()
-            .load(mem_ty, self.guest_flags, addr, mem_ty.bytes() as i32);
-        let (v1, v2) = if signed_words {
-            (
-                self.builder.ins().sextend(ty, v1),
-                self.builder.ins().sextend(ty, v2),
-            )
-        } else {
-            (v1, v2)
-        };
-        self.write_reg_val(t1, false, ty, v1);
-        self.write_reg_val(t2, false, ty, v2);
-        self.apply_writeback(wb);
-        Ok(())
-    }
-
-    fn handle_b(&mut self, instr: &A64Instr, kind: TransferKind) -> crate::Result<()> {
-        let target = self.branch_target(instr)?;
-        let block = self.get_block_with_kind(target, kind);
-        self.builder.ins().jump(block, &[]);
-        self.block_terminated = true;
-        Ok(())
-    }
-
-    fn handle_bcc(&mut self, instr: &A64Instr, cond: u8) -> crate::Result<()> {
-        let target = self.branch_target(instr)?;
-        let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(self.current_ip);
-        let cc = self.eval_condition(cond);
-        self.builder.ins().brif(cc, taken, &[], next, &[]);
-        self.block_terminated = true;
-        Ok(())
-    }
-
-    /// `CBZ`/`CBNZ Rt, label`: branch if `Rt` is zero (`branch_if_zero`) or non-zero, at operand width.
-    fn handle_cb(
-        &mut self,
-        instr: &A64Instr,
-        op0: Operand,
-        branch_if_zero: bool,
-    ) -> crate::Result<()> {
-        let (t, sz, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("cbz", op0))?;
-        let ty = size_ty(sz);
-        let val = self.read_reg_val(t, false, ty);
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, val, 0);
-
-        let target = self.branch_target(instr)?;
-        let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(self.current_ip);
-        if branch_if_zero {
-            self.builder.ins().brif(is_zero, taken, &[], next, &[]);
-        } else {
-            self.builder.ins().brif(is_zero, next, &[], taken, &[]);
-        }
-        self.block_terminated = true;
-        Ok(())
-    }
-
-    /// `TBZ`/`TBNZ Rt, #bit, label`: branch on the selected bit of `Rt` (read at 64 bits).
-    fn handle_tb(
-        &mut self,
-        instr: &A64Instr,
-        op0: Operand,
-        op1: Operand,
-        branch_if_zero: bool,
-    ) -> crate::Result<()> {
-        let (t, _, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("tbz", op0))?;
-        let bit = match op1 {
-            Operand::Imm16(b) => b as i64,
-            Operand::Immediate(b) => b as i64,
-            _ => return Err(Self::bad_operand("tbz", op1)),
-        };
-        let val = self.read_reg_val(t, false, types::I64);
-        let masked = self.builder.ins().band_imm_u(val, 1i64 << bit);
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, masked, 0);
-
-        let target = self.branch_target(instr)?;
-        let taken = self.get_block_with_kind(target, TransferKind::ConditionalJump);
-        let next = self.get_block(self.current_ip);
-        if branch_if_zero {
-            self.builder.ins().brif(is_zero, taken, &[], next, &[]);
-        } else {
-            self.builder.ins().brif(is_zero, next, &[], taken, &[]);
-        }
-        self.block_terminated = true;
-        Ok(())
-    }
-
-    /// Direct guest call. X30 holds the rebased address after BL.
-    fn handle_bl(&mut self, instr: &A64Instr) -> crate::Result<()> {
-        if self.config.analysis_mode {
-            let target = self.branch_target(instr)?;
-            let fref = self.analysis_call_funcref(target);
-            self.builder.ins().call(fref, &[]);
-            self.block_terminated = false;
-            return Ok(());
-        }
-        let target = self.branch_target(instr)?;
-        // Host bridge and fast-import ABIs are implemented by the x86 frontend.
-        if self.is_import(target) {
-            return Err(MicroliftError::UnsupportedInstruction {
-                mnemonic: "bl-import".into(),
-            });
-        }
-        self.get_block(self.current_ip);
-        let ret = self.runtime_current_ip();
-        self.write_reg_val(30, false, types::I64, ret);
-        if self.in_region(target) {
-            return self.handle_b(instr, TransferKind::DirectCall);
-        }
-        let callee = self.runtime_addr(target);
-        self.sync_registers()?;
-        let exit = LinkableExit::transfer(callee, TransferKind::DirectCall);
-        self.emit_static_exit(target, &exit, crate::core::link::LinkSiteKind::StaticEdge);
-        self.block_terminated = true;
-        Ok(())
-    }
-
-    /// `BLR Rn`: sets X30 to the return address and exits with [`ExitReason::IndirectCall`].
-    fn handle_blr(&mut self, op0: Operand) -> crate::Result<()> {
-        if self.config.analysis_mode {
-            // No statically-known callee to record.
-            let target_reg = match op0 {
-                Operand::Register(_, n) => n,
-                _ => return Err(Self::bad_operand("blr", op0)),
-            };
-            let target = self.read_reg_val(target_reg, false, types::I64);
-            let sig = self.analysis_call_sig();
-            self.builder.ins().call_indirect(sig, target, &[]);
-            self.block_terminated = false;
-            return Ok(());
-        }
-        let target_reg = match op0 {
-            Operand::Register(_, n) => n,
-            _ => return Err(Self::bad_operand("blr", op0)),
-        };
-        let target = self.read_reg_val(target_reg, false, types::I64);
-
-        // `current_ip` already points at the return address.
-        let ret_addr = self.runtime_current_ip();
-        self.write_reg_val(30, false, types::I64, ret_addr);
-
-        self.get_block(self.current_ip);
-
-        let ctx_ptr = self.builder.use_var(self.state.context_ptr);
-        let va_offset = <Aarch64 as GuestArch>::imported_function_va_offset();
-        self.ctx_store(target, ctx_ptr, va_offset);
-
-        self.sync_to_context(None, ExitReason::IndirectCall)?;
-        self.emit_host_return();
-        self.block_terminated = true;
-        Ok(())
-    }
-
-    fn handle_ret(&mut self, op0: Operand) -> crate::Result<()> {
-        if self.config.analysis_mode {
-            // Inspection IR: a return terminates the function.
-            self.emit_host_return();
-            self.block_terminated = true;
-            return Ok(());
-        }
-
-        // The target is X30 or an explicit register.
-        let target_reg = match op0 {
-            Operand::Register(_, n) => n,
-            _ => 30,
-        };
-        let target = self.read_reg_val(target_reg, false, types::I64);
-        self.emit_region_dispatch(RegionDispatch::Return, target);
-        Ok(())
-    }
-
     /// `SVC`: calls the host syscall callback inline ([`crate::core::callback`]); resumes at `current_ip`.
     fn handle_svc(&mut self, op: Operand) -> crate::Result<()> {
         let Operand::Imm16(imm) = op else {
@@ -1231,6 +1027,24 @@ impl<'a> Lifter64<'a> {
 
     /// Evaluates an A64 condition code (0-15) to an I8 boolean.
     fn eval_condition(&mut self, cond: u8) -> Value {
+        if let Some((a, b)) = self.state.compare {
+            let cc = match cond {
+                0 => Some(IntCC::Equal),
+                1 => Some(IntCC::NotEqual),
+                2 => Some(IntCC::UnsignedGreaterThanOrEqual),
+                3 => Some(IntCC::UnsignedLessThan),
+                8 => Some(IntCC::UnsignedGreaterThan),
+                9 => Some(IntCC::UnsignedLessThanOrEqual),
+                10 => Some(IntCC::SignedGreaterThanOrEqual),
+                11 => Some(IntCC::SignedLessThan),
+                12 => Some(IntCC::SignedGreaterThan),
+                13 => Some(IntCC::SignedLessThanOrEqual),
+                _ => None,
+            };
+            if let Some(cc) = cc {
+                return self.builder.ins().icmp(cc, a, b);
+            }
+        }
         let n = self.get_flag(Nzcv::N);
         let z = self.get_flag(Nzcv::Z);
         let c = self.get_flag(Nzcv::C);

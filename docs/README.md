@@ -2,6 +2,7 @@
 
 | Document | Contents |
 | --- | --- |
+| [aarch64.md](aarch64.md) | AArch64 instruction coverage, guest calls, runtime integration and performance options. |
 | [architecture.md](architecture.md) | Lifting pipeline, the register context, exits, address modes, images, fault states, resumption. |
 | [optimization.md](optimization.md) | Dead flag elimination, register sync pruning, vectors, specialization, memory ordering, unsafe opt-ins, measuring. |
 | [floating-point.md](floating-point.md) | `MXCSR` on `FPCR`/`FPSR`, FEAT_AFP, where the environment is switched, signal handlers, cost, accuracy. |

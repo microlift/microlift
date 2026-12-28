@@ -1,6 +1,6 @@
 # Block linking
 
-By default every region exit returns to the host, which looks up the successor and re-enters. The block-linking family lets lifted code resolve its own successor instead. **All of it is off by default** and gated by `GuestArch::block_link_offsets` (AArch64 returns `None`, which makes everything here inert).
+By default every region exit returns to the host, which looks up the successor and re-enters. The block-linking family lets lifted code resolve its own successor instead. **All of it is off by default** and gated by `GuestArch::block_link_offsets`. Both x86-64 and [AArch64](aarch64.md) provide these offsets.
 
 ## Table probe: `block_link`
 

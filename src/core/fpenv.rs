@@ -203,8 +203,10 @@ impl BitMap {
 /// restore the `FPCR` that [`host_control_offset`](Self::host_control_offset) holds.
 #[derive(Debug, Clone, Copy)]
 pub struct GuestFpEnvironment {
-    /// Context offset of the guest's `u32` control and status register.
+    /// Context offset of the guest's `u32` control register.
     pub guest_control_offset: i32,
+    /// May coincide with the control register when the guest combines both.
+    pub guest_status_offset: i32,
     /// Context offset of a `u64` holding the host's `FPCR` while guest code runs.
     pub host_control_offset: i32,
     /// Guest control bits to `FPCR`.
@@ -259,6 +261,7 @@ pub(super) struct Entered {
 pub(super) struct FpSwitch {
     environment: GuestFpEnvironment,
     guest_control_flags: MemFlagsData,
+    guest_status_flags: MemFlagsData,
     host_control_flags: MemFlagsData,
     /// Reset the rounding and flush modes, and the status flags, for host code.
     reset_modes: bool,
@@ -276,6 +279,7 @@ impl FpSwitch {
         Self {
             environment,
             guest_control_flags: flags(environment.guest_control_offset),
+            guest_status_flags: flags(environment.guest_status_offset),
             host_control_flags: flags(environment.host_control_offset),
             reset_modes: !optimizations.allows(Optimization::UnsafeSkipMxcsrReset),
             reset_alternate: !optimizations.allows(Optimization::UnsafeSkipAfpReset),
@@ -342,11 +346,13 @@ impl FpSwitch {
     fn merge_flags(&self, b: &mut FunctionBuilder, ctx_ptr: Value, status: Value) {
         let raised = self.environment.status.emit(b, status);
         let raised = b.ins().ireduce(types::I32, raised);
-        let guest = self.load_guest(b, ctx_ptr);
+        let offset = self.environment.guest_status_offset;
+        let guest = b
+            .ins()
+            .load(types::I32, self.guest_status_flags, ctx_ptr, offset);
         let merged = b.ins().bor(guest, raised);
-        let offset = self.environment.guest_control_offset;
         b.ins()
-            .store(self.guest_control_flags, merged, ctx_ptr, offset);
+            .store(self.guest_status_flags, merged, ctx_ptr, offset);
     }
 
     /// Guest code starts running.

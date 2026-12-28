@@ -1,5 +1,4 @@
-//! Block-linking mechanisms (probe, cells, call-return ring, pinned dispatch) are inert on guests that do not override `block_link_offsets`.
-//! Lifts aarch64 with everything on vs off and compares IR byte for byte.
+//! Link mechanisms require a link table and an executable guest.
 
 use microlift::arch::aarch64::Aarch64;
 use microlift::arch::x86_64::X86_64;
@@ -16,7 +15,9 @@ const AARCH64_PROGRAM: &[u8] = &[0x40, 0x05, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6]
 
 /// All mechanisms turned on.
 fn everything_on() -> LifterConfig {
-    let abi = PinnedAbi::new().with(PinnedReg::gpr(0)).with(PinnedReg::gpr(1));
+    let abi = PinnedAbi::new()
+        .with(PinnedReg::gpr(0))
+        .with(PinnedReg::gpr(1));
     LifterConfig {
         block_link: Some(BlockLinkConfig::new(256).pinned(abi)),
         link_cells: true,
@@ -27,26 +28,25 @@ fn everything_on() -> LifterConfig {
 }
 
 #[test]
-fn a_guest_that_did_not_opt_in_emits_identical_ir_either_way() {
+fn aarch64_pinning_needs_a_link_table() {
+    let enabled = lift_to_code::<Aarch64>(AARCH64_PROGRAM, BASE, everything_on()).unwrap();
+    assert!(enabled.entry_thunk.is_some());
+    let config = LifterConfig {
+        block_link: None,
+        ..everything_on()
+    };
     let off = lift_to_code::<Aarch64>(AARCH64_PROGRAM, BASE, LifterConfig::default()).unwrap();
-    let on = lift_to_code::<Aarch64>(AARCH64_PROGRAM, BASE, everything_on()).unwrap();
-
+    let disabled = lift_to_code::<Aarch64>(AARCH64_PROGRAM, BASE, config).unwrap();
     assert_eq!(
-        on.func.display().to_string(),
-        off.func.display().to_string(),
-        "aarch64 supplies no block-link offsets, so all four mechanisms must be \
-         inert - not merely harmless"
+        disabled.func.display().to_string(),
+        off.func.display().to_string()
     );
-    assert!(on.link_sites.is_empty());
-    assert!(
-        on.entry_thunk.is_none(),
-        "and pinning is off too, since it is gated the same way"
-    );
+    assert!(disabled.link_sites.is_empty());
+    assert!(disabled.entry_thunk.is_none());
 }
 
 #[test]
-fn the_gate_is_the_guest_layout_and_not_the_config() {
-    // Control: the same config on an opted-in guest must change the IR.
+fn x86_64_also_opts_into_pinning() {
     let program: &[u8] = &[0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0xC3];
     let off = lift_to_code::<X86_64>(program, BASE, LifterConfig::default()).unwrap();
     let on = lift_to_code::<X86_64>(program, BASE, everything_on()).unwrap();
@@ -152,14 +152,22 @@ fn two_lifts_of_the_same_bytes_produce_the_same_ir_and_the_same_cells() {
     let first = lift_to_code::<X86_64>(&program, BASE, config()).unwrap();
     let want_ir = first.func.display().to_string();
     let want_cells: Vec<u64> = first.link_sites.iter().map(|s| s.target).collect();
-    assert_eq!(want_cells.len(), 8, "the fixture must exercise cell ordering");
+    assert_eq!(
+        want_cells.len(),
+        8,
+        "the fixture must exercise cell ordering"
+    );
 
     // Repeated: HashMap seeds differ per instance, so adjacent lifts can agree by luck.
     for i in 0..25 {
         let again = lift_to_code::<X86_64>(&program, BASE, config()).unwrap();
         assert_eq!(again.func.display().to_string(), want_ir, "lift {i}");
         assert_eq!(
-            again.link_sites.iter().map(|s| s.target).collect::<Vec<_>>(),
+            again
+                .link_sites
+                .iter()
+                .map(|s| s.target)
+                .collect::<Vec<_>>(),
             want_cells,
             "lift {i} permuted the cell array"
         );

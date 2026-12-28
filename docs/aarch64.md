@@ -1,0 +1,92 @@
+# AArch64 guest
+
+Use `lift_to_code::<Aarch64>` with little-endian A64 bytes and enter the translation with an
+`Aarch64RegisterContext`. The [leaf-call example](../examples/aarch64_links.rs) builds two
+regions and runs the same loop with host lookup, table probes and pinned links.
+
+The guest context has grown. Rebuild hosts that allocate it across an FFI boundary and
+regenerate cached translations when changing the context or link ABI. The existing X and V
+register offsets are unchanged. Keep the code cache and per-thread link storage alive while
+the context can enter linked code. All linked regions must agree on the guest, link ABI and
+floating-point environment.
+
+## Coverage
+
+The frontend targets user-mode code. The following are supported families, with individual
+encodings covered by the [integer](../tests/aarch64_decode_execution_tests.rs) and
+[SIMD](../tests/aarch64_simd_tests.rs) tests.
+
+| Area | Implemented operations |
+| --- | --- |
+| Integer and control | W/X arithmetic with carry, logical and bitfield operations, shifts, multiply and divide, conditional selects and compares, branches, calls, returns and SVC |
+| Memory | Integer and SIMD loads and stores, pairs, literals, indexing and writeback, LD1 through LD4 and ST1 through ST4 including lane forms, replicate loads |
+| Ordering | Acquire loads, release stores, DMB and DSB fences, scalar LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
+| Advanced SIMD | Moves, lane insertion and extraction, logical selects, integer arithmetic and comparison, widening and narrowing, multiply-accumulate, dot products, immediate shifts, reductions, permutes and reversals |
+| Floating point | Single and double arithmetic, square root, comparisons, conditional select, integer conversions, precision changes, native fused operations |
+| State | NZCV, TPIDR_EL0, FPCR and FPSR, register snapshots for fault recovery |
+
+Cranelift atomics use stronger sequentially consistent ordering on naturally aligned ordinary
+memory. Exclusive-monitor operations such as LDXR/STXR, pair CAS, device memory and full
+system barrier semantics are outside this implementation. There is no SVE or SME support,
+general FP16 arithmetic, complete saturating SIMD or pointer authentication enforcement.
+PACIASP and AUTIASP currently act as hints. For unsupported instructions, configure the
+interpreter callback and enable `interpreter_fallback` or handle the lift error.
+
+## Calls and linking
+
+* `BL` and `BLR` write the runtime return PC to X30 and leave SP alone. A
+  [BLR through X30](https://www.scs.stanford.edu/~zyedidia/arm64/blr.html) takes its target
+  from the original register. On an indirect miss the host gets that address in
+  `imported_function_va`, with PC ready to resume after the call.
+* Use `CallAbi::aapcs64()` for scalar fast imports following the
+  [base procedure call standard](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst).
+  Integer and FP arguments use independent X0-X7 and V0-V7 sequences, then eight-byte stack
+  slots. Use slow imports or bridges for aggregates, variadics and platform-specific layouts
+  such as Darwin's packed stack arguments. Bridge masks use GPR bit 31 for SP and
+  `segment_bases` for TPIDR_EL0.
+* Set `block_link` on the lift and use the same configuration with
+  `ThreadRuntime::with_context(Aarch64RegisterContext::new(), link, cache)`.
+  Set `exit_trampoline_address` to a reserved guest address and initialize the outer
+  return register to that address. A matching RET reports `Return`. Other external
+  returns can link or report `UnknownJump` with `TransferKind::Return`. With both
+  linking and the trampoline disabled, external returns retain the original `Return` exit.
+* The [block-linking options](block-linking.md) include link cells, direct entries,
+  return prediction, host call frames and the AArch64 host side stack. See the
+  [link tests](../tests/aarch64_link_tests.rs) for their configuration and miss behavior.
+  Zero is reserved for empty probe rows and return frames.
+
+## Register and FP options
+
+* Pin X0-X30 with `PinnedReg::gpr`, SP with `aarch64::pin::SP` and vectors with
+  `PinnedReg::vector`. The target register budget still applies. To carry deferred
+  arithmetic flags across links, include all three `aarch64::pin::LAZY_FLAGS` slots.
+  Host-visible flags are always decoded. The frontend also records flag definitions for
+  `eliminate_dead_flags` and fuses conditions derived from a preceding subtraction.
+* `use_vector_xmm` selects packed 128-bit V registers and enables vector pinning. Some
+  full-width operations use vector IR directly. With `Spec::PairwiseMultiplyAdd`, full-width
+  SDOT and UDOT widen the products and reduce in 32-bit lanes. Indexed native FP multiplies
+  broadcast the selected element. The split representation uses two 64-bit
+  halves per V register and supports targets without vector lowering. Lazy vector links
+  use V0-V15 in order on AArch64 PIC code. Keep host call frames disabled in that mode.
+* Default FP arithmetic assumes the host's default modes. FPCR and FPSR writes are stored,
+  but emulated arithmetic does not apply guest modes or accrue exceptions. On AArch64 hosts,
+  configure `FpEnvironment::Native { afp: false }` on both the lift and the backend as in
+  [floating-point.md](floating-point.md). This enables guest rounding, flush and default
+  NaN modes and sticky exception flags. Exception traps and alternate handling are unsupported.
+
+## Verification and references
+
+```sh
+cargo test --release --locked --features testkit,unicorn-oracle --test aarch64_basic_tests --test aarch64_decode_execution_tests --test aarch64_link_tests --test aarch64_simd_tests
+cargo run --release --locked --features testkit --example aarch64_links
+```
+
+The example checks the result and reports translation time separately from the median of
+nine warm samples of 100,000 calls. It measures a two-region loop, so use a representative
+application before choosing production defaults.
+
+See Arm's [instruction set guide](https://support.arm.com/documentation/102374/0104) and
+[A64 instruction reference](https://documentation-service.arm.com/static/68ffa09902789941c1920a53).
+Useful indexed pseudocode includes [structure loads](https://www.scs.stanford.edu/~zyedidia/arm64/ld1_advsimd_mult.html),
+[full-width shifts](https://www.scs.stanford.edu/~zyedidia/arm64/ushr_advsimd.html) and
+[FPProcessNaNs](https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html).

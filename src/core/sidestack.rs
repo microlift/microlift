@@ -234,6 +234,13 @@ impl<A: GuestArch> LiftEngine<'_, A> {
         let expected = self.builder.ins().load(types::I64, flags, pair, 0);
         let pad = self.builder.ins().load(types::I64, flags, pair, PAD_OFFSET);
         let matches = self.builder.ins().icmp(IntCC::Equal, expected, target);
+        // An invalid guest return address can itself be the empty sentinel.
+        let occupied = self.builder.ins().icmp_imm_u(
+            IntCC::NotEqual,
+            expected,
+            SideStackEntry::EMPTY.guest_pc as i64,
+        );
+        let matches = self.builder.ins().band(matches, occupied);
 
         let hit = self.builder.create_block();
         let miss = self.builder.create_block();

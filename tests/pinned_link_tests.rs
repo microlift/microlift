@@ -246,7 +246,6 @@ fn the_declared_abi_fits_the_host() {
 /// No `block_link_offsets` means no linking and no pinning.
 #[test]
 fn pinning_needs_somewhere_to_put_the_link_fields() {
-    // x86-64 has them; aarch64 exercises the negative via the trait default.
     assert!(<X86_64 as microlift::core::GuestArch>::block_link_offsets().is_some());
     let config = LifterConfig::default();
     assert!(

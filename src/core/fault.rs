@@ -29,8 +29,8 @@ pub struct Field {
     pub bytes: u8,
 }
 
-/// The most fields a state holds; the x86-64 register file has 55.
-pub const MAX_FIELDS: usize = 64;
+/// Enough for 32 integer registers, NZCV, TLS and 32 split vector registers.
+pub const MAX_FIELDS: usize = 32 + 4 + 1 + 2 * 32;
 
 /// How many operations a value may be computed through.
 const MAX_DEPTH: u32 = 8;

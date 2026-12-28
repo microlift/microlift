@@ -21,8 +21,8 @@ pub enum Step {
 
 /// One guest thread: owns the [`RegisterContext`] and [`LinkTable`], shares a [`CodeCache`].
 /// The table pointer is installed on construction (linking is live).
-pub struct ThreadRuntime {
-    pub ctx: RegisterContext,
+pub struct ThreadRuntime<C = RegisterContext> {
+    pub ctx: C,
     // Boxed so pointers `attach` put in the context survive moves.
     links: Box<ThreadLinks>,
     cache: Arc<RwLock<CodeCache>>,
@@ -31,8 +31,15 @@ pub struct ThreadRuntime {
 impl ThreadRuntime {
     /// `config` must equal the one every region reachable through this table was lifted under.
     pub fn new(config: BlockLinkConfig, cache: Arc<RwLock<CodeCache>>) -> Self {
+        Self::with_context(RegisterContext::default(), config, cache)
+    }
+}
+
+impl<C: super::LinkContext> ThreadRuntime<C> {
+    /// Start with the given guest's register file and an empty link table.
+    pub fn with_context(ctx: C, config: BlockLinkConfig, cache: Arc<RwLock<CodeCache>>) -> Self {
         let mut runtime = Self {
-            ctx: RegisterContext::default(),
+            ctx,
             links: Box::new(ThreadLinks::new(config, None)),
             cache,
         };
@@ -44,8 +51,8 @@ impl ThreadRuntime {
     /// Without it every `RET` falls through to the probe.
     pub fn with_call_return(mut self, config: CallRetConfig) -> Self {
         self.links.set_call_return(config);
-        self.ctx.callret_off = 0;
-        self.ctx.callret_base = self.links.callret_base_ptr();
+        self.ctx.set_callret_off(0);
+        self.ctx.set_callret_base(self.links.callret_base_ptr());
         self
     }
 
@@ -119,7 +126,7 @@ impl ThreadRuntime {
     /// Enters JIT code with `ctx`; every reachable translation must match this thread's context
     /// layout, guest architecture and lifter config.
     pub unsafe fn step(&mut self) -> Step {
-        let pc = self.ctx.rip;
+        let pc = self.ctx.pc();
         let Some(translation) = self.cache.read().unwrap().lookup(pc) else {
             return Step::NeedsTranslation(pc);
         };
@@ -153,7 +160,7 @@ impl ThreadRuntime {
     /// # Safety
     ///
     /// As [`step`](Self::step).
-    pub unsafe fn run_until(&mut self, stop: impl Fn(&RegisterContext, ExitReason) -> bool) -> Step {
+    pub unsafe fn run_until(&mut self, stop: impl Fn(&C, ExitReason) -> bool) -> Step {
         loop {
             // SAFETY: the caller's obligation.
             let step = unsafe { self.step() };

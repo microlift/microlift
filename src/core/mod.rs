@@ -6,6 +6,7 @@ pub mod aggregate;
 pub mod alias;
 pub mod align;
 pub mod bridge;
+pub(crate) mod bridge_emit;
 pub mod callback;
 pub mod callret;
 pub mod dce;
@@ -1212,7 +1213,7 @@ pub struct LifterConfig {
     pub analysis_mode: bool,
     /// Guest return address meaning "program done, back to host"; `None` if the host has none.
     ///
-    /// Costs a second exit block per out-of-region `RET`. x86-64 only.
+    /// Costs a second exit block per out-of-region `RET`.
     pub exit_trampoline_address: Option<u64>,
     /// Emit shared sequences (x87 softfloat kernels) once as helpers and `call` them.
     ///
@@ -2390,6 +2391,58 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         Ok(())
     }
 
+    /// Exit for a return leaving the region: `UnknownJump`/`Return`, or `Return` via the
+    /// [`exit_trampoline_address`](crate::core::LifterConfig::exit_trampoline_address) sentinel.
+    pub fn emit_return_exit(&mut self, target_ip: Value) -> crate::Result<()> {
+        let external_check_block = self
+            .builder
+            .current_block()
+            .expect("the dispatch's external arm");
+
+        // The trampoline compare is only emitted when the host declared a sentinel.
+        let unknown_block = if let Some(trampoline_addr) = self.config.exit_trampoline_address {
+            let trampoline = self
+                .builder
+                .ins()
+                .iconst(types::I64, trampoline_addr as i64);
+            let is_trampoline = self.builder.ins().icmp(IntCC::Equal, target_ip, trampoline);
+
+            let exit_block = self.builder.create_block();
+            let unknown_block = self.builder.create_block();
+
+            self.builder
+                .ins()
+                .brif(is_trampoline, exit_block, &[], unknown_block, &[]);
+
+            // Handle Return via Trampoline. Not linkable.
+            self.builder.switch_to_block(exit_block);
+            A::sync_to_context(self, Some(target_ip), ExitReason::Return)?;
+            self.emit_host_return();
+
+            unknown_block
+        } else {
+            external_check_block
+        };
+
+        // Handle Unknown Jump/Return. Linkable.
+        self.builder.switch_to_block(unknown_block);
+        A::sync_registers(self)?;
+        let exit = LinkableExit::transfer(target_ip, TransferKind::Return);
+        if self.returns_through_host_frames() {
+            // A caller may be waiting on the host stack; linking would strand its frame (see `LiftEngine::returns_through_host_frames`).
+            self.record_exit(&exit);
+            self.emit_host_return();
+        } else {
+            // After the trampoline test, so a `RET` to the sentinel stays unlinkable, and after the sync.
+            self.emit_side_stack_return(target_ip);
+            self.emit_callret_pop(&exit);
+            self.emit_exit(&exit);
+        }
+
+        self.block_terminated = true;
+        Ok(())
+    }
+
     /// `UnknownJump` exit for an indirect jump leaving the region.
     pub fn emit_indirect_jump_exit(&mut self, target: Value) -> crate::Result<()> {
         A::sync_registers(self)?;
@@ -3416,8 +3469,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     ///
     /// Terminates the block and leaves the builder in `slow`.
     ///
-    /// **The pointer only advances on a match**, so underflow is impossible: an unpushed
-    /// frame holds zero and no guest returns to zero.
+    /// The pointer advances only on a nonempty match. An unset link register can be zero.
     ///
     /// Inert when [`Self::call_return`] is `None`.
     pub fn emit_callret_pop(&mut self, exit: &LinkableExit) {
@@ -3432,7 +3484,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let base = self.ctx_load(types::I64, ctx_ptr, offsets.base);
-        self.builder.ins().brif(base, check, &[], slow, &[]);
+        // A zero PC would match an untouched frame and dereference a null cell.
+        let active = self.builder.ins().select(pc, base, pc);
+        self.builder.ins().brif(active, check, &[], slow, &[]);
 
         self.builder.switch_to_block(check);
         let off = self.ctx_load(types::I64, ctx_ptr, offsets.offset);
@@ -3591,8 +3645,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));
         let table = self.ctx_load(types::I64, ctx_ptr, offsets.table);
-        // No table published means it never links, and keeps the `notrap` row loads off null.
-        self.builder.ins().brif(table, probe, &[], out, &[]);
+        // A null table disables linking. A zero PC would match an empty row.
+        let active = self.builder.ins().select(pc, table, pc);
+        self.builder.ins().brif(active, probe, &[], out, &[]);
 
         self.builder.switch_to_block(probe);
         let slot = self.builder.ins().ushr_imm_u(pc, link.shift as i64);

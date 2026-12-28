@@ -1,0 +1,422 @@
+//! A64 calls across independently compiled regions.
+use microlift::arch::aarch64::{Aarch64, context::Aarch64RegisterContext as Context};
+use microlift::core::callret::CallRetConfig;
+use microlift::core::exit::{ExitReason, TransferKind};
+use microlift::core::hostframe::HostFrameConfig;
+use microlift::core::link::BlockLinkConfig;
+use microlift::core::pin::{PinnedAbi, PinnedReg};
+use microlift::core::split::SplitConfig;
+use microlift::core::{LifterConfig, lift_to_code};
+use microlift::runtime::{CodeCache, Step, ThreadRuntime, Translation};
+use microlift::testkit::EXIT_TRAMPOLINE;
+use std::sync::{Arc, RwLock};
+
+const CALLER: u64 = 0x1000;
+const CALLEE: u64 = 0x2000;
+const BL: u32 = 0x9400_0400;
+const BLR_LR: u32 = 0xd63f_03c0;
+const RET: u32 = 0xd65f_03c0;
+const RET_X9: u32 = 0xd65f_0120;
+const ADD_ONE: u32 = 0x9100_0400;
+
+fn config(pinned: bool) -> LifterConfig {
+    let mut link = BlockLinkConfig::new(4096).with_ways(4);
+    if pinned {
+        let abi = PinnedAbi::new()
+            .with_all([0, 9, 30, 31].map(PinnedReg::gpr))
+            .with(PinnedReg::vector(1));
+        link = link.pinned(abi);
+    }
+    LifterConfig {
+        block_link: Some(link),
+        use_vector_xmm: true,
+        strict_resume: true,
+        exit_trampoline_address: Some(EXIT_TRAMPOLINE),
+        eliminate_dead_flags: true,
+        ..Default::default()
+    }
+}
+
+fn guest(config: &LifterConfig, caller: &[u32], callee: &[u32]) -> ThreadRuntime<Context> {
+    let cache = Arc::new(RwLock::new(CodeCache::new()));
+    let mut runtime =
+        ThreadRuntime::with_context(Context::new(), config.block_link.unwrap(), cache.clone());
+    if let Some(ring) = config.call_return_stack {
+        runtime = runtime.with_call_return(ring);
+    }
+    if let Some(stack) = config.side_stack {
+        runtime = runtime.with_side_stack(stack);
+    }
+    for (at, words) in [(CALLER, caller), (CALLEE, callee)] {
+        if words.is_empty() {
+            continue;
+        }
+        let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        let code = lift_to_code::<Aarch64>(&bytes, at, config.clone()).unwrap();
+        let translation = if config
+            .block_link
+            .and_then(|l| l.pinned_abi())
+            .is_some_and(|abi| abi.lazy_vectors())
+        {
+            use microlift::backend::CraneliftBackend;
+            use microlift::cranelift_codegen::settings::{self, Configurable};
+            use microlift::runtime::jit::{JitCompiler, JitRegion};
+            let mut flags = settings::builder();
+            flags.set("is_pic", "true").unwrap();
+            let isa = CraneliftBackend::native_isa(settings::Flags::new(flags), &[]).unwrap();
+            let region = JitCompiler::new(isa).unwrap().compile(code).unwrap();
+            Translation::from_owned(
+                region.region,
+                at,
+                region.resume_points,
+                region.covered,
+                region.data_dependencies,
+                region.link_sites,
+                JitRegion::owner(),
+            )
+        } else if config.side_stack.is_some() || config.fp_environment.is_native() {
+            use microlift::backend::CraneliftBackend;
+            use microlift::cranelift_codegen::settings::{self, Configurable};
+            let mut flags = settings::builder();
+            config.fp_environment.configure(&mut flags);
+            if config.side_stack.is_some() {
+                flags.set("enable_pinned_reg", "true").unwrap();
+            }
+            let backend = CraneliftBackend::with_flags(settings::Flags::new(flags), &[]).unwrap();
+            Translation::compile_with(code, at, backend).unwrap()
+        } else {
+            Translation::compile(code, at).unwrap()
+        };
+        let translation = cache.write().unwrap().insert(translation);
+        runtime.publish(&translation);
+    }
+    runtime.ctx.pc = CALLER;
+    runtime.ctx.x[9] = EXIT_TRAMPOLINE;
+    runtime.ctx.x[30] = CALLEE;
+    runtime
+}
+
+fn round_trip(config: &LifterConfig, call: u32) -> Context {
+    let mut runtime = guest(config, &[call, ADD_ONE, RET_X9], &[ADD_ONE, RET]);
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    let ctx = runtime.ctx;
+    assert_eq!(
+        (ctx.pc, ctx.x[0], ctx.x[30]),
+        (EXIT_TRAMPOLINE, 2, CALLER + 4)
+    );
+    ctx
+}
+
+#[test]
+fn bl_and_blr_lr_return_through_table_probes() {
+    for pinned in [false, true] {
+        for call in [BL, BLR_LR] {
+            round_trip(&config(pinned), call);
+        }
+    }
+}
+
+#[test]
+fn a_missed_blr_lr_preserves_the_original_target_and_publishes_the_resume_pc() {
+    let mut runtime = guest(&config(true), &[BLR_LR, RET_X9], &[]);
+    assert_eq!(
+        unsafe { runtime.step() },
+        Step::Exit(ExitReason::IndirectCall)
+    );
+    let ctx = runtime.ctx;
+    assert_eq!(
+        (ctx.imported_function_va, ctx.pc, ctx.x[30]),
+        (CALLEE, CALLER + 4, CALLER + 4)
+    );
+}
+
+#[test]
+fn return_misses_distinguish_an_external_pc_from_the_exit_trampoline() {
+    let mut runtime = guest(&config(false), &[RET], &[]);
+    assert_eq!(
+        unsafe { runtime.step() },
+        Step::Exit(ExitReason::UnknownJump)
+    );
+    assert_eq!(
+        (runtime.ctx.pc, runtime.ctx.exit_code),
+        (CALLEE, TransferKind::Return as u32)
+    );
+}
+
+#[test]
+fn direct_entries_and_return_cells_resume_after_bl() {
+    let config = LifterConfig {
+        link_cells: true,
+        call_return_stack: Some(CallRetConfig::new(8)),
+        direct_entries: Some(SplitConfig { max_shared: 16 }),
+        ..config(true)
+    };
+    assert_eq!(round_trip(&config, BL).callret_off, 0);
+}
+
+#[test]
+fn nested_host_frames_restore_the_callers_image_base() {
+    let config = LifterConfig {
+        link_cells: true,
+        host_call_frames: Some(HostFrameConfig::new(4)),
+        ..config(true)
+    };
+    let ctx = round_trip(&config, BL);
+    assert_eq!((ctx.host_frame_depth, ctx.image_base), (0, CALLER));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn side_stack_matches_the_link_register() {
+    use microlift::core::sidestack::SideStackConfig;
+    let config = LifterConfig {
+        link_cells: true,
+        side_stack: Some(SideStackConfig::new(8).counting_returns(true)),
+        ..config(true)
+    };
+    for call in [BL, BLR_LR] {
+        assert_eq!(round_trip(&config, call).matched_returns, 1);
+    }
+}
+
+#[test]
+fn a_callback_sees_pinned_sp_and_vectors_and_its_changes_cross_a_link() {
+    unsafe extern "C" fn syscall(ctx: *mut Context) {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = ctx.sp + ctx.v[1][1];
+        ctx.v[1] = [3, 4 << 32];
+        ctx.sp = 40;
+    }
+    // dup v1.4s,w0; svc #0; bl; ret x9
+    // add v1.4s,v1.4s,v1.4s; mov w2,v1.s[3]; ret
+    let mut runtime = guest(
+        &config(true),
+        &[0x4e04_0c01, 0xd400_0001, BL - 2, RET_X9],
+        &[0x4ea1_8421, 0x0e1c_3c22, RET],
+    );
+    runtime.ctx.callbacks.handle_syscall = syscall;
+    runtime.ctx.x[0] = 1;
+    runtime.ctx.sp = 32;
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    let ctx = runtime.ctx;
+    assert_eq!((ctx.x[0], ctx.x[2], ctx.sp), (0x1_0000_0021, 8, 40));
+    assert_eq!(ctx.v[1], [6, 8 << 32]);
+}
+
+#[test]
+fn aapcs64_fast_calls_use_independent_integer_and_fp_registers() {
+    use microlift::core::abi::CallAbi;
+    use microlift::function_traits::{DynamicSymbol, trampoline_func};
+    unsafe extern "C" fn combine(a: u64, b: f64, c: u64) -> f64 {
+        (a + c) as f64 + b
+    }
+    let mut config = config(true);
+    config.register_fast_import(
+        CALLEE,
+        DynamicSymbol::new("combine", trampoline_func!(combine, _, _, _)),
+        CallAbi::aapcs64(),
+    );
+    let mut runtime = guest(&config, &[BL, RET_X9], &[]);
+    runtime.ctx.x[0] = 2;
+    runtime.ctx.x[1] = 5;
+    runtime.ctx.v[0] = [0.25f64.to_bits(), u64::MAX];
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.v[0], [7.25f64.to_bits(), 0]);
+    assert_eq!(runtime.ctx.x[30], CALLER + 4);
+}
+
+#[test]
+fn slow_import_publishes_lr_and_resumes_at_the_next_instruction() {
+    let mut config = config(true);
+    config.register_slow_import(CALLEE);
+    let mut runtime = guest(&config, &[BL, ADD_ONE, RET_X9], &[]);
+    assert_eq!(
+        unsafe { runtime.step() },
+        Step::Exit(ExitReason::ImportedFunctionCall)
+    );
+    assert_eq!(
+        (
+            runtime.ctx.pc,
+            runtime.ctx.x[30],
+            runtime.ctx.imported_function_va
+        ),
+        (CALLER + 4, CALLER + 4, CALLEE)
+    );
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.x[0], 1);
+}
+
+#[test]
+fn a_bridge_can_read_lr_and_replace_pinned_state() {
+    use microlift::core::bridge::BridgeImport;
+    unsafe extern "C" fn bridge(ctx: *mut Context, callee: u64) -> u32 {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = callee + ctx.x[30];
+        ctx.v[1] = [3, 7];
+        0
+    }
+    let mut config = config(true);
+    config.register_bridge_import(
+        CALLEE,
+        BridgeImport::direct("a64_bridge", bridge as *const u8),
+    );
+    let mut runtime = guest(&config, &[BL, ADD_ONE, RET_X9], &[]);
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.x[0], CALLEE + CALLER + 5);
+    assert_eq!(runtime.ctx.v[1], [3, 7]);
+}
+
+#[test]
+fn lazy_arithmetic_flags_cross_a_link_and_are_decoded_on_host_return() {
+    use microlift::arch::aarch64::pin::LAZY_FLAGS;
+    let mut config = config(true);
+    let link = config.block_link.unwrap();
+    config.block_link = Some(
+        link.pinned(
+            PinnedAbi::new()
+                .with_all(LAZY_FLAGS)
+                .with(PinnedReg::gpr(0)),
+        ),
+    );
+    // subs w2,w0,w1 / adds x2,x0,x1 / sbcs x2,x0,x1; b CALLEE; mrs x3,nzcv; ret x9
+    for (word, lhs, rhs, expected) in [
+        (0x6b01_0002, 0x8000_0000, 1, 0b0011),
+        (0xab01_0002, u64::MAX, 1, 0b0110),
+        (0xfa01_0002, 0, u64::MAX, 0b0100),
+    ] {
+        let mut runtime = guest(&config, &[word, 0x1400_03ff], &[0xd53b_4203, RET_X9]);
+        runtime.ctx.x[0] = lhs;
+        runtime.ctx.x[1] = rhs;
+        assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+        let ctx = runtime.ctx;
+        assert_eq!(ctx.x[3], u64::from(expected as u8) << 28);
+        assert_eq!(ctx.n << 3 | ctx.z << 2 | ctx.c << 1 | ctx.vf, expected);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn lazy_vector_links_commit_the_low_bank_before_a_scalar_successor_reads_one_lane() {
+    let mut config = config(false);
+    let abi = PinnedAbi::new()
+        .with_all((0..16).map(PinnedReg::vector))
+        .with_lazy_vectors();
+    config.block_link = Some(config.block_link.unwrap().pinned(abi));
+    // add v0.2d,v1.2d,v2.2d; b CALLEE; umov x5,v0.d[1]; ret x9
+    let mut runtime = guest(&config, &[0x4ee2_8420, 0x1400_03ff], &[0x4e18_3c05, RET_X9]);
+    runtime.ctx.v[1] = [11, 22];
+    runtime.ctx.v[2] = [33, 44];
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.x[5], 66);
+    assert_eq!(runtime.ctx.v[0], [44, 66]);
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn fpcr_rounding_and_fpsr_sticky_flags_survive_a_pinned_link() {
+    use microlift::core::fpenv::{FpEnvironment, fpcr, fpsr};
+    let mut config = config(true);
+    config.fp_environment = FpEnvironment::Native { afp: false };
+    // msr fpcr,x0; b CALLEE; fadd d0,d1,d2; mrs x3,fpsr; mrs x4,fpcr; ret x9
+    let mut runtime = guest(
+        &config,
+        &[0xd51b_4400, 0x1400_03ff],
+        &[0x1e62_2820, 0xd53b_4423, 0xd53b_4404, RET_X9],
+    );
+    runtime.ctx.x[0] = 1 << fpcr::RP;
+    runtime.ctx.fpsr = 1 << fpsr::DZC;
+    runtime.ctx.v[1] = [1f64.to_bits(), 0];
+    runtime.ctx.v[2] = [(f64::EPSILON * 0.5).to_bits(), 0];
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.v[0], [1f64.to_bits() + 1, 0]);
+    assert_eq!(runtime.ctx.x[3], (1 << fpsr::DZC) | (1 << fpsr::IXC));
+    assert_eq!(runtime.ctx.x[4], 1 << fpcr::RP);
+    assert_eq!(runtime.ctx.fpsr as u64, runtime.ctx.x[3]);
+}
+
+#[test]
+fn zero_lr_misses_empty_link_rows_and_return_frames() {
+    for pinned in [false, true] {
+        let config = LifterConfig {
+            link_cells: true,
+            call_return_stack: Some(CallRetConfig::new(8)),
+            ..config(pinned)
+        };
+        let mut runtime = guest(&config, &[RET], &[]);
+        runtime.ctx.x[30] = 0;
+        assert_eq!(
+            unsafe { runtime.step() },
+            Step::Exit(ExitReason::UnknownJump)
+        );
+        assert_eq!((runtime.ctx.pc, runtime.ctx.callret_off), (0, 0));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn an_invalid_lr_cannot_return_through_an_empty_side_stack_pair() {
+    use microlift::core::sidestack::{SideStackConfig, SideStackEntry};
+    let config = LifterConfig {
+        link_cells: true,
+        side_stack: Some(SideStackConfig::new(8).counting_returns(true)),
+        ..config(true)
+    };
+    let mut runtime = guest(&config, &[RET], &[]);
+    runtime.ctx.x[30] = SideStackEntry::EMPTY.guest_pc;
+    assert_eq!(
+        unsafe { runtime.step() },
+        Step::Exit(ExitReason::UnknownJump)
+    );
+    assert_eq!(runtime.ctx.missed_returns, 1);
+}
+
+#[test]
+fn a_partial_flag_write_invalidates_the_fused_compare() {
+    let config = LifterConfig {
+        specialization: microlift::core::specialize::Specialization::host(),
+        ..config(true)
+    };
+    // cmp x0,x1; cset x4,lt; cfinv; cset x5,cs; ret x9
+    let mut runtime = guest(
+        &config,
+        &[0xeb01_001f, 0x9a9f_a7e4, 0xd500_401f, 0x9a9f_37e5, RET_X9],
+        &[],
+    );
+    runtime.ctx.x[0] = i64::MIN as u64;
+    runtime.ctx.x[1] = 1;
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!((runtime.ctx.x[4], runtime.ctx.x[5]), (1, 0));
+    assert_eq!((runtime.ctx.c, runtime.ctx.vf), (0, 1));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_vector_multiply_add_rounds_only_once() {
+    use microlift::core::fpenv::FpEnvironment;
+    let mut config = config(true);
+    config.fp_environment = FpEnvironment::Native { afp: false };
+    // fmla v0.2d,v1.2d,v2.2d; ret x9
+    let mut runtime = guest(&config, &[0x4e62_cc20, RET_X9], &[]);
+    runtime.ctx.v[0] = [(-1f64).to_bits(), 2f64.to_bits()];
+    runtime.ctx.v[1] = [(1.0 + f64::EPSILON).to_bits(), 3f64.to_bits()];
+    runtime.ctx.v[2] = [(1.0 - f64::EPSILON).to_bits(), 4f64.to_bits()];
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(
+        runtime.ctx.v[0],
+        [(-f64::EPSILON * f64::EPSILON).to_bits(), 14f64.to_bits()]
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn indexed_native_multiply_uses_the_selected_lane_for_every_product() {
+    use microlift::core::fpenv::FpEnvironment;
+    let mut config = config(true);
+    config.fp_environment = FpEnvironment::Native { afp: false };
+    // fmul v0.2d,v1.2d,v2.d[1]; ret x9
+    let mut runtime = guest(&config, &[0x4fc2_9820, RET_X9], &[]);
+    runtime.ctx.v[1] = [2f64.to_bits(), 3f64.to_bits()];
+    runtime.ctx.v[2] = [f64::NAN.to_bits(), 4f64.to_bits()];
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+    assert_eq!(runtime.ctx.v[0], [8f64.to_bits(), 12f64.to_bits()]);
+}

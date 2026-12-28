@@ -2,6 +2,8 @@
 
 The `runtime` feature provides the host half of block linking. It is deliberately not a dispatch loop; hosts keep their own and use these pieces.
 
+Both guest contexts implement `LinkContext`. Use `ThreadRuntime::new` for the default x86-64 context or `ThreadRuntime::with_context(ctx, link, cache)` for an explicit context. Only publish translations compiled for that guest and ABI.
+
 ## Pieces
 
 * **`CodeCache`** maps guest addresses to translations, with page-indexed invalidation and a reverse map from link cell to target.

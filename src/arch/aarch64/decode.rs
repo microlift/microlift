@@ -582,3 +582,22 @@ pub fn instr_next_ip(i: &A64Instr) -> u64 {
 pub fn is_invalid(i: &A64Instr) -> bool {
     !i.valid
 }
+
+/// Includes every register in a wrapping structure transfer.
+pub(super) fn vector_mask(i: &A64Instr) -> u32 {
+    use Operand::*;
+    let mut mask = 0;
+    for op in i.inst.operands {
+        match op {
+            SIMDRegister(_, r)
+            | SIMDRegisterElements(_, r, _)
+            | SIMDRegisterElementsLane(_, r, ..)
+            | SIMDRegisterElementsMultipleLane(_, r, ..) => mask |= 1 << r,
+            SIMDRegisterGroup(_, r, _, n) | SIMDRegisterGroupLane(r, _, n, _) => {
+                mask |= ((1u32 << n) - 1).rotate_left(r.into());
+            }
+            _ => {}
+        }
+    }
+    mask
+}

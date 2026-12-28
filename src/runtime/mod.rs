@@ -19,6 +19,6 @@ mod thread;
 pub use cache::{CacheStats, CodeCache, CodeOwner, Translation};
 pub use callret::CallRetStack;
 pub use sidestack::SideStack;
-pub use links::{Entered, ThreadLinks, enter, enter_with, follow_links, follow_links_with};
+pub use links::{Entered, LinkContext, ThreadLinks, enter, enter_with, follow_links, follow_links_with};
 pub use table::LinkTable;
 pub use thread::{Step, ThreadRuntime};

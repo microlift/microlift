@@ -1,5 +1,7 @@
 # Floating-point environment
 
+For an [AArch64 guest](aarch64.md#register-and-fp-options), use native mode with `afp: false` on an AArch64 host. The guest has separate FPCR and FPSR fields. The MXCSR mappings below apply to x86-64 guests.
+
 `LifterConfig::fp_environment` decides who provides `MXCSR`'s rounding mode, flush modes and exception flags for SSE.
 
 | `FpEnvironment` | Guest arithmetic | `MXCSR` |

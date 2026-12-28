@@ -40,18 +40,20 @@ pub enum ExitReason {
     UnknownJump = 3,
     /// The next instruction did not decode.
     InvalidInstruction = 5,
-    /// A `CALL` to a slow import. `imported_function_va` is the callee, PC the instruction after the `CALL`.
+    /// A `CALL` or `BL` to a slow import. `imported_function_va` is the callee, PC the resume point.
+    /// On AArch64, X30 also holds that resume point.
     ///
     /// **The stack pointer is unchanged**; the host calls the target natively and resumes at PC.
     ImportedFunctionCall = 6,
 
-    /// An indirect `CALL` to an unregistered address. `imported_function_va` is the callee, PC the resume point.
+    /// An indirect `CALL` or `BLR` to an unregistered address. `imported_function_va` is the callee, PC the resume point.
     ///
     /// **The stack pointer is unchanged.** For a native target call it and resume at PC; for
-    /// guest code push the return address before re-entering.
+    /// guest code on x86-64 push the return address before re-entering. On AArch64,
+    /// `BLR` has already written the resume point to X30.
     ///
     /// A linking region reports this only when nothing linked; a linked hit exits as
-    /// `UnknownJump` / [`TransferKind::IndirectCall`] with the push done.
+    /// `UnknownJump` / [`TransferKind::IndirectCall`] with the guest call committed.
     IndirectCall = 7,
 
     /// `UD2`; PC points *at* the instruction.
@@ -161,7 +163,8 @@ pub enum TransferKind {
     ConditionalJump = 3,
     /// A `RET` to outside the region (and not the exit trampoline).
     Return = 4,
-    /// Static `CALL`/`BL` out of region, not an import. The return address is pushed.
+    /// Static `CALL`/`BL` out of region, not an import. The return address is pushed on x86-64
+    /// or written to X30 on AArch64.
     DirectCall = 5,
     /// An instruction's bytes run past the region end ([`LifterConfig::region_tail_exit`]).
     ///
@@ -176,9 +179,9 @@ pub enum TransferKind {
     ///
     /// [`LifterConfig::strict_resume`]: crate::core::LifterConfig::strict_resume
     NoResumePoint = 7,
-    /// A linked indirect `CALL` that hit: the callee is known guest code.
+    /// A linked indirect `CALL` or `BLR` that hit: the callee is known guest code.
     ///
-    /// State as [`DirectCall`](Self::DirectCall): return address pushed, `imported_function_va`
+    /// State as [`DirectCall`](Self::DirectCall): return address committed, `imported_function_va`
     /// and PC are the callee, `link_hit` names the row. A miss exits as [`ExitReason::IndirectCall`].
     IndirectCall = 8,
     /// Entered after the host replaced this region ([`LifterConfig::supersedable`]).

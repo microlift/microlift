@@ -1,6 +1,4 @@
 //! aarch64 register file: SSA-variable mapping, NZCV flags, dirty tracking, context offsets.
-//!
-//! V registers are not yet SSA variables (semantics are integer-only).
 
 use crate::arch::aarch64::context::Aarch64RegisterContext;
 use crate::core::LifterConfig;
@@ -38,7 +36,20 @@ pub const FLAG_ORDER: [Nzcv; 4] = [Nzcv::N, Nzcv::Z, Nzcv::C, Nzcv::V];
 /// XZR/WZR index; reads yield 0, writes are discarded.
 pub const ZR: u16 = 31;
 
+pub const V_COUNT: usize = 32;
+pub const V_NAMES: [&str; V_COUNT] = [
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+    "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+    "v28", "v29", "v30", "v31",
+];
+
 pub struct Aarch64RegState {
+    /// Packed I64X2, or the low half when v_hi is present.
+    pub v: [Variable; V_COUNT],
+    pub v_hi: Option<[Variable; V_COUNT]>,
+    pub(crate) lazy_flags: Option<[Variable; 3]>,
+    pub(crate) flags_dirty: bool,
+    pub(crate) compare: Option<(Value, Value)>,
     /// X0-X30; XZR is not stored.
     pub gprs: HashMap<u16, Variable>,
     pub sp: Variable,
@@ -50,6 +61,10 @@ pub struct Aarch64RegState {
 
 impl Aarch64RegState {
     pub fn new(builder: &mut FunctionBuilder) -> Self {
+        Self::from_config(builder, &LifterConfig::default())
+    }
+
+    pub fn from_config(builder: &mut FunctionBuilder, config: &LifterConfig) -> Self {
         let mut gprs = HashMap::new();
         for i in 0u16..31 {
             gprs.insert(i, builder.declare_var(types::I64));
@@ -67,6 +82,20 @@ impl Aarch64RegState {
         let image_base = builder.declare_var(types::I64);
 
         Self {
+            v: std::array::from_fn(|_| {
+                builder.declare_var(if config.use_vector_xmm {
+                    types::I64X2
+                } else {
+                    types::I64
+                })
+            }),
+            v_hi: (!config.use_vector_xmm)
+                .then(|| std::array::from_fn(|_| builder.declare_var(types::I64))),
+            lazy_flags: crate::core::pinned_abi_for::<super::Aarch64>(config)
+                .filter(|abi| abi.contains(super::pin::LAZY_FLAGS[0]))
+                .map(|_| std::array::from_fn(|_| builder.declare_var(types::I64))),
+            flags_dirty: false,
+            compare: None,
             gprs,
             sp,
             flags,
@@ -76,8 +105,9 @@ impl Aarch64RegState {
         }
     }
 
-    pub fn from_config(builder: &mut FunctionBuilder, _config: &LifterConfig) -> Self {
-        Self::new(builder)
+    pub fn v_offset(reg: u16) -> i32 {
+        std::mem::offset_of!(Aarch64RegisterContext, v) as i32
+            + i32::from(reg) * size_of::<[u64; 2]>() as i32
     }
 
     pub fn get_gpr_offset(reg: u16) -> i32 {

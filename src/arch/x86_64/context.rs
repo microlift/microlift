@@ -83,6 +83,7 @@ const MXCSR_ALTERNATE: GuestFpEnvironment = GuestFpEnvironment {
 /// that rounds up to the smallest normal number.
 const MXCSR_BASELINE: GuestFpEnvironment = GuestFpEnvironment {
     guest_control_offset: std::mem::offset_of!(RegisterContext, mxcsr) as i32,
+    guest_status_offset: std::mem::offset_of!(RegisterContext, mxcsr) as i32,
     host_control_offset: std::mem::offset_of!(RegisterContext, host_fp_control) as i32,
     control: BitMap(&[
         (mxcsr::DAZ, fpcr::FZ),

@@ -9,7 +9,7 @@ Microlift's main user is [Rosemary](https://github.com/microlift/rosemary), a hi
 | Guest | State |
 | --- | --- |
 | x86-64 | Mature - Good baseline of what usermode programs utilize, SSE through SSE4.2, AES-NI, atomics, and 80-bit x87 FPU written as pure IR. |
-| AArch64 | Early - Only trivial programs will run, many instructions are still missing. |
+| AArch64 | Partial user-mode support including integer, Advanced SIMD, floating point, scalar LSE and block linking. See [coverage and limits](docs/aarch64.md). |
 
 Host code generation goes through Cranelift, so any Cranelift backend can be a target. The test suite compiles against x86-64, AArch64 and RISC-V64.
 

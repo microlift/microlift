@@ -122,58 +122,6 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// Exit for a return leaving the region: `UnknownJump`/`Return`, or `Return` via the
-    /// [`exit_trampoline_address`](crate::core::LifterConfig::exit_trampoline_address) sentinel.
-    pub fn emit_return_exit(&mut self, target_ip: Value) -> crate::Result<()> {
-        let external_check_block = self
-            .builder
-            .current_block()
-            .expect("the dispatch's external arm");
-
-        // The trampoline compare is only emitted when the host declared a sentinel.
-        let unknown_block = if let Some(trampoline_addr) = self.config.exit_trampoline_address {
-            let trampoline = self
-                .builder
-                .ins()
-                .iconst(types::I64, trampoline_addr as i64);
-            let is_trampoline = self.builder.ins().icmp(IntCC::Equal, target_ip, trampoline);
-
-            let exit_block = self.builder.create_block();
-            let unknown_block = self.builder.create_block();
-
-            self.builder
-                .ins()
-                .brif(is_trampoline, exit_block, &[], unknown_block, &[]);
-
-            // Handle Return via Trampoline. Not linkable.
-            self.builder.switch_to_block(exit_block);
-            self.sync_to_context(Some(target_ip), ExitReason::Return)?;
-            self.emit_host_return();
-
-            unknown_block
-        } else {
-            external_check_block
-        };
-
-        // Handle Unknown Jump/Return. Linkable.
-        self.builder.switch_to_block(unknown_block);
-        self.sync_registers()?;
-        let exit = LinkableExit::transfer(target_ip, TransferKind::Return);
-        if self.returns_through_host_frames() {
-            // A caller may be waiting on the host stack; linking would strand its frame (see `LiftEngine::returns_through_host_frames`).
-            self.record_exit(&exit);
-            self.emit_host_return();
-        } else {
-            // After the trampoline test, so a `RET` to the sentinel stays unlinkable, and after the sync.
-            self.emit_side_stack_return(target_ip);
-            self.emit_callret_pop(&exit);
-            self.emit_exit(&exit);
-        }
-
-        self.block_terminated = true;
-        Ok(())
-    }
-
     pub(super) fn handle_call(&mut self, instruction: &Instruction) -> crate::Result<()> {
         if self.config.analysis_mode {
             return self.handle_call_analysis(instruction);

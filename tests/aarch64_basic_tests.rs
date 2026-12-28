@@ -628,7 +628,7 @@ fn bic_and_with_inverted() {
 }
 
 #[test]
-fn interpreter_fallback_handles_unsupported_ldr_operand_form() {
+fn interpreter_fallback_handles_an_unsupported_exclusive_load() {
     unsafe extern "C" fn interpret(ctx: *mut Aarch64RegisterContext, count: u64) {
         let ctx = unsafe { &mut *ctx };
         ctx.x[0] = ctx.pc;
@@ -638,12 +638,12 @@ fn interpreter_fallback_handles_unsupported_ldr_operand_form() {
 
     let mut ctx = Aarch64RegisterContext::default();
     ctx.callbacks.interpreter_fallback = interpret;
-    let ldr_q0 = 0x3dc0_0000u32.to_le_bytes(); // ldr q0, [x0]
+    let ldxr = 0xc85f_7c00u32.to_le_bytes(); // ldxr x0, [x0]
     let config = LifterConfig {
         interpreter_fallback: true,
         ..LifterConfig::default()
     };
-    let ctx = run_with_config(&program(&[ldr_q0, RET]), ctx, config);
+    let ctx = run_with_config(&program(&[ldxr, RET]), ctx, config);
     assert_eq!((ctx.x[0], ctx.x[1]), (BASE, 1));
     assert_eq!(ctx.exit_reason, ExitReason::Return as u32);
 }
