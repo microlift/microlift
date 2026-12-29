@@ -260,6 +260,9 @@ impl Lifter64<'_> {
                 self.put_lanes(reg, ty, &values);
                 Ok(())
             }
+            (FRECPE | FRECPX | FRSQRTE | URECPE | URSQRTE | FRECPS | FRSQRTS | FMULX, ..) => {
+                self.reciprocal_op(op, Shape::decode(dst)?, a, b)
+            }
             (FCMP | FCMPE, ..) => self.float_compare(dst, a, op == FCMPE),
             (FCCMP | FCCMPE, ..) => self.float_conditional_compare(instr),
             (

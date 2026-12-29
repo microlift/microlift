@@ -254,6 +254,184 @@ float_cases! {
     narrowing_conversion: true, 0x0e61_6820, 0x4e61_6820;
 }
 
+fn singles(lanes: [u32; 4]) -> [u64; 2] {
+    let [a, b, c, d] = lanes.map(u64::from);
+    [a | b << 32, c | d << 32]
+}
+
+// Apple Clang -O3 -ffast-math -mrecip=all. Expected bits from AArch64 hardware.
+#[test]
+fn vector_division_refines_the_estimate_twice() {
+    let mut ctx = Context::new();
+    ctx.v[0] = singles([3.0, 7.0, 5.0, -11.0].map(f32::to_bits));
+    ctx.v[1] = singles([7.0, -11.0, 3.0, 13.0].map(f32::to_bits));
+    let words = [
+        0x4ea1_d822,
+        0x4e22_fc23,
+        0x6e23_dc42,
+        0x4e22_fc21,
+        0x6e20_dc40,
+        0x6e21_dc00,
+    ];
+    let expected = singles([0x3edb_6db7, 0xbf22_e8ba, 0x3fd5_5555, 0xbf58_9d89]);
+    for packed in [false, true] {
+        assert_eq!(run(&words, ctx, packed).v[0], expected);
+    }
+}
+
+#[test]
+fn scalar_double_reciprocal_refines_the_estimate_three_times() {
+    let mut ctx = Context::new();
+    ctx.v[0] = [7.0f64.to_bits(), u64::MAX];
+    let words = [
+        0x5ee1_d801,
+        0x5e61_fc02,
+        0x1e62_0821,
+        0x5e61_fc02,
+        0x1e62_0821,
+        0x5e61_fc00,
+        0x1e60_0820,
+    ];
+    for packed in [false, true] {
+        assert_eq!(run(&words, ctx, packed).v[0], [0x3fc2_4924_9249_2492, 0]);
+    }
+}
+
+#[test]
+fn vector_square_root_refines_and_preserves_signed_zero() {
+    let mut ctx = Context::new();
+    ctx.v[0] = singles([3.0, 7.0, 0.0, -0.0].map(f32::to_bits));
+    let words = [
+        0x6ea1_d801,
+        0x6e21_dc22,
+        0x4ea2_fc02,
+        0x6e22_dc21,
+        0x6e21_dc22,
+        0x4ea2_fc02,
+        0x6e21_dc01,
+        0x6e22_dc21,
+        0x4ea0_d802,
+        0x6ee2_1c20,
+    ];
+    let expected = singles([0x3fdd_b3d7, 0x4029_53fd, 0, 0x8000_0000]);
+    for packed in [false, true] {
+        assert_eq!(run(&words, ctx, packed).v[0], expected);
+    }
+}
+
+#[test]
+fn estimates_normalize_subnormal_inputs_and_shift_subnormal_outputs() {
+    let mut ctx = Context::new();
+    ctx.v[1] = singles([0x001f_ffff, 0x0020_0000, 0x7e80_0000, 0x7f00_0000]);
+    check_from(0x4ea1_d820, ctx); // frecpe v0.4s,v1.4s
+    let out = run(&[0x4ea1_d820], ctx, true);
+    assert_eq!(
+        out.v[0],
+        singles([0x7f80_0000, 0x7f7f_8000, 0x007f_c000, 0x003f_e000])
+    );
+    ctx.v[1] = [1, 2];
+    check_from(0x6ee1_d820, ctx); // frsqrte v0.2d,v1.2d
+    ctx.v[1] = [0x8000_0000_0000_0001, 0];
+    check_from(0x5ee1_f820, ctx); // frecpx d0,d1
+    assert_eq!(
+        run(&[0x5ee1_f820], ctx, true).v[0],
+        [0xffe0_0000_0000_0000, 0]
+    );
+}
+
+#[test]
+fn unsigned_estimates_saturate_below_their_respective_domains() {
+    let mut ctx = Context::new();
+    ctx.v[1] = singles([0x3fff_ffff, 0x4000_0000, 0x7fff_ffff, 0x8000_0000]);
+    for (word, expected) in [
+        (0x4ea1_c820, [u32::MAX, u32::MAX, u32::MAX, 0xff80_0000]),
+        (
+            0x6ea1_c820,
+            [u32::MAX, 0xff80_0000, 0xb500_0000, 0xb480_0000],
+        ),
+    ] {
+        check_from(word, ctx);
+        assert_eq!(run(&[word], ctx, true).v[0], singles(expected));
+    }
+}
+
+#[test]
+fn reciprocal_step_fuses_cancellation_and_negates_the_first_nan() {
+    let mut ctx = Context::new();
+    // (1 + 2^-23) * (2 - 2^-22) rounds to 2 before subtraction if unfused.
+    ctx.v[1] = singles([0x3f80_0001, 0x7fc0_0123, 0x7fc0_0123, 0xff80_0456]);
+    ctx.v[2] = singles([0x3fff_fffe, 0, 0x7f80_0456, 0xff80_0123]);
+    check_from(0x4e22_fc20, ctx);
+    let out = run(&[0x4e22_fc20], ctx, true);
+    assert_eq!(
+        out.v[0],
+        singles([0x2900_0000, 0xffc0_0123, 0x7fc0_0456, 0x7fc0_0456])
+    );
+}
+
+#[test]
+fn refinement_steps_and_extended_multiply_define_zero_times_infinity() {
+    let mut ctx = Context::new();
+    ctx.v[1] = singles([0, 0x8000_0000, 0xff80_0000, 0x7f80_0000]);
+    ctx.v[2] = singles([0x7f80_0000, 0x7f80_0000, 0x8000_0000, 0x8000_0000]);
+    for (word, result) in [
+        (0x4e22_fc20, [2.0; 4]),               // frecps
+        (0x4ea2_fc20, [1.5; 4]),               // frsqrts
+        (0x4e22_dc20, [2.0, -2.0, 2.0, -2.0]), // fmulx
+    ] {
+        check_from(word, ctx);
+        assert_eq!(
+            run(&[word], ctx, false).v[0],
+            singles(result.map(f32::to_bits))
+        );
+    }
+}
+
+#[test]
+fn reciprocal_square_root_step_avoids_intermediate_overflow_and_underflow() {
+    let mut ctx = Context::new();
+    ctx.v[1] = [2.0f64.to_bits(), 1];
+    ctx.v[2] = [f64::MAX.to_bits(); 2];
+    check_from(0x4ee2_fc20, ctx);
+    let out = run(&[0x4ee2_fc20], ctx, true); // frsqrts v0.2d,v1.2d,v2.2d
+    assert_eq!(out.v[0], [(-f64::MAX).to_bits(), 1.5f64.to_bits() - 2]);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn native_estimates_obey_rounding_flush_and_default_nan_and_merge_sticky_flags() {
+    use microlift::core::fpenv::{fpcr, fpsr};
+    let mut ctx = Context::new();
+    ctx.fpsr = QC;
+    ctx.v[1] = singles([1, 0x8000_0001, 0x7f7f_ffff, 0xff80_0123]);
+    let env = FpEnvironment::Native { afp: false };
+    let words = [0x4ea1_d820, 0xd53b_4420]; // frecpe v0.4s,v1.4s; mrs x0,fpsr
+    ctx.fpcr = 1 << fpcr::RM;
+    let out = run_in(&words, ctx, true, env);
+    assert_eq!(
+        out.v[0],
+        singles([0x7f7f_ffff, 0xff80_0000, 0x0020_0000, 0xffc0_0123])
+    );
+    assert_eq!(
+        out.fpsr,
+        QC | 1 << fpsr::OFC | 1 << fpsr::IXC | 1 << fpsr::IOC
+    );
+    assert_eq!(out.x[0], u64::from(out.fpsr));
+
+    const DN: u32 = 1 << 25;
+    ctx.fpcr = DN | 1 << fpcr::FZ;
+    let out = run_in(&words, ctx, false, env);
+    assert_eq!(
+        out.v[0],
+        singles([0x7f80_0000, 0xff80_0000, 0, 0x7fc0_0000])
+    );
+    assert_eq!(
+        out.fpsr,
+        QC | 1 << fpsr::IDC | 1 << fpsr::DZC | 1 << fpsr::UFC | 1 << fpsr::IOC
+    );
+    assert_eq!(out.x[0], u64::from(out.fpsr));
+}
+
 #[test]
 fn rounding_by_fpcr_follows_every_mode() {
     for mode in 0..4u32 {
@@ -303,6 +481,42 @@ fn acquire_and_release_with_an_offset_reach_the_right_bytes() {
 }
 
 simd_cases! {
+    frecpe_s: 0x5ea1_d820, // frecpe s0,s1
+    frecpe_d: 0x5ee1_d820, // frecpe d0,d1
+    frecpe_v2s: 0x0ea1_d820, // frecpe v0.2s,v1.2s
+    frecpe_v4s: 0x4ea1_d820, // frecpe v0.4s,v1.4s
+    frecpe_v2d: 0x4ee1_d820, // frecpe v0.2d,v1.2d
+    frsqrte_s: 0x7ea1_d820, // frsqrte s0,s1
+    frsqrte_d: 0x7ee1_d820, // frsqrte d0,d1
+    frsqrte_v2s: 0x2ea1_d820, // frsqrte v0.2s,v1.2s
+    frsqrte_v4s: 0x6ea1_d820, // frsqrte v0.4s,v1.4s
+    frsqrte_v2d: 0x6ee1_d820, // frsqrte v0.2d,v1.2d
+    frecpx_s: 0x5ea1_f820, // frecpx s0,s1
+    frecpx_d: 0x5ee1_f820, // frecpx d0,d1
+    urecpe_v2s: 0x0ea1_c820, // urecpe v0.2s,v1.2s
+    urecpe_v4s: 0x4ea1_c820, // urecpe v0.4s,v1.4s
+    ursqrte_v2s: 0x2ea1_c820, // ursqrte v0.2s,v1.2s
+    ursqrte_v4s: 0x6ea1_c820, // ursqrte v0.4s,v1.4s
+    frecps_s: 0x5e22_fc20, // frecps s0,s1,s2
+    frecps_d: 0x5e62_fc20, // frecps d0,d1,d2
+    frecps_v2s: 0x0e22_fc20, // frecps v0.2s,v1.2s,v2.2s
+    frecps_v4s: 0x4e22_fc20, // frecps v0.4s,v1.4s,v2.4s
+    frecps_v2d: 0x4e62_fc20, // frecps v0.2d,v1.2d,v2.2d
+    frsqrts_s: 0x5ea2_fc20, // frsqrts s0,s1,s2
+    frsqrts_d: 0x5ee2_fc20, // frsqrts d0,d1,d2
+    frsqrts_v2s: 0x0ea2_fc20, // frsqrts v0.2s,v1.2s,v2.2s
+    frsqrts_v4s: 0x4ea2_fc20, // frsqrts v0.4s,v1.4s,v2.4s
+    frsqrts_v2d: 0x4ee2_fc20, // frsqrts v0.2d,v1.2d,v2.2d
+    fmulx_s: 0x5e22_dc20, // fmulx s0,s1,s2
+    fmulx_d: 0x5e62_dc20, // fmulx d0,d1,d2
+    fmulx_v2s: 0x0e22_dc20, // fmulx v0.2s,v1.2s,v2.2s
+    fmulx_v4s: 0x4e22_dc20, // fmulx v0.4s,v1.4s,v2.4s
+    fmulx_v2d: 0x4e62_dc20, // fmulx v0.2d,v1.2d,v2.2d
+    fmulx_s_indexed: 0x7fa2_9820, // fmulx s0,s1,v2.s[3]
+    fmulx_d_indexed: 0x7fc2_9820, // fmulx d0,d1,v2.d[1]
+    fmulx_v2s_indexed: 0x2f82_9820, // fmulx v0.2s,v1.2s,v2.s[2]
+    fmulx_v4s_indexed: 0x6fa2_9820, // fmulx v0.4s,v1.4s,v2.s[3]
+    fmulx_v2d_indexed: 0x6fc2_9820, // fmulx v0.2d,v1.2d,v2.d[1]
     crypto_aese: 0x4e28_4820, // aese v0.16b,v1.16b
     crypto_aesd: 0x4e28_5820, // aesd v0.16b,v1.16b
     crypto_aesmc: 0x4e28_6820, // aesmc v0.16b,v1.16b

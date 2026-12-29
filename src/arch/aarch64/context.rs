@@ -133,7 +133,7 @@ impl std::ops::DerefMut for Aarch64RegisterContext {
 
 use crate::core::fpenv::{BitMap, GuestFpEnvironment, fpcr, fpsr};
 
-const DEFAULT_NAN: u32 = 25;
+pub(super) const DEFAULT_NAN: u32 = 25;
 const ALT_HALF: u32 = 26;
 const FLUSH_HALF: u32 = 19;
 

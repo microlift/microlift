@@ -1,5 +1,7 @@
 //! Scalar and packed single/double operations. Only evaluate active lanes.
 
+mod reciprocal;
+
 use super::*;
 use crate::arch::aarch64::context::FP_ENVIRONMENT;
 use crate::arch::aarch64::regs::Nzcv;

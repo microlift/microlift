@@ -23,7 +23,8 @@ encodings covered by the [integer](../tests/aarch64_decode_execution_tests.rs) a
 | Ordering | Acquire loads, release stores, LDAPUR and STLUR forms, scalar exclusives, CLREX, DMB and DSB fences, scalar and paired LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
 | Advanced SIMD | Moves, lane insertion and extraction, logical selects, integer arithmetic and comparison, widening and narrowing, multiply-accumulate, dot products, immediate and register shifts, reductions, permutes, reversals and TBL/TBX byte lookups |
 | Saturation | Signed, unsigned and mixed adds, subtracts, absolute value, negate, shifts, narrowing conversions, doubling multiplies and multiply-accumulates, including indexed and rounded forms |
-| Floating point | Single and double arithmetic, square root, min/max including the number forms, absolute difference, fused multiply-add, comparisons to flags and to masks, conditional select and compare, rounding to integral, integer and fixed-point conversions in every rounding direction, precision changes |
+| Floating point | Single and double arithmetic, extended multiply including indexed forms, square root, min/max including the number forms, absolute difference, fused multiply-add, comparisons to flags and to masks, conditional select and compare, rounding to integral, integer and fixed-point conversions in every rounding direction, precision changes |
+| Reciprocals | Scalar and vector single and double FRECPE, FRECPS, FRSQRTE and FRSQRTS, scalar FRECPX, unsigned word URECPE and URSQRTE |
 | Cryptography | AES, SHA-1, SHA-256, SHA-512, SHA-3, 64-bit PMULL, CRC32 and CRC32C |
 | Pointer authentication | Signing, authenticating, stripping and the combined branches, returns and loads, with every key disabled |
 | State | NZCV, TPIDR_EL0, TPIDRRO_EL0, FPCR and FPSR, register snapshots for fault recovery |
@@ -46,8 +47,8 @@ It cannot detect a same-value write or a change followed by restoration of the o
 value (ABA). Code that depends on detecting those writes requires a full global monitor.
 
 Paired exclusives, device memory and full system barrier semantics are outside this
-implementation. There is no SVE or SME support, FP16 arithmetic, reciprocal estimates,
-FMULX, FJCVTZS, SM3, SM4 or memory tagging, nor reads of the counter and ID registers.
+implementation. There is no SVE or SME support, FP16 arithmetic, FJCVTZS, SM3,
+SM4 or memory tagging, nor reads of the counter and ID registers.
 
 Pointer authentication behaves as it does where the kernel leaves the keys off: signing
 returns the pointer unchanged, authentication always succeeds, and the combined forms are
@@ -121,6 +122,10 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)
   saturate only the final result. Packed byte and halfword adds, subtracts and narrowing
   operations check saturation in vector IR. QC survives links and merges with native FP exceptions.
+* [Reciprocal estimates](https://www.scs.stanford.edu/~zyedidia/arm64/shared_pseudocode.html)
+  use Arm's eight-bit fraction tables. FRECPS and FRSQRTS round once per step, including
+  the halving in FRSQRTS. For zero times infinity they return 2 and 1.5 respectively,
+  while FMULX returns 2 with the sign of the product.
 * Default FP arithmetic assumes the host's default modes. FPCR and FPSR writes are stored,
   but emulated FP arithmetic does not apply guest modes or accrue exceptions. On AArch64 hosts,
   configure `FpEnvironment::Native { afp: false }` on both the lift and the backend as in
