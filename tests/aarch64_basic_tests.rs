@@ -1061,3 +1061,66 @@ mod exclusives {
         }
     }
 }
+
+fn run_words(words: &[u32], ctx: Aarch64RegisterContext) -> Aarch64RegisterContext {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    run(&bytes, ctx)
+}
+
+const RETURN: u32 = 0xd65f_03c0; // ret
+
+#[test]
+fn signing_and_authenticating_leave_a_pointer_alone() {
+    let mut ctx = Aarch64RegisterContext::new();
+    ctx.x[0] = 0x1_0000_4000;
+    ctx.x[1] = 0x1234;
+    ctx.x[30] = 0x5678;
+    // pacibsp; pacia x0,x1; autia x0,x1; pacdza x0; autdza x0; autibsp; ret
+    let words = [
+        0xd503_237f,
+        0xdac1_0020,
+        0xdac1_1020,
+        0xdac1_2be0,
+        0xdac1_3be0,
+        0xd503_23ff,
+        RETURN,
+    ];
+    let out = run_words(&words, ctx);
+    assert_eq!((out.x[0], out.x[30]), (ctx.x[0], ctx.x[30]));
+}
+
+#[test]
+fn stripping_restores_the_canonical_pointer_and_keeps_a_data_tag() {
+    let mut ctx = Aarch64RegisterContext::new();
+    ctx.x[0] = 0xab4c_0001_0000_4000;
+    ctx.x[1] = 0xab4c_0001_0000_4000;
+    ctx.x[2] = 0x00cd_ffff_0000_4000;
+    // xpaci x0; xpacd x1; xpaci x2; ret
+    let words = [0xdac1_43e0, 0xdac1_47e1, 0xdac1_43e2, RETURN];
+    let out = run_words(&words, ctx);
+    assert_eq!(out.x[0], 0x0000_0001_0000_4000);
+    assert_eq!(out.x[1], 0xab00_0001_0000_4000);
+    assert_eq!(out.x[2], 0xffff_ffff_0000_4000);
+}
+
+#[test]
+fn an_authenticated_load_writes_back_and_an_authenticated_return_leaves_through_lr() {
+    let data = [0u64, 77];
+    let mut ctx = Aarch64RegisterContext::new();
+    ctx.x[1] = data.as_ptr() as u64;
+    ctx.x[30] = 0x9000;
+    // ldraa x0,[x1,#8]!; retab
+    let out = run_words(&[0xf820_1c20, 0xd65f_0fff], ctx);
+    assert_eq!((out.x[0], out.x[1]), (77, ctx.x[1] + 8));
+    assert_eq!(out.pc, 0x9000);
+}
+
+#[test]
+fn the_read_only_thread_pointer_reads_from_the_context() {
+    let mut ctx = Aarch64RegisterContext::new();
+    ctx.tpidrro_el0 = 0x7000_1234;
+    ctx.tpidr_el0 = 9;
+    // mrs x0,tpidrro_el0; mrs x1,tpidr_el0; ret
+    let out = run_words(&[0xd53b_d060, 0xd53b_d041, RETURN], ctx);
+    assert_eq!((out.x[0], out.x[1]), (0x7000_1234, 9));
+}

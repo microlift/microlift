@@ -20,11 +20,13 @@ encodings covered by the [integer](../tests/aarch64_decode_execution_tests.rs) a
 | --- | --- |
 | Integer and control | W/X arithmetic with carry, logical and bitfield operations, shifts, multiply and divide, conditional selects and compares, branches, calls, returns and SVC |
 | Memory | Integer and SIMD loads and stores, pairs, literals, indexing and writeback, LD1 through LD4 and ST1 through ST4 including lane forms, replicate loads |
-| Ordering | Acquire loads, release stores, scalar exclusives, CLREX, DMB and DSB fences, scalar and paired LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
+| Ordering | Acquire loads, release stores, LDAPUR and STLUR forms, scalar exclusives, CLREX, DMB and DSB fences, scalar and paired LSE compare-and-swap, exchange, add, bit operations and signed or unsigned min/max |
 | Advanced SIMD | Moves, lane insertion and extraction, logical selects, integer arithmetic and comparison, widening and narrowing, multiply-accumulate, dot products, immediate and register shifts, reductions, permutes, reversals and TBL/TBX byte lookups |
 | Saturation | Signed, unsigned and mixed adds, subtracts, absolute value, negate, shifts, narrowing conversions, doubling multiplies and multiply-accumulates, including indexed and rounded forms |
-| Floating point | Single and double arithmetic, square root, comparisons, conditional select, integer conversions, precision changes, native fused operations |
-| State | NZCV, TPIDR_EL0, FPCR and FPSR, register snapshots for fault recovery |
+| Floating point | Single and double arithmetic, square root, min/max including the number forms, absolute difference, fused multiply-add, comparisons to flags and to masks, conditional select and compare, rounding to integral, integer and fixed-point conversions in every rounding direction, precision changes |
+| Cryptography | AES, SHA-1, SHA-256, SHA-512, SHA-3, 64-bit PMULL, CRC32 and CRC32C |
+| Pointer authentication | Signing, authenticating, stripping and the combined branches, returns and loads, with every key disabled |
+| State | NZCV, TPIDR_EL0, TPIDRRO_EL0, FPCR and FPSR, register snapshots for fault recovery |
 
 Cranelift atomics use stronger sequentially consistent ordering on naturally aligned ordinary
 memory. [CASP, CASPA, CASPL and CASPAL](https://www.scs.stanford.edu/~zyedidia/arm64/casp.html)
@@ -44,9 +46,13 @@ It cannot detect a same-value write or a change followed by restoration of the o
 value (ABA). Code that depends on detecting those writes requires a full global monitor.
 
 Paired exclusives, device memory and full system barrier semantics are outside this
-implementation. There is no SVE or SME support, general FP16
-arithmetic or pointer authentication enforcement.
-PACIASP and AUTIASP currently act as hints. For unsupported instructions, configure the
+implementation. There is no SVE or SME support, FP16 arithmetic, reciprocal estimates,
+FMULX, FJCVTZS, SM3, SM4 or memory tagging, nor reads of the counter and ID registers.
+
+Pointer authentication behaves as it does where the kernel leaves the keys off: signing
+returns the pointer unchanged, authentication always succeeds, and the combined forms are
+the plain branch, return or load. A guest and its host can so exchange unsigned pointers.
+For unsupported instructions, configure the
 interpreter callback and enable `interpreter_fallback` or handle the lift error.
 
 ## Calls and linking

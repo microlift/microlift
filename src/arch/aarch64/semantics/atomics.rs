@@ -49,12 +49,13 @@ impl Lifter64<'_> {
         };
         let reg_ty = size_ty(size);
         let ty = match op {
-            LDXRB | LDAXRB | STXRB | STLXRB | LDARB | LDAPRB | LDLARB | STLRB | STLLRB
-            | CASB(_) | SWPB(_) | LDADDB(_) | LDCLRB(_) | LDEORB(_) | LDSETB(_) | LDSMINB(_)
+            LDXRB | LDAXRB | STXRB | STLXRB | LDARB | LDAPRB | LDAPURB | LDAPURSB | LDLARB
+            | STLRB | STLURB | STLLRB | CASB(_) | SWPB(_) | LDADDB(_) | LDCLRB(_) | LDEORB(_) | LDSETB(_) | LDSMINB(_)
             | LDSMAXB(_) | LDUMINB(_) | LDUMAXB(_) => types::I8,
-            LDXRH | LDAXRH | STXRH | STLXRH | LDARH | LDAPRH | LDLARH | STLRH | STLLRH
-            | CASH(_) | SWPH(_) | LDADDH(_) | LDCLRH(_) | LDEORH(_) | LDSETH(_) | LDSMINH(_)
+            LDXRH | LDAXRH | STXRH | STLXRH | LDARH | LDAPRH | LDAPURH | LDAPURSH | LDLARH
+            | STLRH | STLURH | STLLRH | CASH(_) | SWPH(_) | LDADDH(_) | LDCLRH(_) | LDEORH(_) | LDSETH(_) | LDSMINH(_)
             | LDSMAXH(_) | LDUMINH(_) | LDUMAXH(_) => types::I16,
+            LDAPURSW => types::I32,
             // The first operand of STXR is always a W status register.
             STXR | STLXR => match second {
                 Operand::Register(size, _) => size_ty(size),
@@ -90,11 +91,19 @@ impl Lifter64<'_> {
                 self.write_reg_val(rs, false, types::I32, status);
                 return Ok(());
             }
-            LDAR | LDARB | LDARH | LDAPR | LDAPRB | LDAPRH | LDLAR | LDLARB | LDLARH => {
+            LDAPURSB | LDAPURSH | LDAPURSW => {
+                let (addr, _) = self.mem_address(second)?;
+                let val = self.builder.ins().atomic_load(ty, flags, addr);
+                let val = self.builder.ins().sextend(reg_ty, val);
+                self.write_reg_val(rs, false, reg_ty, val);
+                return Ok(());
+            }
+            LDAR | LDARB | LDARH | LDAPR | LDAPRB | LDAPRH | LDAPUR | LDAPURB | LDAPURH | LDLAR
+            | LDLARB | LDLARH => {
                 let (addr, _) = self.mem_address(second)?;
                 (rs, self.builder.ins().atomic_load(ty, flags, addr))
             }
-            STLR | STLRB | STLRH | STLLR | STLLRB | STLLRH => {
+            STLR | STLRB | STLRH | STLUR | STLURB | STLURH | STLLR | STLLRB | STLLRH => {
                 let (addr, _) = self.mem_address(second)?;
                 let val = self.read_reg_val(rs, false, ty);
                 self.builder.ins().atomic_store(flags, val, addr);

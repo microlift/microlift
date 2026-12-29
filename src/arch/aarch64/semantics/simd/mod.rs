@@ -1,5 +1,6 @@
 //! Advanced SIMD and scalar FP share V0..V31. Lane zero holds the least significant bits.
 
+mod crypto;
 mod float;
 mod integer;
 mod saturating;
@@ -260,11 +261,24 @@ impl Lifter64<'_> {
                 Ok(())
             }
             (FCMP | FCMPE, ..) => self.float_compare(dst, a, op == FCMPE),
+            (FCCMP | FCCMPE, ..) => self.float_conditional_compare(instr),
             (
                 FADD | FSUB | FMUL | FDIV | FSQRT | FNMUL | FMADD | FMSUB | FNMADD | FNMSUB | FMLA
-                | FMLS | SCVTF | UCVTF | FCVTZS | FCVTZU | FCVT,
+                | FMLS | FABD | FMAX | FMIN | FMAXNM | FMINNM | FADDP | FMAXP | FMINP | FMAXNMP
+                | FMINNMP | FMINMNP | FMAXV | FMINV | FMAXNMV | FMINNMV | FCMEQ | FCMGE | FCMGT
+                | FCMLE | FCMLT | FACGE | FACGT | FRINTN | FRINTP | FRINTM | FRINTZ | FRINTA
+                | FRINTI | FRINTX | SCVTF | UCVTF | FCVTNS | FCVTNU | FCVTPS | FCVTPU | FCVTMS
+                | FCVTMU | FCVTZS | FCVTZU | FCVTAS | FCVTAU | FCVT | FCVTL | FCVTL2 | FCVTN
+                | FCVTN2,
                 ..,
             ) => self.float_op(instr),
+            (
+                AESE | AESD | AESMC | AESIMC | SHA1C | SHA1P | SHA1M | SHA1H | SHA1SU0 | SHA1SU1
+                | SHA256H | SHA256H2 | SHA256SU0 | SHA256SU1 | SHA512H | SHA512H2 | SHA512SU0
+                | SHA512SU1 | EOR3 | BCAX | RAX1 | XAR,
+                ..,
+            )
+            | (PMULL | PMULL2, SIMDRegisterElements(_, _, Size::Q), _) => self.simd_crypto(instr),
             (FCSEL, ..) => {
                 let Shape { reg, ty, .. } = Shape::decode(dst)?;
                 let ConditionCode(cc) = c else {

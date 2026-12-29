@@ -5,13 +5,16 @@ mod atomics;
 mod control;
 mod imports;
 mod memory;
+mod pauth;
 mod simd;
 
+use crate::core::crypto::crc32::{Crc32Kernel, Polynomial};
 use crate::MicroliftError;
 use crate::arch::aarch64::decode::A64Instr;
 use crate::arch::aarch64::regs::{FLAG_ORDER, Nzcv, ZR};
 use crate::arch::aarch64::sync::SP_SLOT;
-use crate::arch::aarch64::{Lifter64, context::FP_ENVIRONMENT};
+use crate::arch::aarch64::context::{FP_ENVIRONMENT, TPIDRRO_OFFSET};
+use crate::arch::aarch64::Lifter64;
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
@@ -36,6 +39,8 @@ fn size_ty(sz: SizeCode) -> Type {
 const FPCR: u16 = 0x5a20;
 const FPSR: u16 = 0x5a21;
 const FPSR_QC: u32 = 1 << 27;
+const TPIDR_EL0: u16 = 0x5e82;
+const TPIDRRO_EL0: u16 = 0x5e83;
 
 impl<'a> Lifter64<'a> {
     pub fn handle_instruction(&mut self, instr: &A64Instr) -> crate::Result<()> {
@@ -244,17 +249,25 @@ impl<'a> Lifter64<'a> {
                 }
                 Ok(())
             }
-            Opcode::MRS if op1 == Operand::SystemReg(0x5e82) => {
+            Opcode::MRS if op1 == Operand::SystemReg(TPIDR_EL0) => {
                 let value = self.builder.use_var(self.state.tpidr_el0);
                 if let Operand::Register(SizeCode::X, rd) = op0 {
                     self.write_reg_val(rd, false, types::I64, value);
                 }
                 Ok(())
             }
-            Opcode::MSR if op0 == Operand::SystemReg(0x5e82) => {
+            Opcode::MSR if op0 == Operand::SystemReg(TPIDR_EL0) => {
                 let value = self.read_source(op1, types::I64)?;
                 self.builder.def_var(self.state.tpidr_el0, value);
                 self.mark_written(crate::arch::aarch64::sync::TPIDR_SLOT);
+                Ok(())
+            }
+            // Writable from EL1 only, so an MSR falls through and is refused.
+            Opcode::MRS if op1 == Operand::SystemReg(TPIDRRO_EL0) => {
+                let (rd, _, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("mrs", op0))?;
+                let ctx = self.builder.use_var(self.state.context_ptr);
+                let value = self.ctx_load(types::I64, ctx, TPIDRRO_OFFSET);
+                self.write_reg_val(rd, false, types::I64, value);
                 Ok(())
             }
             Opcode::RMIF => {
@@ -303,10 +316,20 @@ impl<'a> Lifter64<'a> {
                 }
                 Ok(())
             }
-            Opcode::HINT | Opcode::PRFM | Opcode::PRFUM => Ok(()),
-            // FIXME (ACCURACY): Signing and authentication are not enforced.
-            Opcode::PACIASP | Opcode::AUTIASP => Ok(()),
-            _ => self.handle_atomic(instr),
+            // Rewritten code reaches a lift by invalidation, never by a barrier.
+            Opcode::HINT | Opcode::PRFM | Opcode::PRFUM | Opcode::ISB => Ok(()),
+            Opcode::CRC32B
+            | Opcode::CRC32H
+            | Opcode::CRC32W
+            | Opcode::CRC32X
+            | Opcode::CRC32CB
+            | Opcode::CRC32CH
+            | Opcode::CRC32CW
+            | Opcode::CRC32CX => self.handle_crc32(op0, op1, op2, instr.inst.opcode),
+            _ => match self.handle_pauth(instr) {
+                Err(MicroliftError::UnsupportedInstruction { .. }) => self.handle_atomic(instr),
+                other => other,
+            },
         }
     }
 
@@ -661,15 +684,49 @@ impl<'a> Lifter64<'a> {
             self.builder.ins().iadd(a, b)
         };
         self.set_nzcv(a, b, result, ty, subtract);
+        self.select_flags(take, literal);
+        Ok(())
+    }
+
+    /// Keep the flags where `take`, and set them to the immediate `nzcv` elsewhere.
+    fn select_flags(&mut self, take: Value, nzcv: u32) {
         for (bit, flag) in (0..4).rev().zip(FLAG_ORDER) {
             let calculated = self.get_flag(flag);
             let fallback = self
                 .builder
                 .ins()
-                .iconst(types::I8, i64::from((literal >> bit) & 1));
+                .iconst(types::I8, i64::from((nzcv >> bit) & 1));
             let selected = self.builder.ins().select(take, calculated, fallback);
             self.set_flag(flag, selected);
         }
+    }
+
+    fn handle_crc32(
+        &mut self,
+        dst: Operand,
+        accumulator: Operand,
+        data: Operand,
+        op: Opcode,
+    ) -> crate::Result<()> {
+        let (rd, _, _) = decode_reg(dst).ok_or_else(|| Self::bad_operand("crc32", dst))?;
+        let kernel = Crc32Kernel {
+            polynomial: match op {
+                Opcode::CRC32B | Opcode::CRC32H | Opcode::CRC32W | Opcode::CRC32X => {
+                    Polynomial::Ieee
+                }
+                _ => Polynomial::Castagnoli,
+            },
+            bits: match op {
+                Opcode::CRC32B | Opcode::CRC32CB => 8,
+                Opcode::CRC32H | Opcode::CRC32CH => 16,
+                Opcode::CRC32W | Opcode::CRC32CW => 32,
+                _ => 64,
+            },
+        };
+        let crc = self.read_source(accumulator, types::I32)?;
+        let data = self.read_source(data, types::I64)?;
+        let result = self.crc32_kernel(kernel, crc, data);
+        self.write_reg_val(rd, false, types::I32, result);
         Ok(())
     }
 

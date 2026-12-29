@@ -12,7 +12,7 @@ binary lifter and analysis backend. Its main user is [Rosemary](https://github.c
 
 A lifted region is a Cranelift function taking one `*mut RegisterContext`. It runs guest code against that context and
 reports why it stopped through the `ControlHeader` the context embeds. x86-64 is the mature guest (`iced-x86`); the
-AArch64 guest is early (`yaxpeax-arm`) and only runs trivial programs.
+AArch64 guest is newer (`yaxpeax-arm`) and runs macOS command-line programs; `docs/aarch64.md` lists what it lacks.
 
 ## Build and test
 

@@ -243,6 +243,7 @@ impl GuestArch for Aarch64 {
             fields.push((Aarch64RegState::get_flag_offset(flag), name));
         }
         fields.push((Aarch64RegState::get_tpidr_offset(), "tpidr_el0"));
+        fields.push((context::TPIDRRO_OFFSET, "tpidrro_el0"));
         for (reg, &name) in regs::V_NAMES.iter().enumerate() {
             let offset = Aarch64RegState::v_offset(reg as u16);
             fields.push((offset, name));

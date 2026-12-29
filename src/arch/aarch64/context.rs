@@ -73,6 +73,8 @@ pub struct Aarch64RegisterContext {
     pub exclusive_value: u64,
     /// Reserved byte count. Set to zero to clear the local monitor.
     pub exclusive_size: u64,
+    /// Read-only to the guest; Darwin keeps a thread's data here.
+    pub tpidrro_el0: u64,
 }
 
 impl Default for Aarch64RegisterContext {
@@ -104,6 +106,7 @@ impl Default for Aarch64RegisterContext {
             exclusive_address: 0,
             exclusive_value: 0,
             exclusive_size: 0,
+            tpidrro_el0: 0,
         }
     }
 }
@@ -134,6 +137,8 @@ const DEFAULT_NAN: u32 = 25;
 const ALT_HALF: u32 = 26;
 const FLUSH_HALF: u32 = 19;
 
+pub(super) const TPIDRRO_OFFSET: i32 =
+    std::mem::offset_of!(Aarch64RegisterContext, tpidrro_el0) as i32;
 pub(super) const EXCLUSIVE_ADDRESS: i32 =
     std::mem::offset_of!(Aarch64RegisterContext, exclusive_address) as i32;
 pub(super) const EXCLUSIVE_VALUE: i32 =

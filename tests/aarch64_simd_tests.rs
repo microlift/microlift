@@ -1,6 +1,9 @@
 //! Compare split and packed register files, with an independent A64 oracle when enabled.
 use microlift::arch::aarch64::{Aarch64, context::Aarch64RegisterContext as Context};
+use microlift::backend::CraneliftBackend;
+use microlift::core::fpenv::FpEnvironment;
 use microlift::core::{LifterConfig, lift_to_code, specialize::Specialization};
+use microlift::cranelift_codegen::settings;
 use microlift::runtime::{Translation, enter};
 use microlift::testkit::EXIT_TRAMPOLINE;
 
@@ -8,11 +11,20 @@ const QC: u32 = 1 << 27;
 const BASE: u64 = 0x1000;
 const RET: u32 = 0xd65f_03c0;
 
-fn run(words: &[u32], mut ctx: Context, packed: bool) -> Context {
+fn run(words: &[u32], ctx: Context, packed: bool) -> Context {
+    run_in(words, ctx, packed, FpEnvironment::Emulated)
+}
+
+fn run_in(words: &[u32], mut ctx: Context, packed: bool, fp_environment: FpEnvironment) -> Context {
+    let mut flags = settings::builder();
+    fp_environment.configure(&mut flags);
+    let flags = settings::Flags::new(flags);
+    let isa = CraneliftBackend::native_isa(flags.clone(), &[]).unwrap();
     let config = LifterConfig {
+        fp_environment,
         use_vector_xmm: packed,
         eliminate_dead_flags: true,
-        specialization: Specialization::host(),
+        specialization: Specialization::for_isa(&*isa),
         ..Default::default()
     };
     let bytes: Vec<_> = words
@@ -22,7 +34,8 @@ fn run(words: &[u32], mut ctx: Context, packed: bool) -> Context {
         .flat_map(u32::to_le_bytes)
         .collect();
     let code = lift_to_code::<Aarch64>(&bytes, BASE, config).unwrap();
-    let translation = Translation::compile(code, BASE).unwrap();
+    let backend = CraneliftBackend::with_flags(flags, &[]).unwrap();
+    let translation = Translation::compile_with(code, BASE, backend).unwrap();
     ctx.pc = BASE;
     ctx.x[30] = EXIT_TRAMPOLINE;
     unsafe { enter(&translation, &mut ctx) };
@@ -35,11 +48,26 @@ fn check(word: u32) {
     input.v[0] = [0x1234_5678_9abc_def0, 0x8765_4321_fedc_ba98];
     input.v[1] = [0x8000_ff00_0000_0000, 0xffff_7ffe_0135_cd02];
     input.v[2] = [0x7fff_0033_4412_3456, 0x80ff_1234_fe96_77f8];
+    check_from(word, input);
+}
+
+/// Compare everything `word` can write besides memory, from `input`.
+fn check_from(word: u32, input: Context) {
     let split = run(&[word], input, false);
     let packed = run(&[word], input, true);
-    assert_eq!(split.v, packed.v);
+    assert_eq!(split.v, packed.v, "{word:08x}");
+    assert_eq!(split.x, packed.x, "{word:08x}");
     assert_eq!(split.fpsr, packed.fpsr);
     assert_eq!(split.v[1..], input.v[1..]);
+    if cfg!(target_arch = "aarch64") {
+        let native = run_in(&[word], input, true, FpEnvironment::Native { afp: false });
+        assert_eq!(split.v, native.v, "{word:08x} on the host's FPCR");
+        assert_eq!(split.x, native.x, "{word:08x} on the host's FPCR");
+        assert_eq!(
+            (split.n, split.z, split.c, split.vf),
+            (native.n, native.z, native.c, native.vf)
+        );
+    }
     #[cfg(feature = "unicorn-oracle")]
     {
         use unicorn_engine::{Arch, Mode, Prot, RegisterARM64 as Reg, Unicorn};
@@ -52,14 +80,25 @@ fn check(word: u32) {
             uc.reg_write_long(reg, &v.map(u64::to_le_bytes).concat())
                 .unwrap();
         }
+        for (reg, x) in [Reg::X0, Reg::X1, Reg::X2].into_iter().zip(input.x) {
+            uc.reg_write(reg, x).unwrap();
+        }
+        uc.reg_write(Reg::FPCR, u64::from(input.fpcr)).unwrap();
+        uc.reg_write(Reg::NZCV, 0).unwrap();
         uc.emu_start(BASE, BASE + 4, 0, 1).unwrap();
+        assert_eq!(split.x[0], uc.reg_read(Reg::X0).unwrap(), "{word:08x} x0");
+        let flags = [split.n, split.z, split.c, split.vf];
+        let nzcv = uc.reg_read(Reg::NZCV).unwrap() >> 28;
+        let want = [3, 2, 1, 0].map(|bit| (nzcv >> bit & 1) as u8);
+        assert_eq!(flags, want, "{word:08x} {:x?} nzcv", &input.v[..3]);
         let fpsr = uc.reg_read(Reg::FPSR).unwrap() as u32;
         assert_eq!(split.fpsr & QC, fpsr & QC, "{word:08x} QC");
         let want = uc.reg_read_long(Reg::Q0).unwrap();
         assert_eq!(
             split.v[0].map(u64::to_le_bytes).concat(),
             want.to_vec(),
-            "{word:08x}"
+            "{word:08x} {:x?}",
+            &input.v[..3]
         );
     }
 }
@@ -73,7 +112,221 @@ macro_rules! simd_cases {
     )* };
 }
 
+/// Values around which rounding, comparison and NaN selection change, quiet and
+/// signaling NaNs included.
+const DOUBLES: [u64; 22] = [
+    0,
+    0x8000_0000_0000_0000,
+    0x3ff0_0000_0000_0000, // 1
+    0x3fe0_0000_0000_0000, // 0.5
+    0xbfe0_0000_0000_0000,
+    0x3fdf_ffff_ffff_ffff, // The last value below 0.5.
+    0x3ff8_0000_0000_0000, // 1.5
+    0x4004_0000_0000_0000, // 2.5
+    0xc004_0000_0000_0000,
+    0xc00c_cccc_cccc_cccd, // -3.6
+    0x41df_ffff_ffe0_0000, // 2^31 - 0.5
+    0x4330_0000_0000_0001, // 2^52 + 1
+    0x43e0_0000_0000_0000, // 2^63
+    0xc3f0_0000_0000_0000, // -2^64
+    0x7fef_ffff_ffff_ffff, // The largest finite value.
+    0x0000_0000_0000_0123, // Denormal.
+    0x7ff0_0000_0000_0000,
+    0xfff0_0000_0000_0000,
+    0x7ff8_0000_0000_0123,
+    0xfff8_0000_0000_0456,
+    0x7ff0_0000_0000_0789, // Signaling.
+    0xfff0_0000_0000_0abc,
+];
+
+const SINGLES: [u32; 20] = [
+    0,
+    0x8000_0000,
+    0x3f80_0000, // 1
+    0x3f00_0000, // 0.5
+    0xbf00_0000,
+    0x3eff_ffff, // The last value below 0.5.
+    0x3fc0_0000, // 1.5
+    0xc020_0000, // -2.5
+    0xc066_6666, // -3.6
+    0x4b00_0001, // 2^23 + 1
+    0x4f00_0000, // 2^31
+    0xdf80_0000, // -2^64
+    0x7f7f_ffff, // The largest finite value.
+    0x0000_0123, // Denormal.
+    0x7f80_0000,
+    0xff80_0000,
+    0x7fc0_0123,
+    0xffc0_0456,
+    0x7f80_0789, // Signaling.
+    0xff80_0abc,
+];
+
+/// Run `word` over every pair of special values, in lanes of its width.
+fn check_floats(word: u32, double: bool) {
+    let count = if double { DOUBLES.len() } else { SINGLES.len() };
+    let register = |from: usize| {
+        if double {
+            [DOUBLES[from % count], DOUBLES[(from + 1) % count]]
+        } else {
+            let pair = |i: usize| {
+                u64::from(SINGLES[(from + i) % count])
+                    | u64::from(SINGLES[(from + i + 1) % count]) << 32
+            };
+            [pair(0), pair(2)]
+        }
+    };
+    for i in 0..count {
+        for j in 0..count {
+            let mut input = Context::new();
+            input.v[0] = register(i + j);
+            input.v[1] = register(i);
+            input.v[2] = register(j);
+            input.x[1] = i as u64 * 0x0123_4567_89ab_cdef;
+            check_from(word, input);
+        }
+    }
+}
+
+macro_rules! float_cases {
+    ($($name:ident: $double:literal, $($word:expr),+;)*) => {
+        const FLOAT_WORDS: &[u32] = &[$($($word,)+)*];
+        $(
+        #[test]
+        fn $name() { $(check_floats($word, $double);)+ }
+    )* };
+}
+
+float_cases! {
+    // fmadd, fmsub, fnmadd, fnmsub d0,d1,d2,d0
+    fused_doubles: true, 0x1f42_0020, 0x1f42_8020, 0x1f62_0020, 0x1f62_8020;
+    fused_singles: false, 0x1f02_0020, 0x1f02_8020, 0x1f22_0020, 0x1f22_8020;
+    // fmla, fmls v0.2d,v1.2d,v2.2d; fmla v0.2d,v1.2d,v2.d[1]
+    fused_double_lanes: true, 0x4e62_cc20, 0x4ee2_cc20, 0x4fc2_1820;
+    // fmla, fmls v0.4s,v1.4s,v2.4s; fmls v0.2s,v1.2s,v2.s[3]
+    fused_single_lanes: false, 0x4e22_cc20, 0x4ea2_cc20, 0x0fa2_5820;
+    // fmaxnm, fminnm, fmax, fmin d0,d1,d2; fabd d0,d1,d2
+    double_minima_and_differences:
+        true, 0x1e62_6820, 0x1e62_7820, 0x1e62_4820, 0x1e62_5820, 0x7ee2_d420;
+    // fmaxnm, fminnm, fmax, fmin, fabd v0.4s,v1.4s,v2.4s
+    single_minima_and_differences:
+        false, 0x4e22_c420, 0x4ea2_c420, 0x4e22_f420, 0x4ea2_f420, 0x6ea2_d420;
+    // faddp, fmaxnmp, fminnmp, fmaxp, fminp v0.4s,v1.4s,v2.4s
+    pairwise_single_lanes:
+        false, 0x6e22_d420, 0x6e22_c420, 0x6ea2_c420, 0x6e22_f420, 0x6ea2_f420;
+    // faddp, fmaxnmp, fminnmp, fmaxp, fminp d0,v1.2d
+    pairwise_doubles:
+        true, 0x7e70_d820, 0x7e70_c820, 0x7ef0_c820, 0x7e70_f820, 0x7ef0_f820;
+    // fmaxnmv, fminnmv, fmaxv, fminv s0,v1.4s
+    across_single_lanes: false, 0x6e30_c820, 0x6eb0_c820, 0x6e30_f820, 0x6eb0_f820;
+    // fcmeq, fcmge, fcmgt, facge, facgt v0.2d,v1.2d,v2.2d; fcmle, fcmlt v0.2d,v1.2d,#0
+    double_lane_comparisons: true,
+        0x4e62_e420, 0x6e62_e420, 0x6ee2_e420, 0x6e62_ec20, 0x6ee2_ec20, 0x6ee0_d820, 0x4ee0_e820;
+    // fcmeq, fcmge, fcmgt v0.4s,v1.4s,#0; fcmgt s0,s1,s2
+    single_lane_comparisons: false, 0x4ea0_d820, 0x6ea0_c820, 0x4ea0_c820, 0x7ea2_e420;
+    // fccmp d1,d2,#5,eq; fccmp d1,d2,#10,ne; fccmpe d1,d2,#0,ge
+    conditional_double_comparisons: true, 0x1e62_0425, 0x1e62_142a, 0x1e62_a430;
+    // fccmp s1,s2,#15,vc
+    conditional_single_comparisons: false, 0x1e22_742f;
+    // frintn, frintp, frintm, frintz, frinta, frintx, frinti d0,d1
+    double_rounding: true,
+        0x1e64_4020, 0x1e64_c020, 0x1e65_4020, 0x1e65_c020, 0x1e66_4020, 0x1e67_4020, 0x1e67_c020;
+    // frintn, frintm, frinta, frintx, frinti v0.4s,v1.4s
+    single_rounding:
+        false, 0x4e21_8820, 0x4e21_9820, 0x6e21_8820, 0x6e21_9820, 0x6ea1_9820;
+    // fcvtns, fcvtps, fcvtms, fcvtzs, fcvtas x0,d1; fcvtas w0,d1
+    double_to_signed:
+        true, 0x9e60_0020, 0x9e68_0020, 0x9e70_0020, 0x9e78_0020, 0x9e64_0020, 0x1e64_0020;
+    // fcvtnu, fcvtpu, fcvtmu, fcvtzu, fcvtau w0,d1; fcvtau x0,d1
+    double_to_unsigned:
+        true, 0x1e61_0020, 0x1e69_0020, 0x1e71_0020, 0x1e79_0020, 0x1e65_0020, 0x9e65_0020;
+    // fcvtps w0,s1; fcvtmu x0,s1; fcvtas x0,s1; fcvtms v0.4s,v1.4s
+    single_to_integer: false, 0x1e28_0020, 0x9e31_0020, 0x9e24_0020, 0x4e21_b820;
+    // fcvtzs w0,d1,#8; fcvtzu x0,d1,#64; fcvtzs v0.2d,v1.2d,#33
+    double_to_fixed_point: true, 0x1e58_e020, 0x9e59_0020, 0x4f5f_fc20;
+    // fcvtzs x0,s1,#12; fcvtzu v0.4s,v1.4s,#32
+    single_to_fixed_point: false, 0x9e18_d020, 0x6f20_fc20;
+    // scvtf d0,w1,#16; ucvtf d0,x1,#64; scvtf s0,x1,#3; ucvtf v0.2d,v1.2d,#5
+    fixed_point_to_float: true, 0x1e42_c020, 0x9e43_0020, 0x9e02_f420, 0x6f7b_e420;
+    // fcvtl, fcvtl2 v0.2d,v1; faddp s0,v1.2s
+    widening_conversion: false, 0x0e61_7820, 0x4e61_7820, 0x7e30_d820;
+    // fcvtn, fcvtn2 v0,v1.2d
+    narrowing_conversion: true, 0x0e61_6820, 0x4e61_6820;
+}
+
+#[test]
+fn rounding_by_fpcr_follows_every_mode() {
+    for mode in 0..4u32 {
+        for bits in DOUBLES {
+            let mut input = Context::new();
+            input.fpcr = mode << 22;
+            input.v[1] = [bits, 0];
+            check_from(0x1e67_c020, input); // frinti d0,d1
+        }
+    }
+}
+
+#[test]
+fn checksums_match_their_check_values() {
+    let mut ctx = Context::new();
+    let digits = *b"12345678";
+    ctx.x[1] = u64::from_le_bytes(digits);
+    ctx.x[2] = u64::from(b'9');
+    // crc32x w0,w0,x1; crc32b w0,w0,w2, and the Castagnoli forms.
+    for (words, want) in [
+        ([0x9ac1_4c00, 0x1ac2_4000], 0xcbf4_3926u32),
+        ([0x9ac1_5c00, 0x1ac2_5000], 0xe306_9283),
+    ] {
+        ctx.x[0] = u64::from(u32::MAX);
+        let out = run(&words, ctx, false);
+        assert_eq!(out.x[0], u64::from(!want));
+    }
+    for word in [0x1ac2_4420, 0x1ac2_4820, 0x1ac2_5420, 0x1ac2_5820] {
+        // crc32h, crc32w, crc32ch, crc32cw w0,w1,w2
+        ctx.x[2] = 0xfeed_face_dead_beef;
+        check_from(word, ctx);
+    }
+}
+
+#[test]
+fn acquire_and_release_with_an_offset_reach_the_right_bytes() {
+    let mut data = [0x1111_1111_1111_1111u64, 0x8877_6655_4433_2211, 0];
+    let mut ctx = Context::new();
+    ctx.x[0] = data.as_mut_ptr() as u64 + 16;
+    ctx.x[4] = 0xabcd;
+    // ldapur x1,[x0,#-8]; ldapurb w2,[x0,#-1]; ldapursb x3,[x0,#-1]; stlurh w4,[x0,#2]
+    let words = [0xd95f_8001, 0x195f_f002, 0x199f_f003, 0x5900_2004];
+    let out = run(&words, ctx, false);
+    assert_eq!(out.x[1], 0x8877_6655_4433_2211);
+    assert_eq!((out.x[2], out.x[3]), (0x88, 0xffff_ffff_ffff_ff88));
+    assert_eq!(data[2], 0xabcd_0000);
+}
+
 simd_cases! {
+    crypto_aese: 0x4e28_4820, // aese v0.16b,v1.16b
+    crypto_aesd: 0x4e28_5820, // aesd v0.16b,v1.16b
+    crypto_aesmc: 0x4e28_6820, // aesmc v0.16b,v1.16b
+    crypto_aesimc: 0x4e28_7820, // aesimc v0.16b,v1.16b
+    crypto_pmull: 0x0ee2_e020, // pmull v0.1q,v1.1d,v2.1d
+    crypto_pmull2: 0x4ee2_e020, // pmull2 v0.1q,v1.2d,v2.2d
+    crypto_sha1c: 0x5e02_0020, // sha1c q0,s1,v2.4s
+    crypto_sha1p: 0x5e02_1020, // sha1p q0,s1,v2.4s
+    crypto_sha1m: 0x5e02_2020, // sha1m q0,s1,v2.4s
+    crypto_sha1h: 0x5e28_0820, // sha1h s0,s1
+    crypto_sha1su0: 0x5e02_3020, // sha1su0 v0.4s,v1.4s,v2.4s
+    crypto_sha1su1: 0x5e28_1820, // sha1su1 v0.4s,v1.4s
+    crypto_sha256h: 0x5e02_4020, // sha256h q0,q1,v2.4s
+    crypto_sha256h2: 0x5e02_5020, // sha256h2 q0,q1,v2.4s
+    crypto_sha256su0: 0x5e28_2820, // sha256su0 v0.4s,v1.4s
+    crypto_sha256su1: 0x5e02_6020, // sha256su1 v0.4s,v1.4s,v2.4s
+    crypto_sha512h: 0xce62_8020, // sha512h q0,q1,v2.2d
+    crypto_sha512h2: 0xce62_8420, // sha512h2 q0,q1,v2.2d
+    crypto_sha512su0: 0xcec0_8020, // sha512su0 v0.2d,v1.2d
+    crypto_sha512su1: 0xce62_8820, // sha512su1 v0.2d,v1.2d,v2.2d
+    crypto_eor3: 0xce02_0020, // eor3 v0.16b,v1.16b,v2.16b,v0.16b
+    crypto_bcax: 0xce22_0020, // bcax v0.16b,v1.16b,v2.16b,v0.16b
+    crypto_rax1: 0xce62_8c20, // rax1 v0.2d,v1.2d,v2.2d
+    crypto_xar: 0xce82_9420, // xar v0.2d,v1.2d,v2.2d,#37
     neon_sqadd_v16b: 0x4e22_0c20, // sqadd v0.16b,v1.16b,v2.16b
     neon_uqadd_v8h: 0x6e62_0c20, // uqadd v0.8h,v1.8h,v2.8h
     neon_sqsub_v4s: 0x4ea2_2c20, // sqsub v0.4s,v1.4s,v2.4s
@@ -302,7 +555,8 @@ fn simd_cases_lower_on_supported_targets() {
                 ..Default::default()
             };
             // Include post-index and offset transfers alongside the arithmetic cases.
-            for word in SIMD_WORDS.iter().copied().chain([0x3cc1_0402, 0xfd00_0422]) {
+            let words = SIMD_WORDS.iter().chain(FLOAT_WORDS).copied();
+            for word in words.chain([0x3cc1_0402, 0xfd00_0422]) {
                 let bytes: Vec<_> = [word, RET].into_iter().flat_map(u32::to_le_bytes).collect();
                 let mut code = lift_to_code::<Aarch64>(&bytes, BASE, config.clone()).unwrap();
                 code.func.signature.call_conv =
@@ -358,7 +612,6 @@ fn compare_exchange_returns_the_old_value_on_success_and_failure() {
 
 #[test]
 fn fault_snapshots_include_the_high_half_of_v31() {
-    use microlift::backend::CraneliftBackend;
     use microlift::core::fault::HostState;
     struct Host;
     impl HostState for Host {
