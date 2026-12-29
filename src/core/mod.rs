@@ -10,6 +10,7 @@ pub mod bridge;
 pub(crate) mod bridge_emit;
 pub mod callback;
 pub mod callret;
+pub mod crypto;
 pub mod dce;
 pub mod edges;
 pub mod exit;

@@ -269,7 +269,7 @@ fn random_operands_agree_across_configurations() {
 #[test]
 fn each_instruction_outlines_exactly_one_shared_kernel() {
     use microlift::arch::x86_64::X86_64;
-    use microlift::arch::x86_64::semantics::aes::{AES_KERNELS, AesKernel};
+    use microlift::core::crypto::aes::{AES_KERNELS, AesKernel};
     use microlift::core::{LifterConfig, lift_to_code};
     use microlift::testkit::DEFAULT_LIFT_BASE;
 
@@ -287,7 +287,11 @@ fn each_instruction_outlines_exactly_one_shared_kernel() {
     let code =
         lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, LifterConfig::default()).expect("lift");
     let names: Vec<&str> = code.helpers.iter().map(|h| h.name).collect();
-    for kernel in AES_KERNELS {
+    // AES-NI has no instruction for `MixColumns` alone.
+    let instructions = AES_KERNELS
+        .into_iter()
+        .filter(|kernel| *kernel != AesKernel::MixColumns);
+    for kernel in instructions {
         assert_eq!(
             names.iter().filter(|n| **n == kernel.symbol()).count(),
             1,
@@ -308,7 +312,7 @@ fn each_instruction_outlines_exactly_one_shared_kernel() {
 #[test]
 fn the_aes_tables_are_emitted_once_as_data() {
     use microlift::arch::x86_64::X86_64;
-    use microlift::arch::x86_64::semantics::aes::{AES_TABLE_LEN, AES_TABLE_SYMBOL};
+    use microlift::core::crypto::aes::{AES_TABLE_LEN, AES_TABLE_SYMBOL};
     use microlift::core::{LifterConfig, lift_to_code};
     use microlift::testkit::DEFAULT_LIFT_BASE;
 

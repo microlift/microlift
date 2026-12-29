@@ -29,7 +29,7 @@ pub mod syscall;
 pub mod unimplemented;
 
 use crate::MicroliftError;
-use crate::arch::x86_64::semantics::aes::AesKernel;
+use crate::core::crypto::aes::AesKernel;
 use crate::arch::x86_64::semantics::cond::Cond;
 use crate::arch::x86_64::semantics::fpu::FpuOp;
 use crate::arch::x86_64::semantics::sse::{PackedLaneOp, PackedShiftOp, PackedWidth};
