@@ -1,10 +1,9 @@
 //! AAPCS64 guest placement, independent of the native C register classes.
 
 use super::Lifter64;
-use crate::core::abi::{ArgLocation, CallAbi, GuestReg, StackArgs};
+use crate::core::abi::{ArgLocation, CallAbi, GuestReg};
 use crate::core::aggregate::{
-    AAPCS64_REGISTERS_PER_CLASS, Aggregate, AggregateSignature, EIGHTBYTE, Passing, QUADWORD,
-    Shape, is_fp, width_of,
+    Aapcs64Cursor, Aggregate, AggregateSignature, EIGHTBYTE, Passing, QUADWORD, Shape, Where, is_fp,
 };
 use crate::core::fat_to_cl_type;
 use crate::function_traits::FunctionArgumentType as T;
@@ -13,61 +12,12 @@ use cranelift_codegen::ir::{FuncRef, StackSlot};
 
 const INDIRECT_RESULT: u16 = 8;
 
-struct Arguments {
-    next: [usize; 2],
-    stack: Option<u32>,
-    layout: StackArgs,
-}
-
-impl Arguments {
-    fn begin_variadic(&mut self) {
-        self.next = [AAPCS64_REGISTERS_PER_CLASS; 2];
-        self.stack = self
-            .stack
-            .and_then(|n| n.checked_next_multiple_of(EIGHTBYTE as u32));
-        self.layout.slot_bytes = EIGHTBYTE as u32;
-    }
-
-    // A group uses consecutive registers or exhausts that bank and spills in full.
-    fn take(
-        &mut self,
-        ty: T,
-        count: usize,
-        align_pair: bool,
-    ) -> impl Iterator<Item = ArgLocation> + use<> {
-        let fp = is_fp(ty);
-        let bank = &mut self.next[usize::from(fp)];
-        let first = *bank;
-        let width = width_of(ty) as u32;
-        let offset = if first + count <= AAPCS64_REGISTERS_PER_CLASS {
-            *bank += count;
-            None
-        } else {
-            *bank = AAPCS64_REGISTERS_PER_CLASS;
-            if align_pair {
-                self.stack = self
-                    .stack
-                    .and_then(|n| n.checked_next_multiple_of(QUADWORD as u32));
-            }
-            Some(
-                self.layout
-                    .place(&mut self.stack, width, count as u32)
-                    .expect("validated AAPCS64 group"),
-            )
-        };
-        (0..count).map(move |i| {
-            if let Some(offset) = offset {
-                ArgLocation::Stack(offset + i as u32 * width)
-            } else if fp {
-                ArgLocation::FpReg((first + i) as u8)
-            } else {
-                ArgLocation::IntReg(GuestReg((first + i) as u32))
-            }
-        })
-    }
-
-    fn scalar(&mut self, ty: T) -> ArgLocation {
-        self.take(ty, 1, false).next().unwrap()
+fn location(at: Where) -> ArgLocation {
+    match at {
+        Where::Int(n) => ArgLocation::IntReg(GuestReg(n as u32)),
+        Where::Fp(n) => ArgLocation::FpReg(n as u8),
+        Where::Stack(offset) => ArgLocation::Stack(offset as u32),
+        Where::IndirectResult => ArgLocation::IntReg(GuestReg(INDIRECT_RESULT.into())),
     }
 }
 
@@ -100,10 +50,9 @@ impl Lifter64<'_> {
             args.push(ptr);
         }
 
-        let mut cursor = Arguments {
-            next: [0; 2],
-            stack: Some(layout.reserved_bytes),
-            layout,
+        let mut cursor = Aapcs64Cursor::new(layout);
+        let scalar = |cursor: &mut Aapcs64Cursor, ty| {
+            location(cursor.scalar(ty).expect("validated AAPCS64 arguments"))
         };
         let params = params
             .iter()
@@ -118,7 +67,7 @@ impl Lifter64<'_> {
             if let Passing::VariadicBytes(bytes) = *host {
                 // Preserve the stack representation without reading trailing slot padding.
                 for offset in (0..bytes).step_by(EIGHTBYTE) {
-                    let loc = cursor.scalar(T::UnsignedDoubleword);
+                    let loc = scalar(&mut cursor, T::UnsignedDoubleword);
                     let word = if bytes - offset < EIGHTBYTE {
                         let low = self.import_arg(T::UnsignedWord, loc);
                         self.builder.ins().uextend(types::I64, low)
@@ -133,7 +82,7 @@ impl Lifter64<'_> {
                 let Passing::Scalar(ty) = *host else {
                     unreachable!()
                 };
-                args.push(self.import_arg(ty, cursor.scalar(ty)));
+                args.push(self.import_arg(ty, scalar(&mut cursor, ty)));
                 continue;
             };
             let slot = match guest_passing(agg) {
@@ -144,7 +93,8 @@ impl Lifter64<'_> {
                             regs.len(),
                             agg.align == QUADWORD && !is_fp(regs[0]),
                         )
-                        .map(|loc| self.import_arg(regs[0], loc))
+                        .expect("validated AAPCS64 group")
+                        .map(|at| self.import_arg(regs[0], location(at)))
                         .collect();
                     if *host == Passing::Pair128 {
                         args.push(self.builder.ins().iconcat(values[0], values[1]));
@@ -157,7 +107,7 @@ impl Lifter64<'_> {
                     self.spill_parts(agg, &values)
                 }
                 Passing::Indirect => {
-                    let ptr = self.import_arg(T::Pointer, cursor.scalar(T::Pointer));
+                    let ptr = self.import_arg(T::Pointer, scalar(&mut cursor, T::Pointer));
                     self.copy_by_value(agg, ptr)
                 }
                 _ => unreachable!(),

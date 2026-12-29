@@ -13,8 +13,9 @@ use iced_x86::Register;
 fn location(abi: &CallAbi, loc: Where) -> ArgLocation {
     match loc {
         Where::Int(i) => ArgLocation::IntReg(abi.int_arg_regs[i]),
-        Where::Sse(i) => ArgLocation::FpReg(abi.fp_arg_regs[i]),
+        Where::Fp(i) => ArgLocation::FpReg(abi.fp_arg_regs[i]),
         Where::Stack(off) => ArgLocation::Stack(off as u32),
+        Where::IndirectResult => unreachable!("SysV passes it as an argument"),
     }
 }
 
@@ -125,12 +126,12 @@ impl Lifter<'_> {
                     (*offset as usize + at) as i32,
                 ));
             }
-            Place::Parts(parts) => match parts[at / EIGHTBYTE] {
+            Place::Parts { at: parts, .. } => match parts[at / EIGHTBYTE] {
                 Where::Int(i) => self.get_reg_val(x86_reg(abi.int_arg_regs[i])?)?,
-                Where::Sse(i) => self.get_xmm_lo(i as u8),
-                Where::Stack(_) => unreachable!(),
+                Where::Fp(i) => self.get_xmm_lo(i as u8),
+                Where::Stack(_) | Where::IndirectResult => unreachable!(),
             },
-            Place::Scalar(_) => unreachable!(),
+            Place::Scalar(_) | Place::Pointer(_) => unreachable!(),
         };
         if cl == types::I64 {
             return Ok(bits);

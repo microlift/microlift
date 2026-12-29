@@ -1,4 +1,5 @@
 //! Naturally aligned C aggregates, flattened to scalar leaves.
+use super::abi::StackArgs;
 use super::fat_to_cl_type;
 use crate::os::get_host_calling_conv;
 use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, Signature, types};
@@ -46,6 +47,16 @@ impl Shape {
 pub enum Eightbyte {
     Integer,
     Sse,
+}
+
+impl Eightbyte {
+    /// A scalar that fills the register this class names.
+    pub fn scalar(self) -> T {
+        match self {
+            Eightbyte::Integer => T::UnsignedDoubleword,
+            Eightbyte::Sse => T::DoublePrecisionFp,
+        }
+    }
 }
 
 /// How the *guest* passes or returns an aggregate.
@@ -256,110 +267,234 @@ pub fn width_of(ty: T) -> usize {
     }
 }
 
-/// Where the guest left one argument, in SysV AMD64's terms.
+/// Where the guest's convention puts one word of an argument or result.
+///
+/// Register numbers count within their class: `Int(0)` is `RDI` or `X0` for an argument,
+/// `RAX` or `X0` for a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Where {
     Int(usize),
-    Sse(usize),
+    Fp(usize),
     Stack(u64),
+    /// AAPCS64's `X8`, which holds a result's address and is no argument register.
+    IndirectResult,
 }
 
-/// Where the guest left one whole argument.
+/// Where the guest's convention puts one whole argument or result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     Scalar(Where),
-    Parts(Vec<Where>),
-    Memory { offset: u64, size: usize },
+    /// An aggregate in consecutive pieces of `width` bytes: its eightbytes, or the members
+    /// of a homogeneous floating-point aggregate.
+    Parts {
+        at: Vec<Where>,
+        width: usize,
+    },
+    /// An aggregate in the outgoing argument area itself.
+    Memory {
+        offset: u64,
+        size: usize,
+    },
+    /// The address of an aggregate in the caller's memory.
+    Pointer(Where),
 }
 
 const SYSV_INT_REGS: usize = 6;
 const SYSV_SSE_REGS: usize = 8;
 
-fn place_shapes(shapes: &[Shape]) -> (Vec<Place>, Option<Where>) {
-    let mut int = 0usize;
-    let mut sse = 0usize;
-    let mut stack = 0u64;
+/// Hands out SysV AMD64's argument registers and stack.
+#[derive(Default)]
+struct SysvCursor {
+    int: usize,
+    sse: usize,
+    stack: u64,
+}
 
-    let sret = match shapes.first() {
-        Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory => {
-            int = 1;
-            Some(Where::Int(0))
+impl SysvCursor {
+    fn scalar(&mut self, ty: T) -> Where {
+        let (next, limit, place): (_, _, fn(usize) -> Where) = match is_fp(ty) {
+            true => (&mut self.sse, SYSV_SSE_REGS, Where::Fp),
+            false => (&mut self.int, SYSV_INT_REGS, Where::Int),
+        };
+        if *next == limit {
+            return Where::Stack(self.take_stack(EIGHTBYTE));
         }
-        _ => None,
-    };
-
-    let mut places = Vec::with_capacity(shapes.len().saturating_sub(1));
-    for shape in shapes.iter().skip(1) {
-        places.push(match shape {
-            Shape::Scalar(ty) if is_fp(*ty) => {
-                let w = match sse < SYSV_SSE_REGS {
-                    true => Where::Sse(sse),
-                    false => Where::Stack(take_stack(&mut stack, 8)),
-                };
-                sse += usize::from(sse < SYSV_SSE_REGS);
-                Place::Scalar(w)
-            }
-            Shape::Scalar(_) => {
-                let w = match int < SYSV_INT_REGS {
-                    true => Where::Int(int),
-                    false => Where::Stack(take_stack(&mut stack, 8)),
-                };
-                int += usize::from(int < SYSV_INT_REGS);
-                Place::Scalar(w)
-            }
-            Shape::Struct(agg) => match agg.guest_class() {
-                GuestClass::Memory => Place::Memory {
-                    offset: take_stack(&mut stack, agg.size),
-                    size: agg.size,
-                },
-                GuestClass::Registers(classes) => {
-                    let need_int = classes.iter().filter(|c| **c == Eightbyte::Integer).count();
-                    let need_sse = classes.len() - need_int;
-                    if int + need_int > SYSV_INT_REGS || sse + need_sse > SYSV_SSE_REGS {
-                        Place::Memory {
-                            offset: take_stack(&mut stack, agg.size),
-                            size: agg.size,
-                        }
-                    } else {
-                        let parts = classes
-                            .iter()
-                            .map(|c| match c {
-                                Eightbyte::Integer => {
-                                    int += 1;
-                                    Where::Int(int - 1)
-                                }
-                                Eightbyte::Sse => {
-                                    sse += 1;
-                                    Where::Sse(sse - 1)
-                                }
-                            })
-                            .collect();
-                        Place::Parts(parts)
-                    }
-                }
-            },
-        });
+        *next += 1;
+        place(*next - 1)
     }
-    (places, sret)
+
+    fn aggregate(&mut self, agg: &Aggregate) -> Place {
+        if let GuestClass::Registers(classes) = agg.guest_class() {
+            let int = classes.iter().filter(|c| **c == Eightbyte::Integer).count();
+            let sse = classes.len() - int;
+            // The whole aggregate goes to memory unless every register it needs is free.
+            if self.int + int <= SYSV_INT_REGS && self.sse + sse <= SYSV_SSE_REGS {
+                return Place::Parts {
+                    at: classes.iter().map(|c| self.scalar(c.scalar())).collect(),
+                    width: EIGHTBYTE,
+                };
+            }
+        }
+        Place::Memory {
+            offset: self.take_stack(agg.size),
+            size: agg.size,
+        }
+    }
+
+    /// Reserve `size` bytes of the outgoing argument area, eight-aligned.
+    fn take_stack(&mut self, size: usize) -> u64 {
+        let at = self.stack;
+        self.stack += size.next_multiple_of(EIGHTBYTE) as u64;
+        at
+    }
 }
 
-/// Reserve `size` bytes of the guest's outgoing stack area, eight-aligned.
-fn take_stack(cursor: &mut u64, size: usize) -> u64 {
-    let at = *cursor;
-    *cursor += (size as u64).next_multiple_of(8);
-    at
+/// Hands out AAPCS64's argument registers and stack.
+pub(crate) struct Aapcs64Cursor {
+    next: [usize; 2],
+    stack: Option<u32>,
+    layout: StackArgs,
 }
 
-#[derive(Clone, Debug)]
+impl Aapcs64Cursor {
+    pub(crate) fn new(layout: StackArgs) -> Self {
+        Self {
+            next: [0; 2],
+            stack: Some(layout.reserved_bytes),
+            layout,
+        }
+    }
+
+    /// Everything from here on is an Apple anonymous argument.
+    pub(crate) fn begin_variadic(&mut self) {
+        self.next = [AAPCS64_REGISTERS_PER_CLASS; 2];
+        self.stack = self
+            .stack
+            .and_then(|n| n.checked_next_multiple_of(EIGHTBYTE as u32));
+        self.layout.slot_bytes = EIGHTBYTE as u32;
+    }
+
+    /// `count` consecutive registers, or, when the bank has too few left, all on the stack
+    /// with the bank exhausted. `None` when the stack area is too large to address.
+    pub(crate) fn take(
+        &mut self,
+        ty: T,
+        count: usize,
+        align_pair: bool,
+    ) -> Option<impl Iterator<Item = Where> + use<>> {
+        let fp = is_fp(ty);
+        let bank = &mut self.next[usize::from(fp)];
+        let first = *bank;
+        let width = width_of(ty) as u32;
+        let offset = if first + count <= AAPCS64_REGISTERS_PER_CLASS {
+            *bank += count;
+            None
+        } else {
+            *bank = AAPCS64_REGISTERS_PER_CLASS;
+            if align_pair {
+                self.stack = self
+                    .stack
+                    .and_then(|n| n.checked_next_multiple_of(QUADWORD as u32));
+            }
+            Some(self.layout.place(&mut self.stack, width, count as u32)?)
+        };
+        Some((0..count).map(move |i| match offset {
+            Some(offset) => Where::Stack(u64::from(offset) + i as u64 * u64::from(width)),
+            None if fp => Where::Fp(first + i),
+            None => Where::Int(first + i),
+        }))
+    }
+
+    pub(crate) fn scalar(&mut self, ty: T) -> Option<Where> {
+        self.take(ty, 1, false)?.next()
+    }
+
+    fn aggregate(&mut self, agg: &Aggregate) -> Option<Place> {
+        let (ty, count) = match agg.aapcs64_class().ok()? {
+            HostClass::Hfa { ty, count } => (ty, count),
+            HostClass::Integer { words } => (T::UnsignedDoubleword, words),
+            _ => return Some(Place::Pointer(self.scalar(T::Pointer)?)),
+        };
+        let align_pair = agg.align == QUADWORD && !is_fp(ty);
+        Some(Place::Parts {
+            at: self.take(ty, count, align_pair)?.collect(),
+            width: width_of(ty),
+        })
+    }
+}
+
+/// Marks, among parameters, where the anonymous arguments of a variadic call begin.
+pub const ELLIPSIS: Shape = Shape::Scalar(T::VariadicList);
+
+/// Where a guest call's arguments and result are, in the guest's own convention.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
+    /// One per parameter, in order. [`ELLIPSIS`] is not one.
     pub places: Vec<Place>,
-    pub sret: Option<Where>,
+    /// `Pointer` names where the caller left the address of the buffer it wants filled.
+    pub result: Place,
+    /// Bytes of arguments on the stack.
+    pub stack: u64,
 }
 
 impl Layout {
-    pub fn of(shapes: &[Shape]) -> Self {
-        let (places, sret) = place_shapes(shapes);
-        Layout { places, sret }
+    /// SysV AMD64's, for a return shape followed by the parameters' shapes.
+    pub fn sysv_amd64(shapes: &[Shape]) -> Self {
+        let mut cursor = SysvCursor::default();
+        let result = match shapes.first() {
+            Some(Shape::Struct(agg)) => match agg.guest_class() {
+                GuestClass::Memory => Place::Pointer(cursor.scalar(T::Pointer)),
+                GuestClass::Registers(_) => SysvCursor::default().aggregate(agg),
+            },
+            Some(Shape::Scalar(ty)) if is_fp(*ty) => Place::Scalar(Where::Fp(0)),
+            _ => Place::Scalar(Where::Int(0)),
+        };
+        let places = shapes
+            .iter()
+            .skip(1)
+            .filter(|shape| **shape != ELLIPSIS)
+            .map(|shape| match shape {
+                Shape::Scalar(ty) => Place::Scalar(cursor.scalar(*ty)),
+                Shape::Struct(agg) => cursor.aggregate(agg),
+            })
+            .collect();
+        Layout {
+            places,
+            result,
+            stack: cursor.stack,
+        }
+    }
+
+    /// AAPCS64's, as [`sysv_amd64`](Self::sysv_amd64), with fixed arguments on the stack as
+    /// `stack` says and Apple's rule for anonymous ones. `None` for an aggregate the
+    /// convention does not describe here.
+    pub fn aapcs64(shapes: &[Shape], stack: StackArgs) -> Option<Self> {
+        let mut cursor = Aapcs64Cursor::new(stack);
+        let result = match shapes.first() {
+            Some(Shape::Struct(agg)) => match Aapcs64Cursor::new(stack).aggregate(agg)? {
+                Place::Pointer(_) => Place::Pointer(Where::IndirectResult),
+                parts => parts,
+            },
+            Some(Shape::Scalar(ty)) if is_fp(*ty) => Place::Scalar(Where::Fp(0)),
+            _ => Place::Scalar(Where::Int(0)),
+        };
+        let places = shapes
+            .iter()
+            .skip(1)
+            .filter_map(|shape| match shape {
+                &ELLIPSIS => {
+                    cursor.begin_variadic();
+                    None
+                }
+                Shape::Scalar(ty) => Some(cursor.scalar(*ty).map(Place::Scalar)),
+                Shape::Struct(agg) => Some(cursor.aggregate(agg)),
+            })
+            .collect::<Option<_>>()?;
+        Some(Layout {
+            places,
+            result,
+            stack: u64::from(cursor.stack?),
+        })
     }
 }
 
@@ -400,16 +535,9 @@ impl Passing {
             HostClass::Indirect => Self::Indirect,
             HostClass::Hfa { ty, count } => Self::Registers(vec![ty; count]),
             HostClass::Integer { words } => Self::Registers(vec![T::UnsignedDoubleword; words]),
-            class @ HostClass::Eightbytes { .. } => Self::Registers(
-                class
-                    .slots()
-                    .into_iter()
-                    .map(|slot| match slot {
-                        Eightbyte::Integer => T::UnsignedDoubleword,
-                        Eightbyte::Sse => T::DoublePrecisionFp,
-                    })
-                    .collect(),
-            ),
+            class @ HostClass::Eightbytes { .. } => {
+                Self::Registers(class.slots().into_iter().map(Eightbyte::scalar).collect())
+            }
         }
     }
 }
@@ -481,7 +609,7 @@ impl AggregateSignature {
             (shapes, None)
         };
         let (ret, params) = prototype.split_first()?;
-        let layout = Layout::of(prototype);
+        let layout = Layout::sysv_amd64(prototype);
         let mut signature = Signature::new(get_host_calling_conv());
         let result = Passing::of(ret, None)?;
         match &result {
@@ -599,5 +727,85 @@ impl AggregateSignature {
                 Shape::Scalar(_) => None,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalars(types: &[T]) -> Vec<Shape> {
+        types.iter().copied().map(Shape::Scalar).collect()
+    }
+
+    fn structure(size: usize, align: usize, leaves: Vec<(usize, T)>) -> Shape {
+        Shape::Struct(Aggregate {
+            size,
+            align,
+            leaves: leaves
+                .into_iter()
+                .map(|(offset, ty)| Leaf { offset, ty })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn anonymous_arguments_take_stack_words_past_the_named_ones() {
+        use T::{DoublePrecisionFp as F64, Pointer as P, SignedWord as I32};
+        // int f(void *, int, ...) called with (p, 1, 2, 3.0)
+        let mut shapes = scalars(&[I32, P, I32]);
+        shapes.push(ELLIPSIS);
+        shapes.extend(scalars(&[I32, F64]));
+        let layout = Layout::aapcs64(&shapes, StackArgs::NATURAL).unwrap();
+        let at = [
+            Where::Int(0),
+            Where::Int(1),
+            Where::Stack(0),
+            Where::Stack(8),
+        ];
+        assert_eq!(layout.places, at.map(Place::Scalar));
+        assert_eq!(layout.stack, 16);
+
+        // SysV AMD64 passes them as it does any other.
+        let layout = Layout::sysv_amd64(&shapes);
+        let at = [Where::Int(0), Where::Int(1), Where::Int(2), Where::Fp(0)];
+        assert_eq!(layout.places, at.map(Place::Scalar));
+    }
+
+    #[test]
+    fn the_conventions_disagree_on_where_a_rectangle_goes() {
+        use T::DoublePrecisionFp as F64;
+        let rect = structure(32, 8, (0..4).map(|i| (i * 8, F64)).collect());
+        let shapes = [rect.clone(), rect];
+        let arm = Layout::aapcs64(&shapes, StackArgs::NATURAL).unwrap();
+        let parts = Place::Parts {
+            at: (0..4).map(Where::Fp).collect(),
+            width: 8,
+        };
+        assert_eq!(
+            (&arm.places[..], &arm.result),
+            (&[parts.clone()][..], &parts)
+        );
+
+        let x86 = Layout::sysv_amd64(&shapes);
+        assert_eq!(x86.result, Place::Pointer(Where::Int(0)));
+        assert_eq!(
+            x86.places,
+            [Place::Memory {
+                offset: 0,
+                size: 32
+            }]
+        );
+    }
+
+    #[test]
+    fn a_large_result_is_returned_through_x8() {
+        use T::UnsignedDoubleword as U64;
+        let big = structure(24, 8, (0..3).map(|i| (i * 8, U64)).collect());
+        let mut shapes = vec![big];
+        shapes.extend(scalars(&[U64]));
+        let layout = Layout::aapcs64(&shapes, StackArgs::NATURAL).unwrap();
+        assert_eq!(layout.result, Place::Pointer(Where::IndirectResult));
+        assert_eq!(layout.places, [Place::Scalar(Where::Int(0))]);
     }
 }
