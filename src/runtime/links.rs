@@ -104,21 +104,21 @@ impl ThreadLinks {
     /// **Every context entering lifted code that uses a side stack needs it**, after the
     /// outer entry published its own top: see [`crate::core::sidestack`].
     #[inline]
-    pub fn resume_side_stack<C: LinkContext>(&self, ctx: &mut C, outer: Option<&C>) {
+    pub fn resume_side_stack<C: LinkContext + ?Sized>(&self, ctx: &mut C, outer: Option<&C>) {
         if let Some(stack) = &self.side_stack {
             *ctx.side_stack_mut() = outer.map_or(stack.start(), C::side_stack);
         }
     }
 
     /// Records a call the host performed for the guest. Its return will miss.
-    pub fn note_call<C: LinkContext>(&mut self, ctx: &mut C) {
+    pub fn note_call<C: LinkContext + ?Sized>(&mut self, ctx: &mut C) {
         if let Some(stack) = &mut self.side_stack {
             stack.push_empty(ctx.side_stack_mut());
         }
     }
 
     /// Records a return the host performed for the guest.
-    pub fn note_return<C: LinkContext>(&self, ctx: &mut C) {
+    pub fn note_return<C: LinkContext + ?Sized>(&self, ctx: &mut C) {
         if let Some(stack) = &self.side_stack {
             stack.pop(ctx.side_stack_mut());
         }
@@ -153,7 +153,7 @@ impl ThreadLinks {
     ///
     /// `callret_off` is per-entry state and left alone ([`resume_call_return`](Self::resume_call_return)).
     #[inline]
-    pub fn attach<C: LinkContext>(&mut self, ctx: &mut C) {
+    pub fn attach<C: LinkContext + ?Sized>(&mut self, ctx: &mut C) {
         ctx.set_link_table(self.link_table_ptr());
         ctx.set_callret_base(self.callret_base_ptr());
     }
@@ -163,7 +163,7 @@ impl ThreadLinks {
     /// A nested entry starting at zero would clobber outer frames (a miss, not wrong).
     /// Pass `None` at the outermost entry.
     #[inline]
-    pub fn resume_call_return<C: LinkContext>(ctx: &mut C, outer: Option<&C>) {
+    pub fn resume_call_return<C: LinkContext + ?Sized>(ctx: &mut C, outer: Option<&C>) {
         ctx.set_callret_off(outer.map_or(0, C::callret_off));
     }
 
@@ -171,7 +171,7 @@ impl ThreadLinks {
     ///
     /// Under [`LinkDispatch::Pinned`](crate::core::link::LinkDispatch::Pinned) this is the only
     /// way to end a tail-call chain.
-    pub fn detach<C: LinkContext>(ctx: &mut C) {
+    pub fn detach<C: LinkContext + ?Sized>(ctx: &mut C) {
         ctx.set_link_table(std::ptr::null_mut());
     }
 
