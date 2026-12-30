@@ -15,6 +15,22 @@ impl Lifter64<'_> {
             }
             return;
         }
+        if matches!(size, Size::S | Size::D) && self.state.v_hi.is_none() {
+            let ty = scalar(size);
+            let fp = if size == Size::S {
+                types::F32
+            } else {
+                types::F64
+            };
+            if load {
+                let v = self.builder.ins().load(fp, flags, addr, offset);
+                self.put_lanes(reg, ty, &[v]);
+            } else {
+                let v = self.float_lane(reg, fp, 0);
+                self.builder.ins().store(flags, v, addr, offset);
+            }
+            return;
+        }
         let ty = if size == Size::Q {
             types::I64
         } else {

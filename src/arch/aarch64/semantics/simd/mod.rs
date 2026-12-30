@@ -11,6 +11,8 @@ use super::{A64Instr, Lifter64, size_ty};
 use crate::MicroliftError;
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
+use cranelift_codegen::ir::{InstructionData, Opcode as ClifOpcode};
+use std::cmp::Ordering;
 use yaxpeax_arm::armv8::a64::{Opcode, Opcode::*, Operand, Operand::*, SIMDSizeCode as Size};
 
 fn scalar(size: Size) -> Type {
@@ -70,10 +72,70 @@ impl Lifter64<'_> {
         self.mark_written(RegSlot::Vec(reg as u8));
     }
 
+    /// The instruction that computed `v`, looking through casts between vectors.
+    fn definition(&self, mut v: Value) -> Option<InstructionData> {
+        let dfg = &self.builder.func.dfg;
+        loop {
+            let inst = dfg.value_def(dfg.resolve_aliases(v)).inst()?;
+            match dfg.insts[inst] {
+                InstructionData::LoadNoOffset {
+                    opcode: ClifOpcode::Bitcast,
+                    arg,
+                    ..
+                } if dfg.value_type(arg).is_vector() => v = arg,
+                data => return Some(data),
+            }
+        }
+    }
+
+    /// The scalar `reg` was last set to, if every bit above it is known to be zero.
+    fn scalar_in(&mut self, reg: u16) -> Option<Value> {
+        let v = self.builder.use_var(self.state.v[reg as usize]);
+        match self.definition(v)? {
+            InstructionData::Unary {
+                opcode: ClifOpcode::ScalarToVector,
+                arg,
+            } => Some(arg),
+            _ => None,
+        }
+    }
+
+    /// A 32 or 64-bit lane as a floating-point value, which leaves it in a vector register.
+    fn float_lane(&mut self, reg: u16, ty: Type, index: u8) -> Value {
+        if self.state.v_hi.is_some() {
+            let v = self.lane(reg, ty.as_int(), index);
+            return self.v_cast(v, ty);
+        }
+        if index == 0
+            && let Some(v) = self.scalar_in(reg)
+            && self.builder.func.dfg.value_type(v).bits() == ty.bits()
+        {
+            return self.v_cast(v, ty);
+        }
+        let v = self.packed(reg, ty.by(128 / ty.bits()).unwrap());
+        self.builder.ins().extractlane(v, index)
+    }
+
     pub(super) fn lane(&mut self, reg: u16, ty: Type, index: u8) -> Value {
         let bits = ty.bits();
         let pos = bits * u32::from(index);
         debug_assert!(pos < 128);
+        if self.state.v_hi.is_none()
+            && let Some(v) = self.scalar_in(reg)
+        {
+            let known = self.builder.func.dfg.value_type(v);
+            if pos >= known.bits() {
+                return self.builder.ins().iconst(ty, 0);
+            }
+            if pos == 0 {
+                let v = self.v_cast(v, known.as_int());
+                return match bits.cmp(&known.bits()) {
+                    Ordering::Less => self.builder.ins().ireduce(ty, v),
+                    Ordering::Equal => v,
+                    Ordering::Greater => self.builder.ins().uextend(ty, v),
+                };
+            }
+        }
         let Some(hi) = &self.state.v_hi else {
             let v = self.packed(reg, ty.by(128 / bits).unwrap());
             return self.builder.ins().extractlane(v, index);
@@ -95,13 +157,16 @@ impl Lifter64<'_> {
     }
 
     /// Commit after reading all operands. Scalar and D writes clear every higher bit.
+    /// The lanes may be floating-point values as wide as `ty`.
     pub(super) fn put_lanes(&mut self, reg: u16, ty: Type, lanes: &[Value]) {
         let bits = ty.bits();
         debug_assert!(!lanes.is_empty() && lanes.len() as u32 * bits <= 128);
         if self.state.v_hi.is_none() {
+            let ty = self.builder.func.dfg.value_type(lanes[0]);
             let packed = ty.by(128 / bits).unwrap();
             let mut v = self.builder.ins().scalar_to_vector(packed, lanes[0]);
             for (i, &lane) in lanes.iter().enumerate().skip(1) {
+                let lane = self.v_cast(lane, ty);
                 v = self.builder.ins().insertlane(v, lane, i as u8);
             }
             self.put_packed(reg, v);
@@ -116,6 +181,7 @@ impl Lifter64<'_> {
                 .take(per_half)
                 .enumerate()
             {
+                let lane = self.v_cast(lane, ty);
                 let wide = if ty == types::I64 {
                     lane
                 } else {
@@ -142,6 +208,7 @@ impl Lifter64<'_> {
 
     fn insert_lane(&mut self, reg: u16, ty: Type, index: u8, val: Value) {
         if self.state.v_hi.is_none() {
+            let ty = self.builder.func.dfg.value_type(val);
             let v = self.packed(reg, ty.by(128 / ty.bits()).unwrap());
             let result = self.builder.ins().insertlane(v, val, index);
             self.put_packed(reg, result);
@@ -205,6 +272,72 @@ impl Lifter64<'_> {
         })
     }
 
+    /// Like [`Self::element`], but a 32 or 64-bit lane or immediate is a floating-point value.
+    fn moved_element(&mut self, op: Operand, ty: Type, i: u8) -> crate::Result<Value> {
+        let fp = match ty {
+            types::I32 => types::F32,
+            types::I64 => types::F64,
+            _ => return self.element(op, ty, i),
+        };
+        match op {
+            SIMDRegisterElementsLane(_, reg, size, index)
+                if scalar(size) == ty && u32::from(index) * ty.bits() < 128 =>
+            {
+                Ok(self.float_lane(reg, fp, index))
+            }
+            SIMDRegisterElements(_, reg, size) | SIMDRegister(size, reg)
+                if scalar(size) == ty && u32::from(i) * ty.bits() < 128 =>
+            {
+                Ok(self.float_lane(reg, fp, i))
+            }
+            ImmediateDouble(d) if fp == types::F32 => Ok(self.builder.ins().f32const(d as f32)),
+            ImmediateDouble(d) => Ok(self.builder.ins().f64const(d)),
+            _ => self.element(op, ty, i),
+        }
+    }
+
+    /// `MOVI`, `MVNI`, `DUP`, vector `FMOV`, and `ORR` and `BIC` of an immediate.
+    fn simd_move(&mut self, op: Opcode, dst: Operand, a: Operand) -> crate::Result<()> {
+        let Shape { reg, ty, lanes } = Shape::decode(dst)?;
+        if lanes == 1 && matches!(op, FMOV | DUP) {
+            let val = self.moved_element(a, ty, 0)?;
+            self.put_lanes(reg, ty, &[val]);
+            return Ok(());
+        }
+        let bits = u32::from(lanes) * ty.bits();
+        let mut val = self.element(a, ty, 0)?;
+        if matches!(op, MVNI | BIC) {
+            val = self.builder.ins().bnot(val);
+        }
+        if self.state.v_hi.is_none() && bits == 128 {
+            let packed = ty.by(128 / ty.bits()).unwrap();
+            let mut v = self.builder.ins().splat(packed, val);
+            if matches!(op, ORR | BIC) {
+                let prev = self.packed(reg, packed);
+                v = if op == ORR {
+                    self.builder.ins().bor(prev, v)
+                } else {
+                    self.builder.ins().band(prev, v)
+                };
+            }
+            self.put_packed(reg, v);
+            return Ok(());
+        }
+        let mut values = vec![val; lanes as usize];
+        if matches!(op, ORR | BIC) {
+            for (i, lane) in values.iter_mut().enumerate() {
+                let prev = self.lane(reg, ty, i as u8);
+                *lane = if op == ORR {
+                    self.builder.ins().bor(prev, val)
+                } else {
+                    self.builder.ins().band(prev, val)
+                };
+            }
+        }
+        self.put_lanes(reg, ty, &values);
+        Ok(())
+    }
+
     pub(super) fn handle_simd(&mut self, instr: &A64Instr) -> crate::Result<()> {
         let op = instr.inst.opcode;
         let [dst, a, b, c] = instr.inst.operands;
@@ -232,33 +365,12 @@ impl Lifter64<'_> {
                 if u32::from(index) * ty.bits() >= 128 {
                     return Err(unsupported(op));
                 }
-                let val = self.element(a, ty, 0)?;
+                let val = self.moved_element(a, ty, 0)?;
                 self.insert_lane(rd, ty, index, val);
                 Ok(())
             }
             (FMOV | MOVI | MVNI | DUP, ..) | (ORR | BIC, _, ImmShift(..)) => {
-                let Shape { reg, ty, lanes } = Shape::decode(dst)?;
-                let mut val = self.element(a, ty, 0)?;
-                if matches!(op, MVNI | BIC) {
-                    val = self.builder.ins().bnot(val);
-                }
-                let mut values = vec![val; lanes as usize];
-                if matches!(op, ORR | BIC) {
-                    for (i, lane) in values.iter_mut().enumerate() {
-                        let prev = self.lane(reg, ty, i as u8);
-                        *lane = if op == ORR {
-                            self.builder.ins().bor(prev, val)
-                        } else {
-                            self.builder.ins().band(prev, val)
-                        };
-                    }
-                } else if self.state.v_hi.is_none() && u32::from(lanes) * ty.bits() == 128 {
-                    let v = self.builder.ins().splat(ty.by(lanes.into()).unwrap(), val);
-                    self.put_packed(reg, v);
-                    return Ok(());
-                }
-                self.put_lanes(reg, ty, &values);
-                Ok(())
+                self.simd_move(op, dst, a)
             }
             (FRECPE | FRECPX | FRSQRTE | URECPE | URSQRTE | FRECPS | FRSQRTS | FMULX, ..) => {
                 self.reciprocal_op(op, Shape::decode(dst)?, a, b)
@@ -287,8 +399,8 @@ impl Lifter64<'_> {
                 let ConditionCode(cc) = c else {
                     return Err(unsupported(op));
                 };
-                let lhs = self.element(a, ty, 0)?;
-                let rhs = self.element(b, ty, 0)?;
+                let lhs = self.moved_element(a, ty, 0)?;
+                let rhs = self.moved_element(b, ty, 0)?;
                 let take = self.eval_condition(cc);
                 let result = self.builder.ins().select(take, lhs, rhs);
                 self.put_lanes(reg, ty, &[result]);

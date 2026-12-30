@@ -114,8 +114,9 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   flag (`ADDS`, `SUBS`, `ANDS`, `FCMP`, or a conditional compare after any of them) compares
   that instruction's operands instead of combining flags, and an `ADC` or `SBC` right after
   `ADDS` or `SUBS` takes its carry from a 128-bit operation.
-* `use_vector_xmm` selects packed 128-bit V registers and enables vector pinning. Some
-  full-width operations use vector IR directly. With `Spec::PairwiseMultiplyAdd`, full-width
+* `use_vector_xmm` selects packed 128-bit V registers and enables vector pinning.
+  Scalar floating-point values then stay in vector registers. Some full-width operations use
+  vector IR directly. With `Spec::PairwiseMultiplyAdd`, full-width
   SDOT and UDOT widen the products and reduce in 32-bit lanes. Indexed native FP multiplies
   broadcast the selected element. The split representation uses two 64-bit
   halves per V register and supports targets without vector lowering. Lazy vector links
@@ -141,7 +142,7 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
 ## Verification and references
 
 ```sh
-cargo test --release --locked --features testkit,unicorn-oracle --test aarch64_basic_tests --test aarch64_decode_execution_tests --test aarch64_link_tests --test aarch64_simd_tests --test aarch64_fusion_tests
+cargo test --release --locked --features testkit,unicorn-oracle --test aarch64_basic_tests --test aarch64_decode_execution_tests --test aarch64_link_tests --test aarch64_simd_tests --test aarch64_packed_tests --test aarch64_fusion_tests
 cargo run --release --locked --features testkit --example aarch64_links
 ```
 

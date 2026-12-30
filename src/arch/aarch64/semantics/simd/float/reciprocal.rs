@@ -342,6 +342,7 @@ impl Lifter64<'_> {
             let lhs = self.v_cast(a, fp);
             let product = self.builder.ins().fmul(lhs, rhs);
             let product = self.fix_nan(product, &[lhs, rhs], ty);
+            let product = self.v_cast(product, ty);
             let special = self.builder.ins().bor(mask_a, mask_b);
             let signs = self.builder.ins().bxor(x, y);
             let sign = self.builder.ins().band_imm_u(signs, fmt.sign());

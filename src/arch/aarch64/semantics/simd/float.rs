@@ -66,7 +66,7 @@ fn float_type(bits: Type) -> crate::Result<Type> {
 impl Lifter64<'_> {
     fn float_element(&mut self, src: Operand, bits: Type, i: u8) -> crate::Result<Value> {
         let ty = float_type(bits)?;
-        let value = self.element(src, bits, i)?;
+        let value = self.moved_element(src, bits, i)?;
         Ok(self.v_cast(value, ty))
     }
 
@@ -122,10 +122,10 @@ impl Lifter64<'_> {
     /// A64 prioritizes signaling inputs, then quiet inputs, each in operand order.
     /// An invalid operation with no NaN input produces the positive default NaN.
     fn fix_nan(&mut self, result: Value, inputs: &[Value], bits: Type) -> Value {
-        let raw = self.v_cast(result, bits);
         if self.fp_environment().is_native() {
-            return raw;
+            return result;
         }
+        let raw = self.v_cast(result, bits);
         let (infinity, quiet) = if bits == types::I32 {
             (i64::from(f32::INFINITY.to_bits()), 1i64 << 22)
         } else {
@@ -216,9 +216,8 @@ impl Lifter64<'_> {
         self.builder.ins().icmp_imm_u(IntCC::Equal, kept, quiet_nan)
     }
 
-    /// The bits of `x op y`.
+    /// `x op y`, or its bits.
     fn float_binary(&mut self, op: Opcode, x: Value, y: Value, ty: Type) -> crate::Result<Value> {
-        let sign = 1i64 << (ty.bits() - 1);
         let value = match op {
             FADD => self.builder.ins().fadd(x, y),
             FSUB | FABD => self.builder.ins().fsub(x, y),
@@ -242,19 +241,24 @@ impl Lifter64<'_> {
             }
             _ => return Err(unsupported(op)),
         };
-        let raw = self.fix_nan(value, &[x, y], ty);
-        Ok(match op {
-            FNMUL => self.builder.ins().bxor_imm_u(raw, sign),
-            FABD => self.builder.ins().band_imm_u(raw, !sign),
-            _ => raw,
+        let result = self.fix_nan(value, &[x, y], ty);
+        if !matches!(op, FNMUL | FABD) {
+            return Ok(result);
+        }
+        let fp = self.builder.func.dfg.value_type(x);
+        let result = self.v_cast(result, fp);
+        Ok(if op == FNMUL {
+            self.builder.ins().fneg(result)
+        } else {
+            self.builder.ins().fabs(result)
         })
     }
 
-    /// The bits of `z + x * y`, rounded once.
+    /// `z + x * y` rounded once, or its bits.
     fn fused(&mut self, x: Value, y: Value, z: Value, ty: Type) -> Value {
         let value = self.builder.ins().fma(x, y, z);
         if self.fp_environment().is_native() {
-            return self.v_cast(value, ty);
+            return value;
         }
         let raw = self.fix_nan(value, &[z, x, y], ty);
         // Infinity times zero is invalid even where the addend is a quiet NaN.
@@ -307,7 +311,7 @@ impl Lifter64<'_> {
         let mut values = Vec::new();
         for source in [a, b].into_iter().filter(|&op| op != Nothing) {
             for i in 0..Shape::decode(source)?.lanes {
-                values.push(self.element(source, ty, i)?);
+                values.push(self.float_element(source, ty, i)?);
             }
         }
         while values.len() > lanes.into() {
@@ -334,19 +338,19 @@ impl Lifter64<'_> {
             for i in 0..dst.lanes {
                 let x = self.float_element(a, from, if upper { i + dst.lanes } else { i })?;
                 let wide = self.builder.ins().fpromote(fp, x);
-                values.push(self.v_cast(wide, dst.ty));
+                values.push(wide);
             }
         } else {
             let lanes = Shape::decode(a)?.lanes;
             if upper {
                 for i in 0..lanes {
-                    values.push(self.lane(dst.reg, dst.ty, i));
+                    values.push(self.float_lane(dst.reg, fp, i));
                 }
             }
             for i in 0..lanes {
                 let x = self.float_element(a, from, i)?;
                 let narrow = self.builder.ins().fdemote(fp, x);
-                values.push(self.v_cast(narrow, dst.ty));
+                values.push(narrow);
             }
         }
         self.put_lanes(dst.reg, dst.ty, &values);
@@ -428,15 +432,14 @@ impl Lifter64<'_> {
                     } else {
                         self.builder.ins().fcvt_from_uint(fp, src)
                     };
-                    let val = match scale {
+                    match scale {
                         // Exact: no quotient is small enough to be denormal.
                         Some(scale) => {
                             let factor = self.float_constant(fp, scale.recip());
                             self.builder.ins().fmul(val, factor)
                         }
                         None => val,
-                    };
-                    self.v_cast(val, ty)
+                    }
                 }
                 FCVTNS | FCVTNU | FCVTPS | FCVTPU | FCVTMS | FCVTMU | FCVTZS | FCVTZU | FCVTAS
                 | FCVTAU => {
@@ -472,12 +475,11 @@ impl Lifter64<'_> {
                 }
                 FCVT => {
                     let src = self.float_element(a, Shape::decode(a)?.ty, i)?;
-                    let val = if ty == types::I32 {
+                    if ty == types::I32 {
                         self.builder.ins().fdemote(fp, src)
                     } else {
                         self.builder.ins().fpromote(fp, src)
-                    };
-                    self.v_cast(val, ty)
+                    }
                 }
                 FSQRT => {
                     let x = self.float_element(a, ty, i)?;
