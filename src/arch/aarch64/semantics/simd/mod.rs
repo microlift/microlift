@@ -3,6 +3,7 @@
 mod crypto;
 mod float;
 mod integer;
+mod packed;
 mod saturating;
 mod table;
 mod transfer;
@@ -305,11 +306,20 @@ impl Lifter64<'_> {
             return Ok(());
         }
         let bits = u32::from(lanes) * ty.bits();
+        if let SIMDRegisterElementsLane(_, rn, size, index) = a
+            && self.packs_simd()
+            && scalar(size) == ty
+            && u32::from(index) * ty.bits() < 128
+        {
+            let v = self.broadcast_lane(rn, ty, index);
+            self.put_sized(reg, v, bits);
+            return Ok(());
+        }
         let mut val = self.element(a, ty, 0)?;
         if matches!(op, MVNI | BIC) {
             val = self.builder.ins().bnot(val);
         }
-        if self.state.v_hi.is_none() && bits == 128 {
+        if self.state.v_hi.is_none() && (bits == 128 || self.packs_simd()) {
             let packed = ty.by(128 / ty.bits()).unwrap();
             let mut v = self.builder.ins().splat(packed, val);
             if matches!(op, ORR | BIC) {
@@ -319,8 +329,11 @@ impl Lifter64<'_> {
                 } else {
                     self.builder.ins().band(prev, v)
                 };
+            } else if self.constant(val) == Some(0) {
+                self.put_packed(reg, v);
+                return Ok(());
             }
-            self.put_packed(reg, v);
+            self.put_sized(reg, v, bits);
             return Ok(());
         }
         let mut values = vec![val; lanes as usize];

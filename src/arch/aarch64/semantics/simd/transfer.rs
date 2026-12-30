@@ -17,11 +17,7 @@ impl Lifter64<'_> {
         }
         if matches!(size, Size::S | Size::D) && self.state.v_hi.is_none() {
             let ty = scalar(size);
-            let fp = if size == Size::S {
-                types::F32
-            } else {
-                types::F64
-            };
+            let fp = packed::float_lane_type(ty);
             if load {
                 let v = self.builder.ins().load(fp, flags, addr, offset);
                 self.put_lanes(reg, ty, &[v]);

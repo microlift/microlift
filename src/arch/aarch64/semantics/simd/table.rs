@@ -46,13 +46,7 @@ impl Lifter64<'_> {
                 let old = self.packed(dst.reg, ty);
                 v = self.builder.ins().bitselect(mask, v, old);
             }
-            if dst.lanes == 8 {
-                let v = self.v_cast(v, types::I64X2);
-                let low = self.builder.ins().extractlane(v, 0);
-                self.put_lanes(dst.reg, types::I64, &[low]);
-            } else {
-                self.put_packed(dst.reg, v);
-            }
+            self.put_sized(dst.reg, v, dst.bits());
             return Ok(());
         }
         let mut chunks = Vec::new();

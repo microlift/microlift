@@ -37,7 +37,7 @@ A `Specialization` is a `SpecTarget` plus a set of `Spec`s. Build it target-firs
 * Vector specs need `use_vector_xmm`.
 * `IntegerOverflowFlags` needs `eliminate_dead_flags`.
 * `SpinLoopHint` needs nothing.
-* `HostNaN` and `LoadStorePair` are for the [AArch64 guest](aarch64.md#register-and-fp-options) on an AArch64 host. Neither needs `use_vector_xmm`.
+* `PackedSimd`, `HostNaN` and `LoadStorePair` are for the [AArch64 guest](aarch64.md#register-and-fp-options) on an AArch64 host. The last two do not need `use_vector_xmm`.
 
 A specialization may not change a single result bit. `specialize_tests` and the Unicorn oracle enforce this.
 

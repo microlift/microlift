@@ -115,16 +115,19 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   that instruction's operands instead of combining flags, and an `ADC` or `SBC` right after
   `ADDS` or `SUBS` takes its carry from a 128-bit operation.
 * `use_vector_xmm` selects packed 128-bit V registers and enables vector pinning.
-  Scalar floating-point values then stay in vector registers. Some full-width operations use
-  vector IR directly. With `Spec::PairwiseMultiplyAdd`, full-width
-  SDOT and UDOT widen the products and reduce in 32-bit lanes. Indexed native FP multiplies
-  broadcast the selected element. The split representation uses two 64-bit
+  Scalar floating-point values then stay in vector registers. Without the specializations below,
+  most vector instructions are still lifted lane by lane, except some full-width operations.
+  With `Spec::PairwiseMultiplyAdd`, full-width SDOT and UDOT widen the products and reduce in
+  32-bit lanes. The split representation uses two 64-bit
   halves per V register and supports targets without vector lowering. Lazy vector links
   use V0-V15 in order on AArch64 PIC code. Keep host call frames disabled in that mode.
-* An AArch64 host gets two more [specializations](optimization.md#target-specialization), so build
-  the config with `Specialization::for_isa` or `::host`. `HostNaN` leaves choosing and quieting
-  NaNs to the host outside `FpEnvironment::Native`, which never needs it. `LoadStorePair` moves
-  two X registers in one access.
+* An AArch64 host gets three more [specializations](optimization.md#target-specialization), so build
+  the config with `Specialization::for_isa` or `::host`. `PackedSimd` lifts integer vector
+  instructions and permutations on whole registers. A 64-bit form runs at full width and clears
+  the upper half of its result. `HostNaN` leaves choosing and quieting NaNs to the host outside
+  `FpEnvironment::Native`, which never needs it. `LoadStorePair` moves two X registers in one
+  access. Saturating arithmetic, shifts by register, `CLZ`, `CLS`, `RBIT`, structure transfers and
+  floating-point vectors remain lane by lane.
 * Integer saturation sets FPSR.QC (bit 27) in both FP modes. Any saturated lane sets
   the bit, and it stays set until explicitly cleared. [Long doubling multiply-add](https://www.scs.stanford.edu/~zyedidia/arm64/sqdmlal_advsimd_vec.html)
   can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)

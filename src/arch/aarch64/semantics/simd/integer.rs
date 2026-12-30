@@ -11,38 +11,62 @@ pub(super) fn shift_count(op: Operand) -> crate::Result<i64> {
     }
 }
 
-impl Lifter64<'_> {
-    /// Keep products in 16 bits, then sum in 32 bits so no intermediate saturates.
-    /// The AArch64 backend recognizes this tree as SDOT on DotProd targets.
-    fn packed_dot(&mut self, reg: u16, rn: u16, rm: u16, signed: bool) {
-        let a = self.packed(rn, types::I8X16);
-        let b = self.packed(rm, types::I8X16);
-        let acc = self.packed(reg, types::I32X4);
-        let widen = |this: &mut Self, x| {
-            if signed {
-                [
-                    this.builder.ins().swiden_low(x),
-                    this.builder.ins().swiden_high(x),
-                ]
-            } else {
-                [
-                    this.builder.ins().uwiden_low(x),
-                    this.builder.ins().uwiden_high(x),
-                ]
-            }
-        };
-        let [a0, a1] = widen(self, a);
-        let [b0, b1] = widen(self, b);
-        let [lo, hi] = [(a0, b0), (a1, b1)].map(|(x, y)| {
-            let product = self.builder.ins().imul(x, y);
-            let [low, high] = widen(self, product);
-            self.builder.ins().iadd_pairwise(low, high)
-        });
-        let sum = self.builder.ins().iadd_pairwise(lo, hi);
-        let result = self.builder.ins().iadd(sum, acc);
-        self.put_packed(reg, result);
-    }
+/// A widening operation on the upper halves of its narrow sources.
+pub(super) fn is_upper_long(op: Opcode) -> bool {
+    matches!(
+        op,
+        SSHLL2
+            | USHLL2
+            | SHLL2
+            | SADDL2
+            | UADDL2
+            | SSUBL2
+            | USUBL2
+            | SADDW2
+            | UADDW2
+            | SSUBW2
+            | USUBW2
+            | SMULL2
+            | UMULL2
+            | SMLAL2
+            | UMLAL2
+            | SMLSL2
+            | UMLSL2
+            | SABDL2
+            | UABDL2
+            | SABAL2
+            | UABAL2
+    )
+}
 
+/// A widening operation that sign-extends.
+pub(super) fn is_signed_long(op: Opcode) -> bool {
+    matches!(
+        op,
+        SSHLL
+            | SSHLL2
+            | SADDL
+            | SADDL2
+            | SSUBL
+            | SSUBL2
+            | SADDW
+            | SADDW2
+            | SSUBW
+            | SSUBW2
+            | SMULL
+            | SMULL2
+            | SMLAL
+            | SMLAL2
+            | SMLSL
+            | SMLSL2
+            | SABDL
+            | SABDL2
+            | SABAL
+            | SABAL2
+    )
+}
+
+impl Lifter64<'_> {
     pub(super) fn simd_integer(
         &mut self,
         op: Opcode,
@@ -51,6 +75,9 @@ impl Lifter64<'_> {
         b: Operand,
         c: Operand,
     ) -> crate::Result<()> {
+        if self.packed_integer(op, dst, a, b, c)? {
+            return Ok(());
+        }
         let Shape { reg, ty, lanes } = dst;
         if self.state.v_hi.is_none()
             && matches!(op, SDOT | UDOT)
@@ -63,7 +90,10 @@ impl Lifter64<'_> {
                 SIMDRegisterElements(Size::Q, rm, Size::B),
             ) = (a, b)
         {
-            self.packed_dot(reg, rn, rm, op == SDOT);
+            let [x, y] = [rn, rm].map(|reg| self.packed(reg, types::I8X16));
+            let acc = self.packed(reg, types::I32X4);
+            let result = self.dot_product(x, y, acc, op == SDOT);
+            self.put_packed(reg, result);
             return Ok(());
         }
         if self.state.v_hi.is_none()
@@ -193,7 +223,16 @@ impl Lifter64<'_> {
         Ok(())
     }
 
-    fn binary(
+    /// The destination's old value, whole where `ty` is a vector.
+    fn previous(&mut self, dst: Shape, ty: Type, i: u8) -> Value {
+        if ty.is_vector() {
+            self.packed(dst.reg, ty)
+        } else {
+            self.lane(dst.reg, ty, i)
+        }
+    }
+
+    pub(super) fn binary(
         &mut self,
         op: Opcode,
         dst: Shape,
@@ -202,13 +241,6 @@ impl Lifter64<'_> {
         y: Value,
     ) -> crate::Result<Value> {
         let ty = self.builder.func.dfg.value_type(x);
-        let prev = |this: &mut Self| {
-            if ty.is_vector() {
-                this.packed(dst.reg, ty)
-            } else {
-                this.lane(dst.reg, ty, i)
-            }
-        };
         Ok(match op {
             ADD | ADDP | ADDV | SADDLV | UADDLV => self.builder.ins().iadd(x, y),
             SUB => self.builder.ins().isub(x, y),
@@ -218,7 +250,7 @@ impl Lifter64<'_> {
             ORN => self.builder.ins().bor_not(x, y),
             BIC => self.builder.ins().band_not(x, y),
             BSL | BIT | BIF => {
-                let d = prev(self);
+                let d = self.previous(dst, ty, i);
                 let (mask, yes, no) = match op {
                     BSL => (d, x, y),
                     BIT => (y, x, d),
@@ -230,7 +262,7 @@ impl Lifter64<'_> {
             }
             MUL => self.builder.ins().imul(x, y),
             MLA | MLS => {
-                let d = prev(self);
+                let d = self.previous(dst, ty, i);
                 let product = self.builder.ins().imul(x, y);
                 if op == MLA {
                     self.builder.ins().iadd(d, product)
@@ -250,7 +282,7 @@ impl Lifter64<'_> {
                 };
                 let diff = self.builder.ins().isub(hi, lo);
                 if matches!(op, SABA | UABA) {
-                    let d = prev(self);
+                    let d = self.previous(dst, ty, i);
                     self.builder.ins().iadd(d, diff)
                 } else {
                     diff
@@ -384,53 +416,8 @@ impl Lifter64<'_> {
         a: Operand,
         b: Operand,
     ) -> crate::Result<Value> {
-        let high = matches!(
-            op,
-            SSHLL2
-                | USHLL2
-                | SHLL2
-                | SADDL2
-                | UADDL2
-                | SSUBL2
-                | USUBL2
-                | SADDW2
-                | UADDW2
-                | SSUBW2
-                | USUBW2
-                | SMULL2
-                | UMULL2
-                | SMLAL2
-                | UMLAL2
-                | SMLSL2
-                | UMLSL2
-                | SABDL2
-                | UABDL2
-                | SABAL2
-                | UABAL2
-        );
-        let signed = matches!(
-            op,
-            SSHLL
-                | SSHLL2
-                | SADDL
-                | SADDL2
-                | SSUBL
-                | SSUBL2
-                | SADDW
-                | SADDW2
-                | SSUBW
-                | SSUBW2
-                | SMULL
-                | SMULL2
-                | SMLAL
-                | SMLAL2
-                | SMLSL
-                | SMLSL2
-                | SABDL
-                | SABDL2
-                | SABAL
-                | SABAL2
-        );
+        let high = is_upper_long(op);
+        let signed = is_signed_long(op);
         let ty = dst.ty;
         let narrow = ty.half_width().unwrap();
         let index = if high { i + dst.lanes } else { i };
@@ -448,6 +435,19 @@ impl Lifter64<'_> {
         }
         let y = self.element(b, narrow, index)?;
         let y = self.extend_lane(y, ty, signed);
+        self.combine_long(op, dst, i, x, y)
+    }
+
+    /// The result of a widening operation on extended operands, for lane `i` or all of them.
+    pub(super) fn combine_long(
+        &mut self,
+        op: Opcode,
+        dst: Shape,
+        i: u8,
+        x: Value,
+        y: Value,
+    ) -> crate::Result<Value> {
+        let ty = self.builder.func.dfg.value_type(x);
         let value = match op {
             SADDL | SADDL2 | UADDL | UADDL2 | SADDW | SADDW2 | UADDW | UADDW2 => {
                 self.builder.ins().iadd(x, y)
@@ -463,11 +463,11 @@ impl Lifter64<'_> {
         };
         Ok(match op {
             SABAL | SABAL2 | UABAL | UABAL2 | SMLAL | SMLAL2 | UMLAL | UMLAL2 => {
-                let prev = self.lane(dst.reg, ty, i);
+                let prev = self.previous(dst, ty, i);
                 self.builder.ins().iadd(prev, value)
             }
             SMLSL | SMLSL2 | UMLSL | UMLSL2 => {
-                let prev = self.lane(dst.reg, ty, i);
+                let prev = self.previous(dst, ty, i);
                 self.builder.ins().isub(prev, value)
             }
             _ => value,
