@@ -1597,6 +1597,8 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     pub jump_tables: HashMap<u64, JumpTableInfo>,
     /// Entry-dispatch arm addresses, ascending ([`LiftedCode::resume_points`]).
     pub emitted_resume_points: Vec<u64>,
+    /// The function starts at its one resume point without checking the PC.
+    sole_entry: bool,
     /// What this function of a split region covers; `None` lifts the whole region.
     part: Option<split::Part>,
     /// Where calls to inside this function return to.
@@ -1801,6 +1803,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             source_map: SourceLocMap::default(),
             jump_tables: HashMap::new(),
             emitted_resume_points: Vec::new(),
+            sole_entry: false,
             part: None,
             internal_returns: BTreeSet::new(),
             exit_resumes: FxHashSet::default(),
@@ -2226,6 +2229,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             analysis_call_targets: std::mem::take(&mut self.analysis_call_targets),
             source_map: self.source_map,
             resume_points: std::mem::take(&mut self.emitted_resume_points),
+            sole_entry: self.sole_entry,
             lift_base: self.lift_base,
             covered: without_ranges(
                 std::mem::take(&mut self.covered),
@@ -4267,8 +4271,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 }
             }
 
-            if self.part.is_some() && self.emitted_resume_points.len() == 1 {
-                // Links to a part name its resume point, and the router checked the host's PC.
+            let linked = self.part.is_some() || self.pinned();
+            if linked && self.emitted_resume_points[..] == [entries[0]] {
+                // Links name a resume point, and the router or thunk checked the host's PC.
+                self.sole_entry = true;
                 self.builder.ins().jump(start_block, &[]);
             } else {
                 self.emit_entry_dispatch(switch, start_block);
