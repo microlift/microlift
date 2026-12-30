@@ -345,12 +345,14 @@ impl RegisterContext {
 impl std::ops::Deref for RegisterContext {
     type Target = ControlHeader;
 
+    #[inline]
     fn deref(&self) -> &ControlHeader {
         &self.control
     }
 }
 
 impl std::ops::DerefMut for RegisterContext {
+    #[inline]
     fn deref_mut(&mut self) -> &mut ControlHeader {
         &mut self.control
     }

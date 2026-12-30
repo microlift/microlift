@@ -120,12 +120,14 @@ impl Aarch64RegisterContext {
 impl std::ops::Deref for Aarch64RegisterContext {
     type Target = ControlHeader;
 
+    #[inline]
     fn deref(&self) -> &ControlHeader {
         &self.control
     }
 }
 
 impl std::ops::DerefMut for Aarch64RegisterContext {
+    #[inline]
     fn deref_mut(&mut self) -> &mut ControlHeader {
         &mut self.control
     }

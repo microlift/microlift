@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicPtr;
 
 use cranelift_codegen::ir::{AbiParam, Signature, types};
 
+use crate::core::pin::{PinnedReg, RegClass};
 use crate::core::symbol::{DataTarget, HostSymbol, RUNTIME_PROVIDER};
 use crate::os::get_host_calling_conv;
 
@@ -57,20 +58,32 @@ pub enum BridgeTarget {
 pub struct BridgeEffects {
     /// Stored before the call; the stack pointer is always stored.
     pub reads: RegMask,
-    /// Reloaded after a `0` return; not re-stored on the non-zero path (the bridge's values win).
+    /// Reloaded after a `0` return.
     pub writes: RegMask,
+    /// Not re-stored on the non-zero path, where the bridge's values win. Of these, what the
+    /// region changed and `reads` leaves out is lost there. [`Self::writes`] unless
+    /// [set](Self::with_exit_writes).
+    pub exit_writes: RegMask,
 }
 
 impl BridgeEffects {
     pub const fn full() -> Self {
-        Self {
-            reads: RegMask::ALL,
-            writes: RegMask::ALL,
-        }
+        Self::new(RegMask::ALL, RegMask::ALL)
     }
 
     pub const fn new(reads: RegMask, writes: RegMask) -> Self {
-        Self { reads, writes }
+        Self {
+            reads,
+            writes,
+            exit_writes: writes,
+        }
+    }
+
+    /// For a bridge that returns non-zero to move the guest somewhere else, with registers
+    /// it leaves alone when it returns `0`.
+    pub const fn with_exit_writes(mut self, exit_writes: RegMask) -> Self {
+        self.exit_writes = exit_writes;
+        self
     }
 }
 
@@ -180,6 +193,14 @@ impl RegMask {
 
     pub const fn has_vec(self, idx: u8) -> bool {
         self.vecs & (1u32 << idx) != 0
+    }
+
+    pub(crate) fn has(self, reg: PinnedReg) -> bool {
+        let index = reg.index as u8;
+        match reg.class {
+            RegClass::Gpr => self.has_gpr(index),
+            RegClass::Vector => self.has_vec(index),
+        }
     }
 
     pub const fn is_empty(self) -> bool {

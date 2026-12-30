@@ -178,6 +178,42 @@ fn undeclared_state_survives_an_exiting_bridge() {
     assert_eq!(out.ctx.r12, 0x7777);
 }
 
+/// Moves `rbx`, which it does not declare, and returns `rdi`.
+unsafe extern "C" fn bridge_transfer(ctx: *mut RegisterContext, _va: u64) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    ctx.rbx = 0x99;
+    ctx.exit_reason = ExitReason::Interrupt as u32;
+    ctx.rdi as u32
+}
+
+#[test]
+fn a_bridge_owns_the_registers_it_declares_for_its_exits_only_when_it_exits() {
+    use iced_x86::Register;
+    use microlift::arch::x86_64::abi::gpr_mask;
+
+    let code = [
+        0xBB, 0x55, 0x55, 0x00, 0x00, // mov ebx, 0x5555
+        0xE8, 0xF6, 0x0F, 0x00, 0x00, // call 0x2000
+        0xC3, // ret
+    ];
+    let effects = BridgeEffects::new(gpr_mask(&[Register::RDI]), gpr_mask(&[Register::RAX]))
+        .with_exit_writes(RegMask::ALL);
+    for (exits, exit, rbx) in [
+        (0, ExitReason::Return, 0x5555),
+        (1, ExitReason::Interrupt, 0x99),
+    ] {
+        let bridge =
+            BridgeImport::direct("transfer", bridge_transfer as _).with_effects(effects);
+        let out = LiftTest::new(&code)
+            .no_unicorn()
+            .reg(|c| c.rdi = exits)
+            .with_config(|c| c.register_bridge_import(IMPORT_VA, bridge))
+            .run();
+        assert_eq!(out.exit, exit);
+        assert_eq!(out.ctx.rbx, rbx, "returned {exits}");
+    }
+}
+
 #[derive(Debug)]
 struct OneShotRegistry {
     va: u64,

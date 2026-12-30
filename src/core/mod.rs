@@ -1990,6 +1990,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// [`Self::publish_pinned`] without the unplaced slots, for host code that by contract
     /// reads none of the state they encode or has already received it via a masked sync.
     pub fn publish_pinned_registers(&mut self) -> crate::Result<()> {
+        self.publish_pinned_registers_outside(bridge::RegMask::NONE)
+    }
+
+    /// [`Self::publish_pinned_registers`], without those in `published`.
+    pub(crate) fn publish_pinned_registers_outside(
+        &mut self,
+        published: bridge::RegMask,
+    ) -> crate::Result<()> {
         if !self.pinned() {
             return Ok(());
         }
@@ -1999,6 +2007,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let Some(offset) = A::pinned_slot_offset(reg) else {
                 continue;
             };
+            if published.has(reg) {
+                continue;
+            }
             let val = self.builder.use_var(var);
             self.ctx_store(val, ctx_ptr, offset);
         }

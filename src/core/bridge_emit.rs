@@ -47,7 +47,7 @@ impl<A: GuestArch> LiftEngine<'_, A> {
         if reads == RegMask::ALL {
             self.publish_side_stack();
         } else {
-            self.publish_pinned_registers()?;
+            self.publish_pinned_registers_outside(reads)?;
         }
         self.flush_rip_and_reason(pc, reason)?;
 
@@ -74,7 +74,7 @@ impl<A: GuestArch> LiftEngine<'_, A> {
         // Undeclared registers are live in SSA and authoritative; declared clobbers are already in the context.
         self.builder.switch_to_block(exit_block);
         self.builder.seal_block(exit_block);
-        A::publish(self, effects.writes.complement())?;
+        A::publish(self, effects.exit_writes.complement())?;
         self.reload_pinned()?;
         if self.uses_side_stack() {
             self.emit_bridge_called(handled, pc.is_none());
