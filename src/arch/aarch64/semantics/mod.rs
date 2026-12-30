@@ -345,7 +345,7 @@ impl<'a> Lifter64<'a> {
         let var = if num == ZR {
             self.state.sp
         } else {
-            self.state.gprs[&num]
+            self.state.gprs[usize::from(num)]
         };
         let full = self.builder.use_var(var);
         if ty == types::I64 {
@@ -384,7 +384,8 @@ impl<'a> Lifter64<'a> {
             self.builder.def_var(self.state.sp, full);
             self.mark_written(SP_SLOT);
         } else {
-            self.builder.def_var(self.state.gprs[&num], full);
+            self.builder
+                .def_var(self.state.gprs[usize::from(num)], full);
             self.mark_written(RegSlot::Gpr(num as u8));
         }
     }
@@ -448,7 +449,7 @@ impl<'a> Lifter64<'a> {
         self.state.flag_source = None;
         self.state.flags_dirty = true;
         self.record_flag_value(v8);
-        self.builder.def_var(self.state.flags[&flag], v8);
+        self.builder.def_var(self.state.flag(flag), v8);
         let idx = FLAG_ORDER
             .iter()
             .position(|&f| f == flag)
@@ -457,7 +458,7 @@ impl<'a> Lifter64<'a> {
     }
 
     fn get_flag(&mut self, flag: Nzcv) -> Value {
-        self.builder.use_var(self.state.flags[&flag])
+        self.builder.use_var(self.state.flag(flag))
     }
 
     /// Sets N and Z from `result`.

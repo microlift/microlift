@@ -22,7 +22,7 @@ impl Lifter64<'_> {
                 visit(
                     self,
                     RegSlot::Gpr(reg as u8),
-                    self.state.gprs[&reg],
+                    self.state.gprs[usize::from(reg)],
                     types::I64,
                     State::get_gpr_offset(reg),
                 );
@@ -42,7 +42,7 @@ impl Lifter64<'_> {
                 visit(
                     self,
                     RegSlot::Flag(i as u8),
-                    self.state.flags[&flag],
+                    self.state.flag(flag),
                     types::I8,
                     State::get_flag_offset(flag),
                 );

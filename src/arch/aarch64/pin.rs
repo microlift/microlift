@@ -90,7 +90,7 @@ impl Lifter64<'_> {
         if let Some(vars) = self.state.lazy_flags {
             let slots = vars.map(|v| self.builder.use_var(v));
             for (flag, val) in FLAG_ORDER.into_iter().zip(decode(&mut self.builder, slots)) {
-                self.builder.def_var(self.state.flags[&flag], val);
+                self.builder.def_var(self.state.flag(flag), val);
                 self.record_flag_value(val);
             }
             self.state.flags_dirty = false;
@@ -101,7 +101,7 @@ impl Lifter64<'_> {
         if let Some(vars) = self.state.lazy_flags
             && self.state.flags_dirty
         {
-            let values = FLAG_ORDER.map(|f| self.builder.use_var(self.state.flags[&f]));
+            let values = FLAG_ORDER.map(|f| self.builder.use_var(self.state.flag(f)));
             let bits = pack(&mut self.builder, values);
             let zero = self.builder.ins().iconst(types::I64, 0);
             let tag = self.builder.ins().iconst(types::I64, EXPLICIT);

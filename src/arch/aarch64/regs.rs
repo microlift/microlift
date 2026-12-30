@@ -4,7 +4,6 @@ use crate::arch::aarch64::context::Aarch64RegisterContext;
 use crate::core::LifterConfig;
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, Variable};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Nzcv {
@@ -14,7 +13,7 @@ pub enum Nzcv {
     V,
 }
 
-/// X0-X30 in order; iterate this, not `Aarch64RegState::gprs`, for deterministic sync.
+/// X0-X30 in order.
 pub const GPR_ORDER: [u16; 31] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 29, 30,
@@ -30,7 +29,7 @@ pub const GPR_NAMES: [&str; 31] = [
 /// Names of [`FLAG_ORDER`].
 pub const FLAG_NAMES: [&str; 4] = ["n", "z", "c", "v"];
 
-/// Fixed order: `HashMap` iteration would change `.text` between lifts of identical bytes.
+/// Indexed by `Nzcv as usize`, like [`Aarch64RegState::flags`].
 pub const FLAG_ORDER: [Nzcv; 4] = [Nzcv::N, Nzcv::Z, Nzcv::C, Nzcv::V];
 
 /// XZR/WZR index; reads yield 0, writes are discarded.
@@ -85,9 +84,10 @@ pub struct Aarch64RegState {
     pub(crate) flags_dirty: bool,
     pub(crate) flag_source: Option<FlagSource>,
     /// X0-X30; XZR is not stored.
-    pub gprs: HashMap<u16, Variable>,
+    pub gprs: [Variable; GPR_ORDER.len()],
     pub sp: Variable,
-    pub flags: HashMap<Nzcv, Variable>,
+    /// By [`Nzcv`] discriminant; see [`Self::flag`].
+    pub flags: [Variable; FLAG_ORDER.len()],
     pub tpidr_el0: Variable,
     pub context_ptr: Variable,
     pub image_base: Variable,
@@ -99,17 +99,11 @@ impl Aarch64RegState {
     }
 
     pub fn from_config(builder: &mut FunctionBuilder, config: &LifterConfig) -> Self {
-        let mut gprs = HashMap::new();
-        for i in 0u16..31 {
-            gprs.insert(i, builder.declare_var(types::I64));
-        }
+        let gprs = std::array::from_fn(|_| builder.declare_var(types::I64));
 
         let sp = builder.declare_var(types::I64);
 
-        let mut flags = HashMap::new();
-        for &flag in &[Nzcv::N, Nzcv::Z, Nzcv::C, Nzcv::V] {
-            flags.insert(flag, builder.declare_var(types::I8));
-        }
+        let flags = std::array::from_fn(|_| builder.declare_var(types::I8));
 
         let tpidr_el0 = builder.declare_var(types::I64);
         let context_ptr = builder.declare_var(types::I64);
@@ -137,6 +131,10 @@ impl Aarch64RegState {
             context_ptr,
             image_base,
         }
+    }
+
+    pub fn flag(&self, flag: Nzcv) -> Variable {
+        self.flags[flag as usize]
     }
 
     pub fn v_offset(reg: u16) -> i32 {

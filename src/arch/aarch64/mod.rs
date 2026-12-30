@@ -110,7 +110,7 @@ impl GuestArch for Aarch64 {
         }
         match reg.class {
             RegClass::Gpr if reg.index == regs::ZR => Some(state.sp),
-            RegClass::Gpr => state.gprs.get(&reg.index).copied(),
+            RegClass::Gpr => state.gprs.get(usize::from(reg.index)).copied(),
             RegClass::Vector => state.v.get(reg.index as usize).copied(),
         }
     }
