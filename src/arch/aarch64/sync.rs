@@ -103,7 +103,7 @@ impl Lifter64<'_> {
     }
 
     pub fn load_state_from_context(&mut self) -> crate::Result<()> {
-        self.state.compare = None;
+        self.state.flag_source = None;
         self.decode_flags();
         let ctx = self.builder.use_var(self.state.context_ptr);
         self.registers(false, |lifter, _, var, ty, offset| {
@@ -147,7 +147,7 @@ impl BridgeState for Aarch64 {
     fn reload(lifter: &mut Lifter64<'_>, mask: RegMask) -> crate::Result<()> {
         let ctx = lifter.builder.use_var(lifter.state.context_ptr);
         if mask.flags {
-            lifter.state.compare = None;
+            lifter.state.flag_source = None;
             lifter.state.flags_dirty = true;
         }
         lifter.registers(true, |lifter, slot, var, ty, offset| {

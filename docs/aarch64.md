@@ -110,7 +110,9 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   `PinnedReg::vector`. The target register budget still applies. To carry deferred
   arithmetic flags across links, include all three `aarch64::pin::LAZY_FLAGS` slots.
   Host-visible flags are always decoded. The frontend also records flag definitions for
-  `eliminate_dead_flags` and fuses conditions derived from a preceding subtraction.
+  `eliminate_dead_flags`. A condition in the same block as the last instruction to write every
+  flag (`ADDS`, `SUBS`, `ANDS`, `FCMP`, or a conditional compare after any of them) compares
+  that instruction's operands instead of combining flags.
 * `use_vector_xmm` selects packed 128-bit V registers and enables vector pinning. Some
   full-width operations use vector IR directly. With `Spec::PairwiseMultiplyAdd`, full-width
   SDOT and UDOT widen the products and reduce in 32-bit lanes. Indexed native FP multiplies

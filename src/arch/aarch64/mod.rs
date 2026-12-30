@@ -177,7 +177,7 @@ impl GuestArch for Aarch64 {
     }
 
     fn block_started(lifter: &mut Lifter64<'_>) {
-        lifter.state.compare = None;
+        lifter.state.flag_source = None;
         lifter.state.flags_dirty = false;
     }
 

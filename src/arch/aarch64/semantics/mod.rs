@@ -11,13 +11,14 @@ mod simd;
 use crate::core::crypto::crc32::{Crc32Kernel, Polynomial};
 use crate::MicroliftError;
 use crate::arch::aarch64::decode::A64Instr;
-use crate::arch::aarch64::regs::{FLAG_ORDER, Nzcv, ZR};
+use crate::arch::aarch64::regs::{FLAG_ORDER, FlagGuard, FlagOrigin, FlagSource, Nzcv, ZR};
 use crate::arch::aarch64::sync::SP_SLOT;
 use crate::arch::aarch64::context::{FP_ENVIRONMENT, TPIDRRO_OFFSET};
 use crate::arch::aarch64::Lifter64;
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
+use cranelift_codegen::ir::condcodes::CondCode;
 use cranelift_codegen::ir::{InstructionData, Opcode as ClifOpcode};
 use yaxpeax_arm::armv8::a64::{Opcode, Operand, ShiftStyle, SizeCode};
 
@@ -226,6 +227,8 @@ impl<'a> Lifter64<'a> {
                 let ctx = self.builder.use_var(self.state.context_ptr);
                 self.ctx_store(val, ctx, offset);
                 self.reload_fp_environment();
+                // Repeating a comparison now could see other modes or raise its flags again.
+                self.state.flag_source = None;
                 Ok(())
             }
             Opcode::MRS if op1 == Operand::SystemReg(0x5a10) => {
@@ -442,7 +445,7 @@ impl<'a> Lifter64<'a> {
         } else {
             self.builder.ins().ireduce(types::I8, val)
         };
-        self.state.compare = None;
+        self.state.flag_source = None;
         self.state.flags_dirty = true;
         self.record_flag_value(v8);
         self.builder.def_var(self.state.flags[&flag], v8);
@@ -585,41 +588,26 @@ impl<'a> Lifter64<'a> {
         let a = self.read_reg_val(n, n_sp, ty);
         let b = self.read_source(op2, ty)?;
 
-        let native = set_flags
-            && self.config.eliminate_dead_flags
-            && self
-                .config
-                .specialization
-                .allows(crate::core::specialize::Spec::IntegerOverflowFlags);
-        let result = if native {
-            let (result, c, v) = if is_sub {
-                let (result, borrow) = self.builder.ins().usub_overflow(a, b);
-                let (_, overflow) = self.builder.ins().ssub_overflow(a, b);
-                let c = self.builder.ins().bxor_imm_u(borrow, 1);
-                (result, c, overflow)
-            } else {
-                let (result, c) = self.builder.ins().uadd_overflow(a, b);
-                let (_, overflow) = self.builder.ins().sadd_overflow(a, b);
-                (result, c, overflow)
-            };
-            self.set_nz(result, ty);
-            self.set_flag(Nzcv::C, c);
-            self.set_flag(Nzcv::V, v);
-            result
-        } else if is_sub {
+        let result = if is_sub {
             self.builder.ins().isub(a, b)
         } else {
             self.builder.ins().iadd(a, b)
         };
-
         if set_flags {
-            if !native {
-                self.set_nzcv(a, b, result, ty, is_sub);
-            }
+            self.set_nzcv(a, b, result, ty, is_sub);
             self.defer_add(result, a, b, is_sub);
-            if is_sub {
-                self.state.compare = Some((a, b));
-            }
+            self.record_flag_origin(if is_sub {
+                FlagOrigin::Subtract {
+                    lhs: a,
+                    rhs: b,
+                    result,
+                }
+            } else {
+                FlagOrigin::Add {
+                    lhs: a,
+                    result,
+                }
+            });
         }
         // The destination may be XZR (CMP); the write is then discarded.
         self.write_reg_val(d, d_sp, ty, result);
@@ -670,11 +658,12 @@ impl<'a> Lifter64<'a> {
         let zero = self.builder.ins().iconst(types::I8, 0);
         self.set_flag(Nzcv::C, zero);
         self.set_flag(Nzcv::V, zero);
+        self.record_flag_origin(FlagOrigin::Logical { result });
         self.write_reg_val(d, false, ty, result);
         Ok(())
     }
 
-    /// `CSEL Rd, Rn, Rm, cond`: `Rn` if `cond` holds, else `Rm`.
+    /// `CCMP`/`CCMN Rn, op2, #nzcv, cond`: the flags of the comparison if `cond` holds, else `nzcv`.
     fn handle_cond_compare(
         &mut self,
         lhs: Operand,
@@ -693,19 +682,60 @@ impl<'a> Lifter64<'a> {
         let ty = size_ty(size);
         let a = self.read_source(lhs, ty)?;
         let b = self.read_source(rhs, ty)?;
-        let take = self.eval_condition(cond);
+        let guard = self.flag_guard(cond, literal);
         let result = if subtract {
             self.builder.ins().isub(a, b)
         } else {
             self.builder.ins().iadd(a, b)
         };
         self.set_nzcv(a, b, result, ty, subtract);
-        self.select_flags(take, literal);
+        let origin = if subtract {
+            FlagOrigin::Subtract {
+                lhs: a,
+                rhs: b,
+                result,
+            }
+        } else {
+            FlagOrigin::Add {
+                lhs: a,
+                result,
+            }
+        };
+        self.guard_flags(guard, origin);
         Ok(())
     }
 
+    fn flag_guard(&mut self, cond: u8, nzcv: u32) -> FlagGuard {
+        FlagGuard {
+            holds: self.eval_condition(cond),
+            fails: if cond >= COND_AL {
+                self.builder.ins().iconst(types::I8, 0)
+            } else {
+                self.eval_condition(cond ^ 1)
+            },
+            nzcv: nzcv as u8,
+        }
+    }
+
+    /// Keep the flags, just computed from `origin`, where `guard` holds.
+    fn guard_flags(&mut self, guard: FlagGuard, origin: FlagOrigin) {
+        self.select_flags(guard.holds, guard.nzcv);
+        self.state.flag_source = Some(FlagSource {
+            origin,
+            guard: Some(guard),
+        });
+    }
+
+    /// Call after the instruction's last flag write, which forgets the origin.
+    fn record_flag_origin(&mut self, origin: FlagOrigin) {
+        self.state.flag_source = Some(FlagSource {
+            origin,
+            guard: None,
+        });
+    }
+
     /// Keep the flags where `take`, and set them to the immediate `nzcv` elsewhere.
-    fn select_flags(&mut self, take: Value, nzcv: u32) {
+    fn select_flags(&mut self, take: Value, nzcv: u8) {
         for (bit, flag) in (0..4).rev().zip(FLAG_ORDER) {
             let calculated = self.get_flag(flag);
             let fallback = self
@@ -746,6 +776,7 @@ impl<'a> Lifter64<'a> {
         Ok(())
     }
 
+    /// `CSEL Rd, Rn, Rm, cond`: `Rn` if `cond` holds, else `Rm`.
     fn handle_csel(
         &mut self,
         op0: Operand,
@@ -1091,23 +1122,10 @@ impl<'a> Lifter64<'a> {
 
     /// Evaluates an A64 condition code (0-15) to an I8 boolean.
     fn eval_condition(&mut self, cond: u8) -> Value {
-        if let Some((a, b)) = self.state.compare {
-            let cc = match cond {
-                0 => Some(IntCC::Equal),
-                1 => Some(IntCC::NotEqual),
-                2 => Some(IntCC::UnsignedGreaterThanOrEqual),
-                3 => Some(IntCC::UnsignedLessThan),
-                8 => Some(IntCC::UnsignedGreaterThan),
-                9 => Some(IntCC::UnsignedLessThanOrEqual),
-                10 => Some(IntCC::SignedGreaterThanOrEqual),
-                11 => Some(IntCC::SignedLessThan),
-                12 => Some(IntCC::SignedGreaterThan),
-                13 => Some(IntCC::SignedLessThanOrEqual),
-                _ => None,
-            };
-            if let Some(cc) = cc {
-                return self.builder.ins().icmp(cc, a, b);
-            }
+        if let Some(source) = self.state.flag_source
+            && let Some(value) = self.fused_condition(source, cond)
+        {
+            return value;
         }
         let n = self.get_flag(Nzcv::N);
         let z = self.get_flag(Nzcv::Z);
@@ -1150,11 +1168,203 @@ impl<'a> Lifter64<'a> {
         }
     }
 
+    /// `cond` as one comparison of what the flags came from, where there is one.
+    fn fused_condition(&mut self, source: FlagSource, cond: u8) -> Option<Value> {
+        if cond >= COND_AL {
+            return None;
+        }
+        let test = self.origin_test(source.origin, cond)?;
+        let Some(guard) = source.guard else {
+            return Some(self.emit_test(test));
+        };
+        let otherwise = nzcv_satisfies(guard.nzcv, cond);
+        // Comparing a stand-in that gives `otherwise` saves combining two conditions.
+        if let FlagTest::Int(cc, lhs, rhs) = test
+            && let Some(stand_in) = self.operand_giving(cc, rhs, otherwise)
+        {
+            let lhs = self.builder.ins().select(guard.holds, lhs, stand_in);
+            return Some(self.builder.ins().icmp(cc, lhs, rhs));
+        }
+        let value = self.emit_test(test);
+        Some(if otherwise {
+            self.builder.ins().bor(guard.fails, value)
+        } else {
+            self.builder.ins().band(guard.holds, value)
+        })
+    }
+
+    /// A value `x` for which `x cc rhs` is known to be `wanted`.
+    fn operand_giving(&mut self, cc: IntCC, rhs: Value, wanted: bool) -> Option<Value> {
+        let reflexive = matches!(
+            cc,
+            IntCC::Equal
+                | IntCC::UnsignedGreaterThanOrEqual
+                | IntCC::UnsignedLessThanOrEqual
+                | IntCC::SignedGreaterThanOrEqual
+                | IntCC::SignedLessThanOrEqual
+        );
+        if reflexive == wanted {
+            return Some(rhs);
+        }
+        let ty = self.builder.func.dfg.value_type(rhs);
+        let unused = 64 - ty.bits();
+        let rhs = self.constant(rhs)? << unused >> unused;
+        // Equality needs any other value, an order the end furthest from `rhs`.
+        let end = match if wanted { cc } else { cc.complement() } {
+            IntCC::NotEqual => rhs ^ 1,
+            IntCC::UnsignedLessThan => 0,
+            IntCC::UnsignedGreaterThan => -1,
+            IntCC::SignedLessThan => i64::MIN >> unused,
+            IntCC::SignedGreaterThan => i64::MAX >> unused,
+            _ => return None,
+        };
+        (end != rhs).then(|| self.builder.ins().iconst(ty, end))
+    }
+
+    fn constant(&self, value: Value) -> Option<i64> {
+        let dfg = &self.builder.func.dfg;
+        let inst = dfg.value_def(dfg.resolve_aliases(value)).inst()?;
+        match dfg.insts[inst] {
+            InstructionData::UnaryImm {
+                opcode: ClifOpcode::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    }
+
+    fn emit_test(&mut self, test: FlagTest) -> Value {
+        match test {
+            FlagTest::Constant(holds) => self.builder.ins().iconst(types::I8, i64::from(holds)),
+            FlagTest::Int(cc, lhs, rhs) => self.builder.ins().icmp(cc, lhs, rhs),
+            FlagTest::Float(cc, lhs, rhs) => self.builder.ins().fcmp(cc, lhs, rhs),
+        }
+    }
+
+    fn origin_test(&mut self, origin: FlagOrigin, cond: u8) -> Option<FlagTest> {
+        let sign = match cond {
+            COND_MI => Some(IntCC::SignedLessThan),
+            COND_PL => Some(IntCC::SignedGreaterThanOrEqual),
+            _ => None,
+        };
+        let (cc, result) = match (origin, cond) {
+            (FlagOrigin::Compare { lhs, rhs }, _) => {
+                return Some(FlagTest::Float(float_condition(cond)?, lhs, rhs));
+            }
+            (FlagOrigin::Subtract { lhs, rhs, .. }, _) if sign.is_none() => {
+                return Some(FlagTest::Int(compare_condition(cond)?, lhs, rhs));
+            }
+            (FlagOrigin::Add { lhs, result, .. }, COND_CS) => {
+                return Some(FlagTest::Int(IntCC::UnsignedLessThan, result, lhs));
+            }
+            (FlagOrigin::Add { lhs, result, .. }, COND_CC) => {
+                return Some(FlagTest::Int(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    result,
+                    lhs,
+                ));
+            }
+            (FlagOrigin::Logical { .. }, COND_CS | COND_VS | COND_HI) => {
+                return Some(FlagTest::Constant(false));
+            }
+            (FlagOrigin::Logical { .. }, COND_CC | COND_VC | COND_LS) => {
+                return Some(FlagTest::Constant(true));
+            }
+            (FlagOrigin::Logical { result }, _) => (sign.or(compare_condition(cond))?, result),
+            (FlagOrigin::Add { result, .. }, COND_EQ | COND_NE) => {
+                (compare_condition(cond)?, result)
+            }
+            (FlagOrigin::Add { result, .. } | FlagOrigin::Subtract { result, .. }, _) => {
+                (sign?, result)
+            }
+        };
+        let ty = self.builder.func.dfg.value_type(result);
+        let zero = self.builder.ins().iconst(ty, 0);
+        Some(FlagTest::Int(cc, result, zero))
+    }
+
     fn bad_operand(ctx: &str, op: Operand) -> MicroliftError {
         MicroliftError::UnsupportedInstruction {
             mnemonic: format!("{ctx}-operand-{op:?}"),
         }
     }
+}
+
+/// A condition as a test of the values the flags were computed from.
+#[derive(Clone, Copy)]
+enum FlagTest {
+    Constant(bool),
+    Int(IntCC, Value, Value),
+    Float(FloatCC, Value, Value),
+}
+
+const COND_EQ: u8 = 0;
+const COND_NE: u8 = 1;
+const COND_CS: u8 = 2;
+const COND_CC: u8 = 3;
+const COND_MI: u8 = 4;
+const COND_PL: u8 = 5;
+const COND_VS: u8 = 6;
+const COND_VC: u8 = 7;
+const COND_HI: u8 = 8;
+const COND_LS: u8 = 9;
+const COND_GE: u8 = 10;
+const COND_LT: u8 = 11;
+const COND_GT: u8 = 12;
+const COND_LE: u8 = 13;
+/// This and the one above it always hold.
+const COND_AL: u8 = 14;
+
+/// `cond` of the flags of `a - b`, as a comparison of `a` with `b`.
+fn compare_condition(cond: u8) -> Option<IntCC> {
+    Some(match cond {
+        COND_EQ => IntCC::Equal,
+        COND_NE => IntCC::NotEqual,
+        COND_CS => IntCC::UnsignedGreaterThanOrEqual,
+        COND_CC => IntCC::UnsignedLessThan,
+        COND_HI => IntCC::UnsignedGreaterThan,
+        COND_LS => IntCC::UnsignedLessThanOrEqual,
+        COND_GE => IntCC::SignedGreaterThanOrEqual,
+        COND_LT => IntCC::SignedLessThan,
+        COND_GT => IntCC::SignedGreaterThan,
+        COND_LE => IntCC::SignedLessThanOrEqual,
+        _ => return None,
+    })
+}
+
+/// `cond` of the flags of a floating-point comparison. Unordered operands set C and V.
+fn float_condition(cond: u8) -> Option<FloatCC> {
+    Some(match cond {
+        COND_EQ => FloatCC::Equal,
+        COND_NE => FloatCC::NotEqual,
+        COND_CS | COND_PL => FloatCC::UnorderedOrGreaterThanOrEqual,
+        COND_CC | COND_MI => FloatCC::LessThan,
+        COND_VS => FloatCC::Unordered,
+        COND_VC => FloatCC::Ordered,
+        COND_HI => FloatCC::UnorderedOrGreaterThan,
+        COND_LS => FloatCC::LessThanOrEqual,
+        COND_GE => FloatCC::GreaterThanOrEqual,
+        COND_LT => FloatCC::UnorderedOrLessThan,
+        COND_GT => FloatCC::GreaterThan,
+        COND_LE => FloatCC::UnorderedOrLessThanOrEqual,
+        _ => return None,
+    })
+}
+
+/// Whether `cond` holds for flags given as the bits of an immediate, N highest.
+fn nzcv_satisfies(nzcv: u8, cond: u8) -> bool {
+    let [n, z, c, v] = [3, 2, 1, 0].map(|bit| nzcv >> bit & 1 != 0);
+    let holds = match cond & !1 {
+        COND_EQ => z,
+        COND_CS => c,
+        COND_MI => n,
+        COND_VS => v,
+        COND_HI => c && !z,
+        COND_GE => n == v,
+        COND_GT => !z && n == v,
+        _ => return true,
+    };
+    holds != (cond & 1 != 0)
 }
 
 #[derive(Clone, Copy)]

@@ -263,7 +263,7 @@ impl Lifter64<'_> {
             (FRECPE | FRECPX | FRSQRTE | URECPE | URSQRTE | FRECPS | FRSQRTS | FMULX, ..) => {
                 self.reciprocal_op(op, Shape::decode(dst)?, a, b)
             }
-            (FCMP | FCMPE, ..) => self.float_compare(dst, a, op == FCMPE),
+            (FCMP | FCMPE, ..) => self.float_compare(dst, a, op == FCMPE).map(drop),
             (FCCMP | FCCMPE, ..) => self.float_conditional_compare(instr),
             (
                 FADD | FSUB | FMUL | FDIV | FSQRT | FNMUL | FMADD | FMSUB | FNMADD | FNMSUB | FMLA

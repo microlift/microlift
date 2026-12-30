@@ -4,7 +4,7 @@ mod reciprocal;
 
 use super::*;
 use crate::arch::aarch64::context::FP_ENVIRONMENT;
-use crate::arch::aarch64::regs::Nzcv;
+use crate::arch::aarch64::regs::{FlagOrigin, Nzcv};
 use crate::core::fpenv::fpcr;
 
 /// How a value becomes integral.
@@ -83,10 +83,10 @@ impl Lifter64<'_> {
         let [lhs, rhs, Immediate(nzcv), ConditionCode(cc)] = instr.inst.operands else {
             return Err(unsupported(op));
         };
-        let take = self.eval_condition(cc);
+        let guard = self.flag_guard(cc, nzcv);
         // FIXME (ACCURACY): accrues the comparison's exceptions when it is not made, too.
-        self.float_compare(lhs, rhs, op == FCCMPE)?;
-        self.select_flags(take, nzcv);
+        let origin = self.float_compare(lhs, rhs, op == FCCMPE)?;
+        self.guard_flags(guard, origin);
         Ok(())
     }
 
@@ -95,7 +95,7 @@ impl Lifter64<'_> {
         lhs: Operand,
         rhs: Operand,
         signaling: bool,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<FlagOrigin> {
         let bits = Shape::decode(lhs)?.ty;
         let x = self.float_element(lhs, bits, 0)?;
         let y = self.float_element(rhs, bits, 0)?;
@@ -114,7 +114,9 @@ impl Lifter64<'_> {
         self.set_flag(Nzcv::Z, z);
         self.set_flag(Nzcv::C, c);
         self.set_flag(Nzcv::V, v);
-        Ok(())
+        let origin = FlagOrigin::Compare { lhs: x, rhs: y };
+        self.record_flag_origin(origin);
+        Ok(origin)
     }
 
     /// A64 prioritizes signaling inputs, then quiet inputs, each in operand order.

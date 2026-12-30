@@ -43,13 +43,46 @@ pub const V_NAMES: [&str; V_COUNT] = [
     "v28", "v29", "v30", "v31",
 ];
 
+/// What the last instruction to write every flag computed them from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FlagOrigin {
+    Subtract {
+        lhs: Value,
+        rhs: Value,
+        result: Value,
+    },
+    Add {
+        lhs: Value,
+        result: Value,
+    },
+    /// C and V are clear.
+    Logical { result: Value },
+    /// Of floating-point values.
+    Compare { lhs: Value, rhs: Value },
+}
+
+/// The condition of a conditional compare, and the flags it leaves where that fails.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlagGuard {
+    pub holds: Value,
+    pub fails: Value,
+    pub nzcv: u8,
+}
+
+/// Only valid in the block that recorded it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlagSource {
+    pub origin: FlagOrigin,
+    pub guard: Option<FlagGuard>,
+}
+
 pub struct Aarch64RegState {
     /// Packed I64X2, or the low half when v_hi is present.
     pub v: [Variable; V_COUNT],
     pub v_hi: Option<[Variable; V_COUNT]>,
     pub(crate) lazy_flags: Option<[Variable; 3]>,
     pub(crate) flags_dirty: bool,
-    pub(crate) compare: Option<(Value, Value)>,
+    pub(crate) flag_source: Option<FlagSource>,
     /// X0-X30; XZR is not stored.
     pub gprs: HashMap<u16, Variable>,
     pub sp: Variable,
@@ -95,7 +128,7 @@ impl Aarch64RegState {
                 .filter(|abi| abi.contains(super::pin::LAZY_FLAGS[0]))
                 .map(|_| std::array::from_fn(|_| builder.declare_var(types::I64))),
             flags_dirty: false,
-            compare: None,
+            flag_source: None,
             gprs,
             sp,
             flags,
