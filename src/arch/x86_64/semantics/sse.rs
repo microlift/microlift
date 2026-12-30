@@ -10,6 +10,7 @@ use crate::arch::x86_64::semantics::helpers::xmm_register_index;
 use crate::arch::x86_64::semantics::sse_vec::{B, PackedFpOp};
 use crate::core::GeneratedNan;
 use crate::core::fpenv::FpEnvironment;
+use crate::core::shuffle::lane_shuffle_mask;
 use crate::core::specialize::Spec;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::codegen::ir::immediates::{Ieee32, Ieee64};
@@ -1165,7 +1166,7 @@ impl<'a> Lifter<'a> {
         if self.vec_mode() {
             // Every dword comes from the source, so the second shuffle operand is unused.
             let src = self.read_xmm_src_vec(instruction, 1)?;
-            let mask = Self::lane_shuffle_mask(32, |j| u32::from((imm >> (2 * j)) & 0b11));
+            let mask = lane_shuffle_mask(32, |j| u32::from((imm >> (2 * j)) & 0b11));
             let r = self.vec_shuffle(src, src, mask);
             self.set_xmm_vec(dst_idx, r);
             return Ok(());
@@ -1405,7 +1406,7 @@ impl<'a> Lifter<'a> {
             let off = if high { lanes / 2 } else { 0 };
             let dst = self.get_xmm_vec(dst_idx);
             let src = self.read_xmm_src_vec(instruction, 1)?;
-            let mask = Self::lane_shuffle_mask(lane_bits, |j| {
+            let mask = lane_shuffle_mask(lane_bits, |j| {
                 let lane = off + j / 2;
                 if j % 2 == 0 { lane } else { lanes + lane }
             });
@@ -3398,7 +3399,7 @@ impl<'a> Lifter<'a> {
             let dst = self.get_xmm_vec(dst_idx);
             let src = self.read_xmm_src_vec(instruction, 1)?;
             // Low two dwords from the destination, high two from the source (lanes 4..7 in the cross-operand numbering).
-            let mask = Self::lane_shuffle_mask(32, |j| {
+            let mask = lane_shuffle_mask(32, |j| {
                 let sel = u32::from((imm >> (2 * j)) & 0b11);
                 if j < 2 { sel } else { 4 + sel }
             });
@@ -3439,7 +3440,7 @@ impl<'a> Lifter<'a> {
             let dst = self.get_xmm_vec(dst_idx);
             let src = self.read_xmm_src_vec(instruction, 1)?;
             // Low qword from the destination by imm[0], high from the source by imm[1] (lanes 2 and 3).
-            let mask = Self::lane_shuffle_mask(64, |j| {
+            let mask = lane_shuffle_mask(64, |j| {
                 if j == 0 {
                     u32::from(imm & 1)
                 } else {
@@ -3480,7 +3481,7 @@ impl<'a> Lifter<'a> {
             let src = self.read_xmm_src_vec(instruction, 1)?;
             // Only the shuffled half is permuted; the other is copied from operand `a`.
             let base = if high { 4 } else { 0 };
-            let mask = Self::lane_shuffle_mask(16, |j| {
+            let mask = lane_shuffle_mask(16, |j| {
                 if (j >= 4) == high {
                     base + u32::from((imm >> (2 * (j - base))) & 0b11)
                 } else {
@@ -3594,7 +3595,7 @@ impl<'a> Lifter<'a> {
 
         if self.vec_mode() {
             let src = self.read_xmm_src_vec(instruction, 1)?;
-            let mask = Self::lane_shuffle_mask(32, |j| (j & !1) + u32::from(odd));
+            let mask = lane_shuffle_mask(32, |j| (j & !1) + u32::from(odd));
             let r = self.vec_shuffle(src, src, mask);
             self.set_xmm_vec(dst_idx, r);
             return Ok(());

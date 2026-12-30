@@ -6,6 +6,7 @@
 
 use super::sse::{F32_INDEFINITE, F64_INDEFINITE, Rounding, round_before_conversion};
 use crate::core::GeneratedNan;
+use crate::core::shuffle::lane_shuffle_mask;
 use crate::lifter::Lifter;
 use cranelift::codegen::ir::ConstantData;
 use cranelift::prelude::*;
@@ -447,7 +448,7 @@ impl<'a> Lifter<'a> {
         let add = self.vec_bitcast(add, types::I64X2);
 
         // Operand 0 is the subtract result, operand 1 the add; an index at or past `lanes` addresses the second.
-        let mask = Self::lane_shuffle_mask(bits, |j| if j % 2 == 0 { j } else { lanes + j });
+        let mask = lane_shuffle_mask(bits, |j| if j % 2 == 0 { j } else { lanes + j });
         let r = self.vec_shuffle(sub, add, mask);
 
         self.set_xmm_vec(dst_idx, r);
@@ -492,25 +493,5 @@ impl<'a> Lifter<'a> {
         let v = self.vec_bitcast(v, types::I64X2);
         let v = self.builder.ins().band(v, mask);
         self.vec_bitcast(v, fty)
-    }
-
-    /// Build a 16-byte shuffle mask from a lane-level selector: `pick(j)` is the source lane (across both operands) of result lane `j`, `bits` the lane width.
-    pub(super) fn lane_shuffle_mask(bits: u32, mut pick: impl FnMut(u32) -> u32) -> [u8; 16] {
-        let stride = bits / 8;
-        let lanes = 128 / bits;
-        let mut mask = [0u8; 16];
-        for out in 0..lanes {
-            let src = pick(out);
-            // An index past the first operand's lanes addresses the second, whose bytes start at 16.
-            let base = if src >= lanes {
-                B as u32 + (src - lanes) * stride
-            } else {
-                src * stride
-            };
-            for k in 0..stride {
-                mask[(out * stride + k) as usize] = (base + k) as u8;
-            }
-        }
-        mask
     }
 }

@@ -8,6 +8,7 @@ use crate::MicroliftError;
 use crate::arch::x86_64::semantics::helpers::{size_to_type, xmm_register_index};
 use crate::arch::x86_64::semantics::sse::PackedWidth;
 use crate::arch::x86_64::semantics::sse_vec::B;
+use crate::core::shuffle::lane_shuffle_mask;
 use crate::lifter::{Lifter, X86Flag};
 use cranelift::prelude::*;
 use iced_x86::{Instruction, OpKind};
@@ -968,7 +969,7 @@ impl<'a> Lifter<'a> {
             let lanes = 128 / width.bits();
             let dst = self.get_xmm_vec(dst_idx);
             let src = self.read_xmm_src_vec(instruction, 1)?;
-            let mask = Self::lane_shuffle_mask(width.bits(), |j| {
+            let mask = lane_shuffle_mask(width.bits(), |j| {
                 if imm & (1 << j) != 0 { lanes + j } else { j }
             });
             let r = self.vec_shuffle(dst, src, mask);

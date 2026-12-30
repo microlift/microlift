@@ -1,5 +1,6 @@
 use super::sse::{PackedWidth, RoundOp};
 use super::sse_int::HorizOp;
+use crate::core::shuffle::lane_shuffle_mask;
 use crate::core::specialize::{Spec, SpecTarget};
 use crate::lifter::Lifter;
 use cranelift::prelude::*;
@@ -14,8 +15,8 @@ impl<'a> Lifter<'a> {
     /// Gather even and odd lanes of `(a, b)` into two vectors; for `HADDPS` the pair is `([d0,d2,s0,s2], [d1,d3,s1,s3])`.
     /// The masks are the byte patterns aarch64 lowers to `UZP1`/`UZP2`.
     fn horizontal_pair(&mut self, a: Value, b: Value, bits: u32) -> (Value, Value) {
-        let even = Self::lane_shuffle_mask(bits, |j| 2 * j);
-        let odd = Self::lane_shuffle_mask(bits, |j| 2 * j + 1);
+        let even = lane_shuffle_mask(bits, |j| 2 * j);
+        let odd = lane_shuffle_mask(bits, |j| 2 * j + 1);
         (self.vec_shuffle(a, b, even), self.vec_shuffle(a, b, odd))
     }
 
@@ -259,7 +260,7 @@ impl<'a> Lifter<'a> {
         let src = self.read_xmm_src_vec(instruction, 1)?;
 
         // A one-operand permute; only the low two result lanes are read.
-        let evens = Self::lane_shuffle_mask(32, |j| 2 * j);
+        let evens = lane_shuffle_mask(32, |j| 2 * j);
         let a = self.vec_shuffle(dst, dst, evens);
         let b = self.vec_shuffle(src, src, evens);
         let a = self.vec_bitcast(a, types::I32X4);

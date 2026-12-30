@@ -24,6 +24,7 @@ mod merge;
 pub mod optimize;
 pub mod pin;
 pub mod regsync;
+pub(crate) mod shuffle;
 pub mod sidestack;
 pub mod specialize;
 pub mod split;
