@@ -1,5 +1,6 @@
 //! Scalar and packed single/double operations. Only evaluate active lanes.
 
+mod packed;
 mod reciprocal;
 
 use super::*;
@@ -52,6 +53,24 @@ fn folded(op: Opcode) -> Option<Opcode> {
         FMINNMP | FMINMNP | FMINNMV => FMINNM,
         _ => return None,
     })
+}
+
+fn compare_code(op: Opcode) -> FloatCC {
+    match op {
+        FCMEQ => FloatCC::Equal,
+        FCMGE | FACGE => FloatCC::GreaterThanOrEqual,
+        FCMGT | FACGT => FloatCC::GreaterThan,
+        FCMLE => FloatCC::LessThanOrEqual,
+        _ => FloatCC::LessThan,
+    }
+}
+
+/// The default NaN, whose set bits are those every quiet NaN has.
+fn quiet_nan(bits: Type) -> i64 {
+    match bits {
+        types::I32 => i64::from(f32::NAN.to_bits()),
+        _ => f64::NAN.to_bits() as i64,
+    }
 }
 
 fn float_type(bits: Type) -> crate::Result<Type> {
@@ -213,10 +232,7 @@ impl Lifter64<'_> {
     }
 
     fn is_quiet_nan(&mut self, x: Value, bits: Type) -> Value {
-        let quiet_nan = match bits {
-            types::I32 => i64::from(f32::NAN.to_bits()),
-            _ => f64::NAN.to_bits() as i64,
-        };
+        let quiet_nan = quiet_nan(bits);
         let raw = self.v_cast(x, bits);
         let kept = self.builder.ins().band_imm_u(raw, quiet_nan);
         self.builder.ins().icmp_imm_u(IntCC::Equal, kept, quiet_nan)
@@ -277,12 +293,17 @@ impl Lifter64<'_> {
         let undefined = self.builder.ins().band(undefined, factors);
         let addend = self.is_quiet_nan(z, ty);
         let undefined = self.builder.ins().band(undefined, addend);
-        let default = match ty {
-            types::I32 => i64::from(f32::NAN.to_bits()),
-            _ => f64::NAN.to_bits() as i64,
-        };
-        let default = self.builder.ins().iconst(ty, default);
+        let default = self.builder.ins().iconst(ty, quiet_nan(ty));
         self.builder.ins().select(undefined, default, raw)
+    }
+
+    /// Raise the exceptions of a comparison to a mask.
+    fn raise_compare(&mut self, op: Opcode, x: Value, y: Value) {
+        if op == FCMEQ {
+            self.builder.ins().fcmp_raise(x, y);
+        } else {
+            self.builder.ins().fcmp_raise_signaling(x, y);
+        }
     }
 
     /// All ones where the comparison holds.
@@ -293,20 +314,9 @@ impl Lifter64<'_> {
             (x, y)
         };
         if self.fp_environment().is_native() {
-            if op == FCMEQ {
-                self.builder.ins().fcmp_raise(x, y);
-            } else {
-                self.builder.ins().fcmp_raise_signaling(x, y);
-            }
+            self.raise_compare(op, x, y);
         }
-        let cc = match op {
-            FCMEQ => FloatCC::Equal,
-            FCMGE | FACGE => FloatCC::GreaterThanOrEqual,
-            FCMGT | FACGT => FloatCC::GreaterThan,
-            FCMLE => FloatCC::LessThanOrEqual,
-            _ => FloatCC::LessThan,
-        };
-        let holds = self.builder.ins().fcmp(cc, x, y);
+        let holds = self.builder.ins().fcmp(compare_code(op), x, y);
         self.builder.ins().bmask(ty, holds)
     }
 
@@ -375,6 +385,9 @@ impl Lifter64<'_> {
             },
             _ => Shape::decode(dst)?,
         };
+        if self.packed_float(instr, shape)? {
+            return Ok(());
+        }
         if matches!(op, FCVTL | FCVTL2 | FCVTN | FCVTN2) {
             return self.float_resize(op, shape, a);
         }

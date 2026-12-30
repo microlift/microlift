@@ -122,12 +122,14 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   halves per V register and supports targets without vector lowering. Lazy vector links
   use V0-V15 in order on AArch64 PIC code. Keep host call frames disabled in that mode.
 * An AArch64 host gets three more [specializations](optimization.md#target-specialization), so build
-  the config with `Specialization::for_isa` or `::host`. `PackedSimd` lifts integer vector
-  instructions and permutations, structure transfers included, on whole registers. A 64-bit form
-  runs at full width and clears the upper half of its result. `HostNaN` leaves choosing and
-  quieting NaNs to the host outside `FpEnvironment::Native`, which never needs it. `LoadStorePair`
-  moves two X registers in one access. Saturating arithmetic, shifts by register, `CLZ`, `CLS`,
-  `RBIT` and floating-point vectors remain lane by lane.
+  the config with `Specialization::for_isa` or `::host`. `PackedSimd` lifts vector instructions,
+  structure transfers included, on whole registers. A 64-bit form runs at full width and clears
+  the upper half of its result. `HostNaN` leaves choosing and quieting NaNs to the host outside
+  `FpEnvironment::Native`, which never needs it, and is what lets floating-point vectors run
+  packed there. `LoadStorePair` moves two X registers in one access. Saturating
+  arithmetic, shifts by register, `CLZ`, `CLS`, `RBIT`, `FRINTA`, `FRINTI`, `FRINTX` and the
+  reciprocal steps remain lane by lane. On the host's floating-point environment, so does the
+  64-bit form of `FDIV`, whose idle lanes would raise exceptions.
 * Integer saturation sets FPSR.QC (bit 27) in both FP modes. Any saturated lane sets
   the bit, and it stays set until explicitly cleared. [Long doubling multiply-add](https://www.scs.stanford.edu/~zyedidia/arm64/sqdmlal_advsimd_vec.html)
   can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)
