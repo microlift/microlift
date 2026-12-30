@@ -15,6 +15,8 @@
 //! - Those entries and the cuts go in one **base** part, closed under control flow, so a loop
 //!   too big to copy runs in it without leaving. It keeps a PC dispatch.
 //! - A call that stays in the region and returns there is in the base, with its return.
+//! - A host call needs a frame that saves every live register, whichever way control goes.
+//!   So where a part has a path without one, a branch to a tail call to an import is a cut.
 //! - A region that is all one part needs no router: the entry thunk checks the PC.
 //! - Control that leaves a part takes a link cell or the probe, as if it left the region.
 //! - Otherwise [`LiftedCode::func`](crate::core::LiftedCode::func) becomes a router that tail-calls the
@@ -51,6 +53,14 @@ pub(crate) struct Node {
     pub returns_to: Option<u64>,
     /// Index of the instruction a call that leaves the region comes back to, if in it.
     pub comes_back: Option<usize>,
+    pub host_call: Option<HostCall>,
+}
+
+/// A call to the host without leaving the function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostCall {
+    Returning,
+    Tail,
 }
 
 /// One function of a split region.
@@ -70,6 +80,8 @@ struct Run {
     calls_inside: bool,
     /// The run a call it ends in comes back to ([`Node::comes_back`]).
     comes_back: Option<usize>,
+    returning_host_call: bool,
+    tail_host_call: bool,
 }
 
 /// A set of indices.
@@ -94,6 +106,10 @@ impl Set {
 
     fn intersection(&self, other: &Set) -> Set {
         Set(self.0.iter().zip(&other.0).map(|(a, b)| a & b).collect())
+    }
+
+    fn difference(&self, other: &Set) -> Set {
+        Set(self.0.iter().zip(&other.0).map(|(a, b)| a & !b).collect())
     }
 
     fn len(&self) -> usize {
@@ -130,6 +146,9 @@ fn runs(nodes: &[Node], entries: &[usize]) -> Vec<Run> {
                 successors: last.successors.iter().map(|&next| run_at(next)).collect(),
                 calls_inside: last.returns_to.is_some(),
                 comes_back: last.comes_back.map(run_at),
+                returning_host_call: (nodes[start..end].iter())
+                    .any(|node| node.host_call == Some(HostCall::Returning)),
+                tail_host_call: last.host_call == Some(HostCall::Tail),
             }
         })
         .collect()
@@ -145,6 +164,22 @@ fn reach(runs: &[Run], from: impl IntoIterator<Item = usize>) -> Set {
         }
     }
     reached
+}
+
+/// The runs of `reached` to leave out so that the rest, entered at `start`, calls no host.
+fn frame_only(runs: &[Run], reached: &Set, start: usize) -> Set {
+    let mut out = Set::new(runs.len());
+    let reached = || (0..runs.len()).filter(|&run| reached.contains(run));
+    let frameless_way_out = |run: usize| runs[run].successors.is_empty() && !runs[run].tail_host_call;
+    if !runs[start].tail_host_call
+        && !reached().any(|run| runs[run].returning_host_call)
+        && reached().any(frameless_way_out)
+    {
+        for run in reached().filter(|&run| runs[run].tail_host_call) {
+            out.insert(run);
+        }
+    }
+    out
 }
 
 /// The natural loops of `runs`, entered from outside at `entries`, each as the runs in it. A call that
@@ -299,9 +334,10 @@ pub(crate) fn partition(nodes: &[Node], entries: &[u64], config: SplitConfig) ->
             .iter()
             .filter(|body| body.contains(start))
             .min_by_key(|body| body.len());
+        let framed = frame_only(&runs, &reached, start);
         let needed = match innermost {
             Some(body) => reached.intersection(body),
-            None => reached,
+            None => reached.difference(&framed),
         };
         let cost = |run: usize| match users[run] {
             1 => 0,
@@ -322,7 +358,7 @@ pub(crate) fn partition(nodes: &[Node], entries: &[u64], config: SplitConfig) ->
                 continue;
             }
             if !needed.contains(at) {
-                if runs[at].calls_inside || copied + cost(at) > limit {
+                if runs[at].calls_inside || framed.contains(at) || copied + cost(at) > limit {
                     cuts.insert(at);
                     continue;
                 }
@@ -379,6 +415,7 @@ mod tests {
             successors: next.to_vec(),
             returns_to: None,
             comes_back: None,
+            host_call: None,
         };
         successors.iter().enumerate().map(node).collect()
     }
@@ -492,6 +529,23 @@ mod tests {
         let mut code = nodes(&[&[0, 1], &[]]);
         code[0].returns_to = Some(1);
         assert!(split(&code, &[0], 8).is_empty());
+    }
+
+    #[test]
+    fn a_tail_host_call_off_a_frameless_path_is_cut() {
+        // 0 branches to 1, which returns, or to 2..=3, which ends in the host.
+        let mut code = nodes(&[&[1, 2], &[], &[3], &[]]);
+        let whole = [(vec![0], vec![0..4])];
+        assert_eq!(split(&code, &[0], 8), whole);
+        code[3].host_call = Some(HostCall::Tail);
+        let cut = [(vec![0], vec![0..2]), (vec![2], vec![2..4])];
+        assert_eq!(split(&code, &[0], 8), cut);
+        // Each needs a frame on every path, so there is none to save.
+        code[1].host_call = Some(HostCall::Tail);
+        assert_eq!(split(&code, &[0], 8), whole);
+        code[1].host_call = None;
+        code[0].host_call = Some(HostCall::Returning);
+        assert_eq!(split(&code, &[0], 8), whole);
     }
 
     #[test]

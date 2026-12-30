@@ -14,6 +14,8 @@ use std::sync::{Arc, RwLock};
 const CALLER: u64 = 0x1000;
 const CALLEE: u64 = 0x2000;
 const BL: u32 = 0x9400_0400;
+const B: u32 = 0x1400_0400;
+const BRK: u32 = 0xd420_0000;
 const BLR_LR: u32 = 0xd63f_03c0;
 const RET: u32 = 0xd65f_03c0;
 const RET_X9: u32 = 0xd65f_0120;
@@ -342,6 +344,67 @@ fn a_bridge_can_read_lr_and_replace_pinned_state() {
     assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
     assert_eq!(runtime.ctx.x[0], CALLEE + CALLER + 5);
     assert_eq!(runtime.ctx.v[1], [3, 7]);
+}
+
+#[test]
+fn a_tail_branch_to_a_fast_import_returns_to_lr() {
+    use microlift::core::abi::CallAbi;
+    use microlift::function_traits::{DynamicSymbol, trampoline_func};
+    unsafe extern "C" fn double(a: u64) -> u64 {
+        a * 2
+    }
+    for pinned in [false, true] {
+        let mut config = config(pinned);
+        config.register_fast_import(
+            CALLEE,
+            DynamicSymbol::new("double", trampoline_func!(double, _)),
+            CallAbi::apple_aapcs64(),
+        );
+        let mut runtime = guest(&config, &[B, BRK], &[]);
+        runtime.ctx.x[0] = 21;
+        runtime.ctx.x[30] = EXIT_TRAMPOLINE;
+        assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::Return));
+        assert_eq!((runtime.ctx.x[0], runtime.ctx.pc), (42, EXIT_TRAMPOLINE));
+    }
+}
+
+#[test]
+fn a_tail_branch_to_a_bridge_returns_to_the_lr_it_was_given() {
+    use microlift::core::bridge::BridgeImport;
+    unsafe extern "C" fn bridge(ctx: *mut Context, callee: u64) -> u32 {
+        let ctx = unsafe { &mut *ctx };
+        ctx.x[0] = callee ^ ctx.pc;
+        ctx.x[30] = 0;
+        // Exit once, as a bridge that needs the host does.
+        (ctx.x[1] == 1) as u32
+    }
+    for exits in [0, 1] {
+        let mut config = config(true);
+        config.register_bridge_import(
+            CALLEE,
+            BridgeImport::direct("a64_tail_bridge", bridge as *const u8),
+        );
+        let mut runtime = guest(&config, &[B, BRK], &[]);
+        runtime.ctx.x[1] = exits;
+        runtime.ctx.x[30] = EXIT_TRAMPOLINE;
+        let reason = match exits {
+            0 => ExitReason::Return,
+            _ => ExitReason::ImportedFunctionCall,
+        };
+        assert_eq!(unsafe { runtime.step() }, Step::Exit(reason));
+        assert_eq!(runtime.ctx.pc, EXIT_TRAMPOLINE);
+        assert_eq!(runtime.ctx.x[0], CALLEE ^ EXIT_TRAMPOLINE);
+    }
+}
+
+#[test]
+fn a_tail_branch_to_a_slow_import_exits_at_it() {
+    let mut config = config(true);
+    config.register_slow_import(CALLEE);
+    let mut runtime = guest(&config, &[B, BRK], &[]);
+    runtime.ctx.x[30] = 0x9000;
+    assert_eq!(unsafe { runtime.step() }, Step::Exit(ExitReason::UnknownJump));
+    assert_eq!((runtime.ctx.pc, runtime.ctx.x[30]), (CALLEE, 0x9000));
 }
 
 #[test]

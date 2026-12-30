@@ -5,7 +5,7 @@ use crate::arch::aarch64::Aarch64;
 use crate::core::abi::{ArgLocation, CallAbi, GuestReg, StackArgs};
 use crate::core::bridge::ImportKind;
 use crate::core::exit::ExitReason;
-use crate::core::{FastCall, GuestArch, fat_to_cl_type};
+use crate::core::{FastCall, GuestArch, RegionDispatch, fat_to_cl_type};
 use crate::function_traits::FunctionArgumentType as T;
 use cranelift::prelude::*;
 use cranelift_codegen::ir::{FuncRef, Inst};
@@ -46,18 +46,7 @@ impl CallAbi {
 
 impl Lifter64<'_> {
     pub(super) fn call_import(&mut self, va: u64, import: ImportKind) -> crate::Result<()> {
-        if let ImportKind::Fast(import) = &import
-            && import.abi.int_arg_regs.iter().all(|r| r.0 < 31)
-            && import.abi.int_ret_reg.0 < 31
-            && import.abi.fp_arg_regs.iter().all(|&r| r < 32)
-            && import.abi.fp_ret_reg < 32
-            && let Some(call) = self.fast_call_for(va)
-        {
-            if let Some(plan) = &call.aggregate {
-                self.aggregate_import(call.target, plan, &call.abi);
-            } else {
-                self.fast_import(call);
-            }
+        if self.call_inline(va, &import) {
             return Ok(());
         }
         self.returns_from_outside_to(self.current_ip);
@@ -71,6 +60,45 @@ impl Lifter64<'_> {
         self.emit_host_return();
         self.block_terminated = true;
         Ok(())
+    }
+
+    /// A tail `B` to an import: the call inline, then the return its `RET` would perform.
+    /// Returns `false`, having emitted nothing, if it takes an exit either way.
+    pub(super) fn tail_call_import(&mut self, va: u64, import: ImportKind) -> crate::Result<bool> {
+        // Read first: the callee returns here whatever it leaves in X30.
+        let ret = self.read_reg_val(30, false, types::I64);
+        if let ImportKind::Bridge(bridge) = &import {
+            let target = self.runtime_addr(va);
+            // One that exits is resumed where the callee returns.
+            let reason = ExitReason::ImportedFunctionCall;
+            self.emit_bridge_call(bridge, target, Some(ret), reason)?;
+        } else if !self.call_inline(va, &import) {
+            return Ok(false);
+        }
+        self.emit_region_dispatch(RegionDispatch::Return, ret);
+        Ok(true)
+    }
+
+    /// Call an import inline, if it is fast and its registers exist.
+    fn call_inline(&mut self, va: u64, import: &ImportKind) -> bool {
+        let ImportKind::Fast(import) = import else {
+            return false;
+        };
+        if import.abi.int_arg_regs.iter().any(|r| r.0 >= 31)
+            || import.abi.int_ret_reg.0 >= 31
+            || import.abi.fp_arg_regs.iter().any(|&r| r >= 32)
+            || import.abi.fp_ret_reg >= 32
+        {
+            return false;
+        }
+        let Some(call) = self.fast_call_for(va) else {
+            return false;
+        };
+        match &call.aggregate {
+            Some(plan) => self.aggregate_import(call.target, plan, &call.abi),
+            None => self.fast_import(call),
+        }
+        true
     }
 
     fn fast_import(&mut self, call: FastCall) {

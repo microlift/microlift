@@ -4333,11 +4333,19 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             let mut successors = cf.static_targets;
             let mut returns_to = None;
             let mut comes_back = None;
+            let mut host_call = None;
+            let inlined = |import: Option<ImportKind>| {
+                matches!(import, Some(ImportKind::Fast(_) | ImportKind::Bridge(_)))
+            };
             match cf.kind {
                 ControlFlowKind::Fallthrough | ControlFlowKind::CondBranch => successors.push(next),
                 ControlFlowKind::Call { static_target } => {
                     successors.clear();
-                    match (A::called_import(self, inst), static_target) {
+                    let import = A::called_import(self, inst);
+                    if inlined(import.clone()) {
+                        host_call = Some(split::HostCall::Returning);
+                    }
+                    match (import, static_target) {
                         // Emitted inline, and never entered from outside.
                         (Some(ImportKind::Fast(_)), _) => successors.push(next),
                         // Inline, unless the bridge exits.
@@ -4358,6 +4366,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                             returns_to = index(&next).map(|_| next);
                         }
                         (None, None) if self.config.indirect_call_bridge.is_some() => {
+                            host_call = Some(split::HostCall::Returning);
                             successors.push(next);
                             entries.insert(next);
                         }
@@ -4372,14 +4381,19 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                         successors.extend(&table.targets);
                     }
                 }
-                ControlFlowKind::DirectBranch | ControlFlowKind::Ret | ControlFlowKind::Invalid => {
+                ControlFlowKind::DirectBranch => {
+                    if successors.iter().any(|&va| inlined(self.lookup_import(va))) {
+                        host_call = Some(split::HostCall::Tail);
+                    }
                 }
+                ControlFlowKind::Ret | ControlFlowKind::Invalid => {}
             }
             nodes.push(split::Node {
                 range: va..next,
                 successors: successors.iter().filter_map(index).collect(),
                 returns_to,
                 comes_back,
+                host_call,
             });
         }
 

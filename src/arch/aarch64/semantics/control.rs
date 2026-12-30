@@ -9,6 +9,12 @@ use yaxpeax_arm::armv8::a64::Operand;
 impl Lifter64<'_> {
     pub(super) fn handle_b(&mut self, instr: &A64Instr, kind: TransferKind) -> crate::Result<()> {
         let target = self.branch_target(instr)?;
+        if !self.config.analysis_mode
+            && let Some(import) = self.lookup_import(target)
+            && self.tail_call_import(target, import)?
+        {
+            return Ok(());
+        }
         let block = self.get_block_with_kind(target, kind);
         self.builder.ins().jump(block, &[]);
         self.block_terminated = true;
