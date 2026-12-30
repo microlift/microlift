@@ -1,14 +1,17 @@
 //! Superseded regions: once the host replaces one, every way in exits to the host.
 
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, RwLock};
 
 use microlift::arch::x86_64::X86_64;
 use microlift::arch::x86_64::pin;
+use microlift::core::abi::CallAbi;
 use microlift::core::exit::{ExitReason, TransferKind};
-use microlift::core::link::{BlockLinkConfig, LinkSiteKind, SUPERSEDE_CELL};
+use microlift::core::link::{BlockLinkConfig, LEAVE_LOOP_AFTER, LinkSiteKind, SUPERSEDE_CELL};
 use microlift::core::pin::PinnedAbi;
 use microlift::core::split::SplitConfig;
 use microlift::core::{AddressMode, LifterConfig, lift_to_code};
+use microlift::function_traits::{DynamicSymbol, trampoline_func};
 use microlift::runtime::{CodeCache, Step, ThreadRuntime, Translation};
 use microlift::testkit::EXIT_TRAMPOLINE;
 
@@ -252,6 +255,46 @@ fn a_thread_that_only_links_reaches_the_replacement() {
         assert_eq!(guest.finish(), 3, "{direct_entries}");
         assert_eq!(guest.runtime.ctx.rdi, 10, "{direct_entries}");
         assert_eq!(guest.runtime.ctx.rbx, 1 + 3 * 7, "{direct_entries}");
+    }
+}
+
+/// A loop that never leaves its region is told at its head, once it has gone on for long.
+#[test]
+fn a_long_loop_leaves_a_superseded_region_at_its_head() {
+    static REGION: AtomicPtr<Translation> = AtomicPtr::new(std::ptr::null_mut());
+    unsafe extern "C" fn supersede() {
+        unsafe { &*REGION.load(Ordering::Relaxed) }.supersede();
+    }
+    const IMPORT: u64 = 0x3000;
+    #[rustfmt::skip]
+    let code = [
+        0xE8, 0xFB, 0x1F, 0x00, 0x00,  // again: call IMPORT
+        0x48, 0xFF, 0xC9,              // dec rcx
+        0x75, 0xF6,                    // jnz again
+        0xC3,                          // ret
+    ];
+    let mut config = config(false);
+    config.register_fast_import(
+        IMPORT,
+        DynamicSymbol::new("supersede", trampoline_func!(supersede)),
+        CallAbi::sysv_amd64(),
+    );
+    for (turns, left) in [
+        (LEAVE_LOOP_AFTER / 2, None),
+        // The entry counts too.
+        (2 * LEAVE_LOOP_AFTER, Some(LEAVE_LOOP_AFTER + 1)),
+    ] {
+        let region = translate(&code, CALLER, &config);
+        REGION.store(&raw const region as *mut _, Ordering::Relaxed);
+        let mut guest = Guest::new(ADD_7, &config);
+        guest.runtime.ctx.rcx = turns;
+        let kind = exit_kind(&region, &mut guest.runtime.ctx);
+        assert_eq!(kind, left.map(|_| TransferKind::Superseded));
+        assert_eq!(guest.runtime.ctx.rcx, left.unwrap_or(0));
+        assert_eq!(region.times_entered(), 1 + turns - left.map_or(0, |left| left - 1));
+        if left.is_some() {
+            assert_eq!(guest.runtime.ctx.rip, CALLER, "the head is where to continue");
+        }
     }
 }
 

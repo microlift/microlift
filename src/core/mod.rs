@@ -1322,7 +1322,8 @@ pub struct LifterConfig {
     pub direct_entries: Option<split::SplitConfig>,
     /// Check a flag the host sets once it has replaced this region (`Translation::supersede`)
     /// on every entry, and exit with `TransferKind::Superseded` if set. For code a host
-    /// upgrades, so a thread that only ever links reaches the replacement.
+    /// upgrades, so a thread that only ever links reaches the replacement. A loop checks it
+    /// every time around, and exits where its next turn starts.
     ///
     /// Takes cell 0 ([`LinkSiteKind::Supersede`](link::LinkSiteKind::Supersede)), so it needs
     /// [`link_cells`](Self::link_cells) and [`block_link`](Self::block_link), or it is inert.
@@ -3065,11 +3066,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if !self.config.supersedable || !self.link_cells() {
             return;
         }
-        self.reserve_supersede_cell();
-        let flags = self.link_cell_flags;
-        let base = self.link_cell_base();
-        let offset = link::SUPERSEDE_CELL as i32 * link::ENTRY_SIZE as i32 + link::CODE_OFFSET;
-        let superseded = self.builder.ins().load(types::I64, flags, base, offset);
+        let (superseded, _) = self.count_entry();
         let exit = self.builder.create_block();
         let enter = self.builder.create_block();
         self.builder.ins().brif(superseded, exit, &[], enter, &[]);
@@ -3085,6 +3082,75 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
         self.builder.switch_to_block(enter);
         self.visited_blocks.insert(enter);
+    }
+
+    /// Count an entry or a turn of a loop, for the host to tell what is worth replacing, and
+    /// return the superseded flag and the count. Threads may lose counts.
+    fn count_entry(&mut self) -> (Value, Value) {
+        self.reserve_supersede_cell();
+        let flags = self.link_cell_flags;
+        let base = self.link_cell_base();
+        let cell = link::SUPERSEDE_CELL as i32 * link::ENTRY_SIZE as i32;
+        let ins = |engine: &mut Self, offset| {
+            (engine.builder.ins()).load(types::I64, flags, base, cell + offset)
+        };
+        let superseded = ins(self, link::CODE_OFFSET);
+        let entered = ins(self, link::ENTERED_OFFSET);
+        let entered = self.builder.ins().iadd_imm_s(entered, 1);
+        (self.builder.ins()).store(flags, entered, base, cell + link::ENTERED_OFFSET);
+        (superseded, entered)
+    }
+
+    /// At the head of a loop, exit with `TransferKind::Superseded` if the host has replaced
+    /// this region and the loop goes on; see [`link::LEAVE_LOOP_AFTER`].
+    fn emit_loop_supersede_check(&mut self, va: u64) -> crate::Result<()> {
+        self.current_ip = va;
+        self.set_source_loc(va);
+        let (superseded, entered) = self.count_entry();
+        let replaced = self.builder.create_block();
+        let exit = self.builder.create_block();
+        let stay = self.builder.create_block();
+        self.builder.ins().brif(superseded, replaced, &[], stay, &[]);
+        self.builder.seal_block(replaced);
+
+        self.builder.switch_to_block(replaced);
+        self.visited_blocks.insert(replaced);
+        self.builder.set_cold_block(replaced);
+        let long = link::LEAVE_LOOP_AFTER as i64;
+        let goes_on = (self.builder.ins()).icmp_imm_u(IntCC::UnsignedGreaterThan, entered, long);
+        self.builder.ins().brif(goes_on, exit, &[], stay, &[]);
+        self.builder.seal_block(exit);
+        self.builder.seal_block(stay);
+
+        self.builder.switch_to_block(exit);
+        self.visited_blocks.insert(exit);
+        self.builder.set_cold_block(exit);
+        let pc = self.runtime_addr(va);
+        A::sync_to_context(self, Some(pc), ExitReason::UnknownJump)?;
+        self.write_exit_code(TransferKind::Superseded as u32);
+        self.emit_host_return();
+
+        self.builder.switch_to_block(stay);
+        self.visited_blocks.insert(stay);
+        Ok(())
+    }
+
+    /// Where control goes back to in the region: the head of every loop that is not closed by
+    /// a return, and perhaps more.
+    fn loop_heads(&self, decoded: &FxHashMap<u64, A::Instr>) -> FxHashSet<u64> {
+        let mut heads = FxHashSet::default();
+        for (&va, inst) in decoded {
+            let cf = A::control_flow(inst);
+            let mut targets = cf.static_targets;
+            if let ControlFlowKind::Call { static_target } = cf.kind {
+                targets.extend(static_target);
+            }
+            if let Some(table) = self.jump_tables.get(&va) {
+                targets.extend(&table.targets);
+            }
+            heads.extend(targets.into_iter().filter(|&to| to <= va && self.in_region(to)));
+        }
+        heads
     }
 
     /// Every function of a split region shares the flag the first one reserved.
@@ -4060,6 +4126,11 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             Some(dispatch) => self.builder.ins().jump(dispatch, &[]),
         };
 
+        let loop_heads = match self.config.supersedable && self.link_cells() {
+            true => self.loop_heads(&decoded),
+            false => FxHashSet::default(),
+        };
+
         // Phase 2: emit each block from its leader, following `instr_next_ip` (overlap makes list
         // order diverge), lowest unemitted in-region block first since lifting creates blocks;
         // out-of-region ones become exit stubs in `finish()`.
@@ -4070,6 +4141,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.visited_blocks.insert(block);
             self.block_terminated = false;
             A::block_started(self);
+            if loop_heads.contains(&leader) {
+                self.emit_loop_supersede_check(leader)?;
+            }
 
             let mut cur = leader;
             let mut first = true;

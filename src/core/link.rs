@@ -33,7 +33,7 @@ pub struct BlockLinkEntry {
     /// Value the host must put in `ctx.image_base` before entering `code`; lifted code does so
     /// itself only under `AddressMode::ImageBaseRelative`.
     pub image_base: u64,
-    /// Padding; never read.
+    /// Padding, but for [`SUPERSEDE_CELL`]'s count of entries.
     pub reserved: u64,
 }
 
@@ -45,6 +45,9 @@ pub const CODE_OFFSET: i32 = 8;
 
 /// Byte offset of [`BlockLinkEntry::image_base`]; read only under [`LinkDispatch::Pinned`].
 pub const IMAGE_BASE_OFFSET: i32 = 16;
+
+/// Byte offset of [`BlockLinkEntry::reserved`]; used only in [`SUPERSEDE_CELL`].
+pub const ENTERED_OFFSET: i32 = 24;
 
 /// A dedicated cell for an exit whose destination is known at lift time.
 ///
@@ -74,13 +77,18 @@ pub enum LinkSiteKind {
     /// A call's return address. Reserved for the call-return stack; not yet emitted.
     CallReturn,
     /// Not a link: the region's own superseded flag, nonzero `code` once it is replaced
-    /// ([`LifterConfig::supersedable`](crate::core::LifterConfig::supersedable)). Always
+    /// ([`LifterConfig::supersedable`](crate::core::LifterConfig::supersedable)), and in
+    /// `reserved` how often the region was entered or a loop in it went around. Always
     /// [`SUPERSEDE_CELL`].
     Supersede,
 }
 
 /// The cell of a [`LinkSiteKind::Supersede`] site.
 pub const SUPERSEDE_CELL: usize = 0;
+
+/// A loop in a superseded region runs on until the region was entered, or went around a
+/// loop, this often: a loop about to end is not worth the lift that would take it over.
+pub const LEAVE_LOOP_AFTER: u64 = 1 << 14;
 
 /// Symbol name of a region's zero-initialised link-cell array.
 pub const CELL_SYMBOL: &str = "lifted_cells";

@@ -189,6 +189,17 @@ impl Translation {
         unsafe { AtomicU64::from_ptr(&raw mut (*cell).code).store(1, Ordering::Release) };
     }
 
+    /// About how often lifted code entered this translation or a turn of its loops, or zero if it does not count:
+    /// only a [`supersedable`](crate::core::LifterConfig::supersedable) one does.
+    pub fn times_entered(&self) -> u64 {
+        if !self.is_supersedable() {
+            return 0;
+        }
+        let cell = self.cell(SUPERSEDE_CELL);
+        // SAFETY: `cell` bounds-checks and the array is this translation's own.
+        unsafe { AtomicU64::from_ptr(&raw mut (*cell).reserved).load(Ordering::Relaxed) }
+    }
+
     /// Whether this translation checks [`supersede`](Self::supersede)'s flag.
     pub fn is_supersedable(&self) -> bool {
         self.link_sites
@@ -390,9 +401,31 @@ impl CodeCache {
         &mut self,
         translation: Translation,
     ) -> (Arc<Translation>, Vec<Arc<Translation>>) {
+        self.insert_replacing(translation, None)
+    }
+
+    /// [`insert_displacing`](Self::insert_displacing), also unpublishing `replaced` where
+    /// `translation` cannot be entered: another lift of the same bytes may resume at fewer
+    /// addresses, and one left behind would keep `replaced` in use.
+    pub fn insert_replacing(
+        &mut self,
+        translation: Translation,
+        replaced: Option<Arc<Translation>>,
+    ) -> (Arc<Translation>, Vec<Arc<Translation>>) {
         let translation = Arc::new(translation);
         let mut unreachable = Vec::new();
         let mut displaced = HashMap::new();
+        if let Some(old) = replaced {
+            for &pc in &old.resume_points {
+                let current = self.by_resume_point.get(&pc);
+                if !translation.covers(pc) && current.is_some_and(|t| Arc::ptr_eq(t, &old)) {
+                    self.by_resume_point.remove(&pc);
+                    self.retract_cells(pc);
+                }
+            }
+            self.prune_pages(&old);
+            displaced.insert(Arc::as_ptr(&old), old);
+        }
         for &pc in &translation.resume_points {
             if let Some(old) = self.by_resume_point.insert(pc, Arc::clone(&translation)) {
                 displaced.entry(Arc::as_ptr(&old)).or_insert(old);
@@ -668,6 +701,19 @@ mod page_index_tests {
         assert!(old.upgrade().is_some());
         assert_eq!(cache.reclaim(), 1);
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_replacement_with_fewer_resume_points_leaves_none_of_the_old_ones() {
+        let mut cache = CodeCache::new();
+        let old = cache.insert(region(&[10, 20, 30], 10..31));
+        let other = cache.insert(region(&[30], 30..31));
+        let (new, unreachable) = cache.insert_replacing(region(&[10], 10..31), Some(old));
+        assert!(Arc::ptr_eq(cache.peek(10).unwrap(), &new));
+        assert!(cache.peek(20).is_none());
+        assert!(Arc::ptr_eq(cache.peek(30).unwrap(), &other), "not the old one's any more");
+        assert_eq!(unreachable.len(), 1);
+        assert_eq!(cache.pages[&0], [10, 30]);
     }
 
     #[test]
