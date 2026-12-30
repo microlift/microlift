@@ -24,7 +24,12 @@ fn run_in(words: &[u32], mut ctx: Context, packed: bool, fp_environment: FpEnvir
         fp_environment,
         use_vector_xmm: packed,
         eliminate_dead_flags: true,
-        specialization: Specialization::for_isa(&*isa),
+        // The split lift is the reference, so nothing in it is left to the host.
+        specialization: if packed {
+            Specialization::for_isa(&*isa)
+        } else {
+            Specialization::generic()
+        },
         ..Default::default()
     };
     let bytes: Vec<_> = words

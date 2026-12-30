@@ -77,6 +77,9 @@ pub enum Spec {
     /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native), where the
     /// host rounds as the guest asked.
     FpToInt,
+    /// AArch64 guest: under [`FpEnvironment::Emulated`](crate::core::fpenv::FpEnvironment::Emulated),
+    /// leave choosing and generating NaNs to the host's arithmetic, whose rules are the guest's.
+    HostNaN,
     /// AArch64 guest: `LDP` and `STP` of X registers as one 128-bit access, which an AArch64 host
     /// makes with the same two single-copy atomic halves.
     LoadStorePair,
@@ -98,6 +101,7 @@ impl Spec {
         Spec::CarrylessMultiply,
         Spec::Crc32c,
         Spec::FpToInt,
+        Spec::HostNaN,
         Spec::LoadStorePair,
     ];
 
@@ -121,6 +125,7 @@ impl Spec {
             Spec::CarrylessMultiply => "carryless-multiply",
             Spec::Crc32c => "crc32c",
             Spec::FpToInt => "fp-to-int",
+            Spec::HostNaN => "host-nan",
             Spec::LoadStorePair => "load-store-pair",
         }
     }
@@ -156,6 +161,7 @@ impl Spec {
                 | Spec::SpinLoopHint
                 | Spec::Crc32c
                 | Spec::FpToInt
+                | Spec::HostNaN
                 | Spec::LoadStorePair
         )
     }

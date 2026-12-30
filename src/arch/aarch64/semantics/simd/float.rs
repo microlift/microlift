@@ -6,6 +6,7 @@ use super::*;
 use crate::arch::aarch64::context::FP_ENVIRONMENT;
 use crate::arch::aarch64::regs::{FlagOrigin, Nzcv};
 use crate::core::fpenv::fpcr;
+use crate::core::specialize::Spec;
 
 /// How a value becomes integral.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,11 @@ impl Lifter64<'_> {
         Ok(self.v_cast(value, ty))
     }
 
+    /// Whether the host's arithmetic returns the NaNs the guest's would.
+    fn host_nans(&self) -> bool {
+        self.fp_environment().is_native() || self.config.specialization.allows(Spec::HostNaN)
+    }
+
     fn float_constant(&mut self, ty: Type, value: f64) -> Value {
         match ty {
             types::F32 => self.builder.ins().f32const(value as f32),
@@ -122,7 +128,7 @@ impl Lifter64<'_> {
     /// A64 prioritizes signaling inputs, then quiet inputs, each in operand order.
     /// An invalid operation with no NaN input produces the positive default NaN.
     fn fix_nan(&mut self, result: Value, inputs: &[Value], bits: Type) -> Value {
-        if self.fp_environment().is_native() {
+        if self.host_nans() {
             return result;
         }
         let raw = self.v_cast(result, bits);
@@ -257,7 +263,7 @@ impl Lifter64<'_> {
     /// `z + x * y` rounded once, or its bits.
     fn fused(&mut self, x: Value, y: Value, z: Value, ty: Type) -> Value {
         let value = self.builder.ins().fma(x, y, z);
-        if self.fp_environment().is_native() {
+        if self.host_nans() {
             return value;
         }
         let raw = self.fix_nan(value, &[z, x, y], ty);
