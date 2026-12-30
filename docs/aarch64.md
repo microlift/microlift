@@ -120,6 +120,9 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   broadcast the selected element. The split representation uses two 64-bit
   halves per V register and supports targets without vector lowering. Lazy vector links
   use V0-V15 in order on AArch64 PIC code. Keep host call frames disabled in that mode.
+* On an AArch64 host, the `LoadStorePair` [specialization](optimization.md#target-specialization)
+  moves two X registers in one access, so build the config with `Specialization::for_isa` or
+  `::host`.
 * Integer saturation sets FPSR.QC (bit 27) in both FP modes. Any saturated lane sets
   the bit, and it stays set until explicitly cleared. [Long doubling multiply-add](https://www.scs.stanford.edu/~zyedidia/arm64/sqdmlal_advsimd_vec.html)
   can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)

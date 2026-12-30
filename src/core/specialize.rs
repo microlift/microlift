@@ -77,6 +77,9 @@ pub enum Spec {
     /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native), where the
     /// host rounds as the guest asked.
     FpToInt,
+    /// AArch64 guest: `LDP` and `STP` of X registers as one 128-bit access, which an AArch64 host
+    /// makes with the same two single-copy atomic halves.
+    LoadStorePair,
 }
 
 impl Spec {
@@ -95,6 +98,7 @@ impl Spec {
         Spec::CarrylessMultiply,
         Spec::Crc32c,
         Spec::FpToInt,
+        Spec::LoadStorePair,
     ];
 
     fn bit(self) -> u32 {
@@ -117,6 +121,7 @@ impl Spec {
             Spec::CarrylessMultiply => "carryless-multiply",
             Spec::Crc32c => "crc32c",
             Spec::FpToInt => "fp-to-int",
+            Spec::LoadStorePair => "load-store-pair",
         }
     }
 
@@ -147,7 +152,11 @@ impl Spec {
     pub fn requires_vector_xmm(self) -> bool {
         !matches!(
             self,
-            Spec::IntegerOverflowFlags | Spec::SpinLoopHint | Spec::Crc32c | Spec::FpToInt
+            Spec::IntegerOverflowFlags
+                | Spec::SpinLoopHint
+                | Spec::Crc32c
+                | Spec::FpToInt
+                | Spec::LoadStorePair
         )
     }
 }

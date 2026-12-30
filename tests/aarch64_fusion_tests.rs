@@ -320,6 +320,40 @@ fn division_by_zero_and_its_overflow_give_the_architectural_quotients() {
     }
 }
 
+#[test]
+fn pair_transfers_move_both_registers_and_write_the_base_back() {
+    for generic in [true, false] {
+        let mut memory = [1u64, 0x8000_0002_ffff_fffe, 3, 4, 5, 6];
+        let base = memory.as_mut_ptr() as u64;
+        let mut ctx = Context::new();
+        ctx.x[..3].copy_from_slice(&[base, 0xaaaa, 0xbbbb]);
+        let run = |word: u32, ctx: Context| Program::new(&[word], generic, EMULATED).run(ctx);
+
+        // stp x1,xzr,[x0,#16]!; stp x1,x2,[x0],#-16
+        assert_eq!(run(0xa981_7c01, ctx).x[0], base + 16);
+        assert_eq!(memory[2..4], [0xaaaa, 0]);
+        ctx.x[0] = base + 32;
+        assert_eq!(run(0xa8bf_0801, ctx).x[0], base + 16);
+        assert_eq!(memory[4..], [0xaaaa, 0xbbbb]);
+
+        // ldp x3,x4,[x0,#-8]
+        ctx.x[0] = base + 8;
+        assert_eq!(run(0xa97f_9003, ctx).x[3..5], [1, 0x8000_0002_ffff_fffe]);
+        // ldp x3,x0,[x0], whose second destination is its base
+        ctx.x[0] = base;
+        let out = run(0xa940_0003, ctx);
+        assert_eq!((out.x[3], out.x[0]), (1, 0x8000_0002_ffff_fffe));
+        // ldp x4,xzr,[x0],#8
+        let out = run(0xa8c0_fc04, ctx);
+        assert_eq!((out.x[4], out.x[0]), (1, base + 8));
+        // ldp w3,w4,[x0]; ldpsw x3,x4,[x0]
+        ctx.x[0] = base + 8;
+        assert_eq!(run(0x2940_1003, ctx).x[3..5], [0xffff_fffe, 0x8000_0002]);
+        let signed = [-2i64 as u64, 0xffff_ffff_8000_0002];
+        assert_eq!(run(0x6940_1003, ctx).x[3..5], signed);
+    }
+}
+
 /// Instructions that leave flags computed from X0 and X1.
 const INTEGER_FLAGS: &[&[u32]] = &[
     // adds x2,x0,x1

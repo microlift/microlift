@@ -1,5 +1,6 @@
 //! Address generation and scalar transfers.
 use super::{Lifter64, decode_reg, size_ty};
+use crate::core::specialize::Spec;
 use cranelift::prelude::*;
 use yaxpeax_arm::armv8::a64::{Operand, ShiftStyle};
 
@@ -99,6 +100,10 @@ impl Lifter64<'_> {
         Ok(())
     }
 
+    fn moves_pairs(&self, element: Type) -> bool {
+        element == types::I64 && self.config.specialization.allows(Spec::LoadStorePair)
+    }
+
     /// `STP Rt, Rt2, [addr]`: store a pair to consecutive slots; writeback applied once after both.
     pub(super) fn handle_stp(
         &mut self,
@@ -113,8 +118,13 @@ impl Lifter64<'_> {
         let v1 = self.read_reg_val(t1, false, ty);
         let v2 = self.read_reg_val(t2, false, ty);
         let (addr, wb) = self.mem_address(op2)?;
-        self.builder.ins().store(self.guest_flags, v1, addr, 0);
-        self.builder.ins().store(self.guest_flags, v2, addr, elem);
+        if self.moves_pairs(ty) {
+            let pair = self.builder.ins().iconcat(v1, v2);
+            self.builder.ins().store(self.guest_flags, pair, addr, 0);
+        } else {
+            self.builder.ins().store(self.guest_flags, v1, addr, 0);
+            self.builder.ins().store(self.guest_flags, v2, addr, elem);
+        }
         self.apply_writeback(wb);
         Ok(())
     }
@@ -132,11 +142,21 @@ impl Lifter64<'_> {
         let ty = size_ty(sz);
         let mem_ty = if signed_words { types::I32 } else { ty };
         let (addr, wb) = self.mem_address(op2)?;
-        let v1 = self.builder.ins().load(mem_ty, self.guest_flags, addr, 0);
-        let v2 = self
-            .builder
-            .ins()
-            .load(mem_ty, self.guest_flags, addr, mem_ty.bytes() as i32);
+        let (v1, v2) = if self.moves_pairs(mem_ty) {
+            let pair = self
+                .builder
+                .ins()
+                .load(types::I128, self.guest_flags, addr, 0);
+            self.builder.ins().isplit(pair)
+        } else {
+            let second = mem_ty.bytes() as i32;
+            (
+                self.builder.ins().load(mem_ty, self.guest_flags, addr, 0),
+                self.builder
+                    .ins()
+                    .load(mem_ty, self.guest_flags, addr, second),
+            )
+        };
         let (v1, v2) = if signed_words {
             (
                 self.builder.ins().sextend(ty, v1),
