@@ -135,7 +135,7 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
 ## Verification and references
 
 ```sh
-cargo test --release --locked --features testkit,unicorn-oracle --test aarch64_basic_tests --test aarch64_decode_execution_tests --test aarch64_link_tests --test aarch64_simd_tests
+cargo test --release --locked --features testkit,unicorn-oracle --test aarch64_basic_tests --test aarch64_decode_execution_tests --test aarch64_link_tests --test aarch64_simd_tests --test aarch64_fusion_tests
 cargo run --release --locked --features testkit --example aarch64_links
 ```
 

@@ -18,6 +18,7 @@ use crate::arch::aarch64::Lifter64;
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
+use cranelift_codegen::ir::{InstructionData, Opcode as ClifOpcode};
 use yaxpeax_arm::armv8::a64::{Opcode, Operand, ShiftStyle, SizeCode};
 
 /// Decodes a register operand to `(reg_number, size, sp_form)`; `sp_form` means register 31 is SP, not XZR.
@@ -346,8 +347,23 @@ impl<'a> Lifter64<'a> {
         let full = self.builder.use_var(var);
         if ty == types::I64 {
             full
+        } else if let Some(narrow) = self.zero_extended_from(full, ty) {
+            narrow
         } else {
             self.builder.ins().ireduce(ty, full)
+        }
+    }
+
+    /// The operand of the zero extension from `ty` that defines `value`, as a W write leaves.
+    fn zero_extended_from(&self, value: Value, ty: Type) -> Option<Value> {
+        let dfg = &self.builder.func.dfg;
+        let inst = dfg.value_def(dfg.resolve_aliases(value)).inst()?;
+        match dfg.insts[inst] {
+            InstructionData::Unary {
+                opcode: ClifOpcode::Uextend,
+                arg,
+            } if dfg.value_type(arg) == ty => Some(arg),
+            _ => None,
         }
     }
 
@@ -867,7 +883,7 @@ impl<'a> Lifter64<'a> {
     }
 
     /// `UDIV`/`SDIV Rd, Rn, Rm`: A64 yields 0 on divide-by-zero and `INT_MIN` for
-    /// `INT_MIN / -1`, where Cranelift traps. Dividing by 1 instead gives `INT_MIN` already; only zero needs a patch.
+    /// `INT_MIN / -1`, where Cranelift traps.
     fn handle_div(
         &mut self,
         op0: Operand,
@@ -880,33 +896,26 @@ impl<'a> Lifter64<'a> {
         let n = self.read_source(op1, ty)?;
         let m = self.read_source(op2, ty)?;
 
-        let div_by_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, m, 0);
-
-        if signed {
-            // INT_MIN / -1 overflow.
-            let int_min = if ty == types::I64 {
-                i64::MIN
-            } else {
-                i32::MIN as i64
-            };
-            let n_is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, n, int_min);
-            let m_is_neg1 = self.builder.ins().icmp_imm_s(IntCC::Equal, m, -1);
-            let overflow = self.builder.ins().band(n_is_min, m_is_neg1);
-            let trap = self.builder.ins().bor(div_by_zero, overflow);
-            let one = self.builder.ins().iconst(ty, 1);
-            let safe_m = self.builder.ins().select(trap, one, m);
-            let q = self.builder.ins().sdiv(n, safe_m);
-            let zero = self.builder.ins().iconst(ty, 0);
-            let result = self.builder.ins().select(div_by_zero, zero, q);
-            self.write_reg_val(d, false, ty, result);
+        let one = self.builder.ins().iconst(ty, 1);
+        let result = if signed {
+            // Only divisors of 0 and -1 can trap, and there the quotient is the product.
+            let above = self.builder.ins().iadd(m, one);
+            let special = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, above, one);
+            let safe_m = self.builder.ins().select(special, one, m);
+            let quotient = self.builder.ins().sdiv(n, safe_m);
+            let product = self.builder.ins().imul(n, m);
+            self.builder.ins().select(special, product, quotient)
         } else {
-            let one = self.builder.ins().iconst(ty, 1);
+            let div_by_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, m, 0);
             let safe_m = self.builder.ins().select(div_by_zero, one, m);
-            let q = self.builder.ins().udiv(n, safe_m);
+            let quotient = self.builder.ins().udiv(n, safe_m);
             let zero = self.builder.ins().iconst(ty, 0);
-            let result = self.builder.ins().select(div_by_zero, zero, q);
-            self.write_reg_val(d, false, ty, result);
-        }
+            self.builder.ins().select(div_by_zero, zero, quotient)
+        };
+        self.write_reg_val(d, false, ty, result);
         Ok(())
     }
 
@@ -960,20 +969,16 @@ impl<'a> Lifter64<'a> {
             (0, bits - r, s + 1)
         };
         let source = self.read_source(src, ty)?;
-        let right = self.builder.ins().ushr_imm_u(source, i64::from(src_lsb));
         let mask = u64::MAX >> (64 - count);
-        let field = if opcode == Opcode::SBFM {
-            let aligned = self
-                .builder
-                .ins()
-                .ishl_imm_u(right, i64::from(bits - count));
-            self.builder
-                .ins()
-                .sshr_imm_u(aligned, i64::from(bits - count))
+        // A pair of opposite shifts is the form a host's own bitfield move is matched from.
+        let top = i64::from(bits - count - src_lsb);
+        let down = i64::from(bits - count - dst_lsb);
+        let aligned = self.builder.ins().ishl_imm_u(source, top);
+        let mut result = if opcode == Opcode::SBFM {
+            self.builder.ins().sshr_imm_u(aligned, down)
         } else {
-            self.builder.ins().band_imm_u(right, mask as i64)
+            self.builder.ins().ushr_imm_u(aligned, down)
         };
-        let mut result = self.builder.ins().ishl_imm_u(field, i64::from(dst_lsb));
         if opcode == Opcode::BFM {
             let old = self.read_reg_val(rd, false, ty);
             let keep = self

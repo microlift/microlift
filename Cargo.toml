@@ -353,6 +353,10 @@ required-features = ["testkit"]
 name = "aarch64_simd_tests"
 required-features = ["testkit"]
 
+[[test]]
+name = "aarch64_fusion_tests"
+required-features = ["testkit"]
+
 [[example]]
 name = "aarch64_links"
 required-features = ["testkit"]
