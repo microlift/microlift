@@ -2499,7 +2499,7 @@ impl<'a> Lifter<'a> {
         min: bool,
     ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
         move |b, x, y| {
-            if fp.uses_afp() {
+            if fp.has_x86_arithmetic() {
                 return if min {
                     b.ins().x86_fmin(x, y)
                 } else {
@@ -2976,7 +2976,9 @@ impl<'a> Lifter<'a> {
     pub(super) fn native_fp_to_sint(&mut self, x: Value, ity: Type, rounding: Rounding) -> Value {
         let truncates = matches!(rounding, Rounding::Fixed(RoundMode::Trunc));
         let narrow = ity.lane_type() == types::I32;
-        if self.specialized(Spec::FpToInt) {
+        // An x86-64 host always has these.
+        let to_int = self.fp_environment() == FpEnvironment::NativeMxcsr;
+        if to_int || self.specialized(Spec::FpToInt) {
             let b = &mut self.builder;
             let integral = match (truncates, narrow) {
                 (true, true) => b.ins().x86_trunc_i32(x),

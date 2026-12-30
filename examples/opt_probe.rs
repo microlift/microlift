@@ -21,7 +21,7 @@ fn main() {
     config.use_vector_xmm = true;
     config.eliminate_dead_flags = std::env::var("DFE").is_ok();
     let fp_environment = match std::env::var("FP").as_deref() {
-        Ok("baseline") => FpEnvironment::Native { afp: false },
+        Ok("baseline") if FpEnvironment::host().uses_afp() => FpEnvironment::Native { afp: false },
         Ok(_) => FpEnvironment::host(),
         Err(_) => FpEnvironment::Emulated,
     };

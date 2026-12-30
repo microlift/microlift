@@ -57,7 +57,7 @@ A specialization may not change a single result bit. `specialize_tests` and the 
 
 ## NaN generation
 
-`generated_nan`: `X86Exact` (default) emits the x86 indefinite-NaN fixup for NaNs the lifter generates. `HostDefault` skips it. With FEAT_AFP the host generates x86's NaNs, so there is no fixup to skip.
+`generated_nan`: `X86Exact` (default) emits the x86 indefinite-NaN fixup for NaNs the lifter generates. `HostDefault` skips it. With FEAT_AFP, or under `NativeMxcsr`, the host generates x86's NaNs, so there is no fixup to skip.
 
 ## Unsafe opt-ins
 

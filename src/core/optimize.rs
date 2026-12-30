@@ -13,8 +13,8 @@ pub enum Optimization {
     /// and a zero divisor traps on the host; no `DivideError` exit.
     UnsafeImpreciseDivisionExceptions,
     /// Leave the guest's rounding mode, flush modes and exception flags in the host's
-    /// registers when guest code exits or calls the host, under
-    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native).
+    /// registers when guest code exits or calls the host, under a native
+    /// [`FpEnvironment`](crate::core::fpenv::FpEnvironment).
     ///
     /// Host arithmetic then rounds and flushes as the guest asked, and what it raises
     /// reaches the guest: right for a guest that expects this of a host `libm`, wrong for

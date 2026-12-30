@@ -140,7 +140,7 @@ These are the rules that miscompile silently when broken.
   backends: anything that lowers well on only some targets goes behind a `Spec` in `sse_spec.rs`.
 * x87 is 80-bit softfloat in pure IR (`softfloat.rs`). Transcendentals are outlined helper kernels faithful to about
   one ulp; `FPATAN` and `FYL2XP1` are unimplemented.
-* MXCSR rounding applies to conversions and `ROUND*` only, unless `fp_environment` is `Native`. Then every SSE
+* MXCSR rounding applies to conversions and `ROUND*` only, unless `fp_environment` is native. Then every SSE
   floating-point operation emitted must raise exactly the guest instruction's exceptions, so compute no extra lanes
   and test values on their bits where a compare would raise; and an inline host call goes between `begin_host_call`
   and `end_host_call`, or `suspend_` and `resume_fp_environment`.

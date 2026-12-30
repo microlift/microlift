@@ -51,8 +51,7 @@ impl<'a> Lifter<'a> {
         {
             return GeneratedNan::HostDefault;
         }
-        // The alternate default NaN is x86's.
-        if self.fp_environment().uses_afp() {
+        if self.fp_environment().has_x86_arithmetic() {
             return GeneratedNan::HostDefault;
         }
         self.config.generated_nan
@@ -272,8 +271,12 @@ impl<'a> Lifter<'a> {
             PackedFpOp::Mul => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fmul(a, b)),
             PackedFpOp::Div => self.vec_fp_arith_x86(a, b, |s, a, b| s.builder.ins().fdiv(a, b)),
             PackedFpOp::Sqrt => self.vec_fp_sqrt_x86(b),
-            PackedFpOp::Min if self.fp_environment().uses_afp() => self.builder.ins().x86_fmin(a, b),
-            PackedFpOp::Max if self.fp_environment().uses_afp() => self.builder.ins().x86_fmax(a, b),
+            PackedFpOp::Min if self.fp_environment().has_x86_arithmetic() => {
+                self.builder.ins().x86_fmin(a, b)
+            }
+            PackedFpOp::Max if self.fp_environment().has_x86_arithmetic() => {
+                self.builder.ins().x86_fmax(a, b)
+            }
             PackedFpOp::Min | PackedFpOp::Max => {
                 let cc = if matches!(op, PackedFpOp::Min) {
                     FloatCC::LessThan

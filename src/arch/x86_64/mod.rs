@@ -15,14 +15,14 @@ pub mod vex;
 
 use crate::core::bridge::ImportKind;
 use crate::core::exit::ExitReason;
-use crate::core::fpenv::GuestFpEnvironment;
+use crate::core::fpenv::{FpEnvironment, GuestFpEnvironment};
 use crate::core::{GuestArch, LiftEngine, LifterConfig};
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, Variable};
 use iced_x86::Instruction;
 use semantics::Lowering;
 
-use context::RegisterContext;
+use context::{MXCSR_ON_X86_64, RegisterContext};
 use regs::{
     FLAG_NAMES, FLAG_ORDER, GPR_NAMES, GPR_ORDER, RegisterState, SEGMENT_NAMES, SEGMENT_ORDER,
     XMM_HI_NAMES, XMM_NAMES,
@@ -211,8 +211,12 @@ impl GuestArch for X86_64 {
         }
     }
 
-    fn fp_environment(afp: bool) -> Option<GuestFpEnvironment> {
-        Some(RegisterContext::fp_environment(afp))
+    fn fp_environment(environment: FpEnvironment) -> Option<GuestFpEnvironment> {
+        match environment {
+            FpEnvironment::Emulated => None,
+            FpEnvironment::Native { afp } => Some(RegisterContext::fp_environment(afp)),
+            FpEnvironment::NativeMxcsr => Some(MXCSR_ON_X86_64),
+        }
     }
 
     fn context_ptr_var(state: &Self::RegState) -> Variable {

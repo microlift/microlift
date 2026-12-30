@@ -57,9 +57,12 @@ impl GuestArch for Aarch64 {
         std::mem::offset_of!(Aarch64RegisterContext, control.imported_function_va) as i32
     }
 
-    fn fp_environment(afp: bool) -> Option<crate::core::fpenv::GuestFpEnvironment> {
-        // The host's alternate mode changes NaN propagation and scalar merging.
-        (!afp).then_some(context::FP_ENVIRONMENT)
+    fn fp_environment(
+        environment: crate::core::fpenv::FpEnvironment,
+    ) -> Option<crate::core::fpenv::GuestFpEnvironment> {
+        // FEAT_AFP and an x86-64 host both change which NaN is propagated, among others.
+        (environment == crate::core::fpenv::FpEnvironment::Native { afp: false })
+            .then_some(context::FP_ENVIRONMENT)
     }
 
     fn block_link_offsets() -> Option<crate::core::link::BlockLinkOffsets> {

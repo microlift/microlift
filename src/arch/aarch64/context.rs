@@ -167,4 +167,5 @@ pub const FP_ENVIRONMENT: GuestFpEnvironment = GuestFpEnvironment {
         (fpsr::IDC, fpsr::IDC),
     ]),
     always: 0,
+    alternate: 0,
 };

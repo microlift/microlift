@@ -88,8 +88,8 @@ pub struct RegMask {
     pub flags: bool,
     pub segment_bases: bool,
     /// The guest's floating-point control and status register (x86-64: `MXCSR`). It is always
-    /// in the context, but behind the host's registers under
-    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native).
+    /// in the context, but behind the host's registers under a native
+    /// [`FpEnvironment`](crate::core::fpenv::FpEnvironment).
     pub fp_environment: bool,
 }
 

@@ -1,6 +1,6 @@
-//! `MXCSR` on the host's `FPCR`/`FPSR` ([`microlift::core::fpenv`]): what guest arithmetic does under it, and
-//! where the switch to and from the host's own environment happens.
-#![cfg(target_arch = "aarch64")]
+//! `MXCSR` on the host's own control and status registers ([`microlift::core::fpenv`]): what guest arithmetic
+//! does under it, and where the switch to and from the host's own environment happens.
+#![cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 
 use microlift::arch::x86_64::{X86_64, pin};
 use microlift::context::{MXCSR_RESET, mxcsr};
@@ -10,16 +10,13 @@ use microlift::core::fpenv::{fpcr, fpsr};
 use microlift::core::link::{BlockLinkConfig, BlockLinkEntry};
 use microlift::core::optimize::{Optimization, Optimizations};
 use microlift::core::pin::PinnedAbi;
-use microlift::core::{LifterConfig, lift_to_code};
+use microlift::core::{GuestArch, LifterConfig, lift_to_code};
 use microlift::cranelift_codegen::ir::{Function, Opcode};
 use microlift::function_traits::{DynamicSymbol, trampoline_func};
 use microlift::testkit::prelude::*;
 use microlift::testkit::{DEFAULT_LIFT_BASE, EXIT_TRAMPOLINE};
 use std::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-const BASELINE: FpEnvironment = FpEnvironment::Native { afp: false };
-const ALTERNATE: FpEnvironment = FpEnvironment::Native { afp: true };
 
 const IE: u32 = 1 << mxcsr::IE;
 const DE: u32 = 1 << mxcsr::DE;
@@ -37,32 +34,100 @@ const DENORMAL: u32 = 1;
 const QUIET_NAN: u32 = 0x7FC0_0001;
 const SIGNALING_NAN: u32 = 0x7F80_0003;
 
-/// The native environments this processor has.
-fn environments() -> Vec<FpEnvironment> {
-    match FpEnvironment::host() {
-        ALTERNATE => vec![BASELINE, ALTERNATE],
-        _ => vec![BASELINE],
+use host::{
+    GUEST_MODES, HOST_CONTROL, HOST_STATUS, NATIVE, environments, host_control, host_status,
+    set_host_control, set_host_status,
+};
+
+/// The host's own registers, and an environment in them no default would be mistaken for.
+#[cfg(target_arch = "aarch64")]
+mod host {
+    use super::*;
+
+    pub const BASELINE: FpEnvironment = FpEnvironment::Native { afp: false };
+    pub const ALTERNATE: FpEnvironment = FpEnvironment::Native { afp: true };
+    /// Any processor of this architecture has it.
+    pub const NATIVE: FpEnvironment = BASELINE;
+
+    pub const DEFAULT_CONTROL: u64 = 0;
+    pub const HOST_CONTROL: u64 = 1 << fpcr::RM;
+    pub const HOST_STATUS: u64 = 1 << fpsr::DZC;
+    /// Status bits no exception of [`DIVIDE_CALL_DIVIDE`] raises.
+    pub const OVERFLOW: u64 = 1 << fpsr::OFC;
+    /// `MXCSR.RC` up and `FTZ`.
+    pub const GUEST_MODES: u64 = 1 << fpcr::RP | 1 << fpcr::FZ;
+
+    /// The native environments this processor has.
+    pub fn environments() -> Vec<FpEnvironment> {
+        match FpEnvironment::host() {
+            ALTERNATE => vec![BASELINE, ALTERNATE],
+            _ => vec![BASELINE],
+        }
+    }
+
+    pub fn host_control() -> u64 {
+        let control;
+        unsafe { asm!("mrs {}, fpcr", out(reg) control) };
+        control
+    }
+
+    pub fn set_host_control(control: u64) {
+        unsafe { asm!("msr fpcr, {}", in(reg) control) };
+    }
+
+    pub fn host_status() -> u64 {
+        let status;
+        unsafe { asm!("mrs {}, fpsr", out(reg) status) };
+        status
+    }
+
+    pub fn set_host_status(status: u64) {
+        unsafe { asm!("msr fpsr, {}", in(reg) status) };
     }
 }
 
-fn host_control() -> u64 {
-    let control;
-    unsafe { asm!("mrs {}, fpcr", out(reg) control) };
-    control
-}
+#[cfg(target_arch = "x86_64")]
+mod host {
+    use super::*;
 
-fn set_host_control(control: u64) {
-    unsafe { asm!("msr fpcr, {}", in(reg) control) };
-}
+    pub const NATIVE: FpEnvironment = FpEnvironment::NativeMxcsr;
 
-fn host_status() -> u64 {
-    let status;
-    unsafe { asm!("mrs {}, fpsr", out(reg) status) };
-    status
-}
+    pub const DEFAULT_CONTROL: u64 = MXCSR_RESET as u64;
+    pub const HOST_CONTROL: u64 = (MXCSR_RESET | DOWN) as u64;
+    pub const HOST_STATUS: u64 = ZE as u64;
+    pub const OVERFLOW: u64 = OE as u64;
+    pub const GUEST_MODES: u64 = (MXCSR_RESET | UP | FTZ) as u64;
 
-fn set_host_status(status: u64) {
-    unsafe { asm!("msr fpsr, {}", in(reg) status) };
+    pub fn environments() -> Vec<FpEnvironment> {
+        assert_eq!(FpEnvironment::host(), NATIVE);
+        vec![NATIVE]
+    }
+
+    fn mxcsr() -> u32 {
+        let mut value = 0u32;
+        unsafe { asm!("stmxcsr [{}]", in(reg) &raw mut value) };
+        value
+    }
+
+    fn set_mxcsr(value: u32) {
+        unsafe { asm!("ldmxcsr [{}]", in(reg) &raw const value) };
+    }
+
+    pub fn host_control() -> u64 {
+        u64::from(mxcsr() & !FLAGS)
+    }
+
+    pub fn set_host_control(control: u64) {
+        set_mxcsr(mxcsr() & FLAGS | control as u32);
+    }
+
+    pub fn host_status() -> u64 {
+        u64::from(mxcsr() & FLAGS)
+    }
+
+    pub fn set_host_status(status: u64) {
+        set_mxcsr(mxcsr() & !FLAGS | status as u32);
+    }
 }
 
 /// Run `op` then `ret` on two singles, giving `xmm0`'s low single and `MXCSR`.
@@ -124,8 +189,8 @@ fn each_exception_raises_its_flag() {
         assert_eq!(raised(MULSS, bits(f32::MAX), bits(2.0)), OE | PE);
         assert_eq!(raised(MULSS, bits(1e-30), bits(1e-30)), UE | PE);
     }
-    if environments().contains(&ALTERNATE) {
-        let denormal = single(ALTERNATE, ADDSS, DENORMAL, 0, MXCSR_RESET);
+    for environment in exact_environments() {
+        let denormal = single(environment, ADDSS, DENORMAL, 0, MXCSR_RESET);
         assert_eq!(denormal, (DENORMAL, DE));
     }
 }
@@ -136,6 +201,13 @@ fn exception_flags_are_sticky() {
         let (_, flags) = single(environment, DIVSS, 1f32.to_bits(), 0, MXCSR_RESET | IE);
         assert_eq!(flags, IE | ZE);
     }
+}
+
+/// Those that have x86's denormal handling.
+fn exact_environments() -> impl Iterator<Item = FpEnvironment> {
+    environments()
+        .into_iter()
+        .filter(|environment| environment.has_x86_arithmetic())
 }
 
 #[test]
@@ -149,13 +221,13 @@ fn denormals_are_flushed_when_asked() {
         // The minimum is an operand, unchanged but for the flush.
         assert_eq!(single(environment, MINSS, one, DENORMAL, both), (0, 0));
     }
-    if environments().contains(&ALTERNATE) {
+    for environment in exact_environments() {
         // Each mode by itself leaves the other's denormals alone.
         let small = f32::MIN_POSITIVE.to_bits();
         let half = 0.5f32.to_bits();
-        let (result, _) = single(ALTERNATE, MULSS, small, half, MXCSR_RESET | DAZ);
+        let (result, _) = single(environment, MULSS, small, half, MXCSR_RESET | DAZ);
         assert_eq!(result, small >> 1);
-        let (result, _) = single(ALTERNATE, DIVSS, DENORMAL, DENORMAL, MXCSR_RESET | FTZ);
+        let (result, _) = single(environment, DIVSS, DENORMAL, DENORMAL, MXCSR_RESET | FTZ);
         assert_eq!(result, one);
     }
 }
@@ -214,7 +286,9 @@ fn an_out_of_range_conversion_is_only_invalid() {
         assert_eq!(run(2.5).rax, 2);
         assert_eq!(run(2.5).mxcsr & FLAGS, PE);
         assert_eq!(run(f64::from(i32::MIN)).mxcsr & FLAGS, 0);
-        if Specialization::for_isa(&*isa).allows(Spec::FpToInt) {
+        let exact = environment == FpEnvironment::NativeMxcsr
+            || Specialization::for_isa(&*isa).allows(Spec::FpToInt);
+        if exact {
             let out = run(2_147_483_648.5);
             assert_eq!(out.rax, 0x8000_0000);
             assert_eq!(out.mxcsr & FLAGS, IE);
@@ -294,18 +368,13 @@ fn guest_code_reads_and_replaces_its_flags_and_modes() {
 const CALL_IMPORT_RET: [u8; 6] = [0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xC3];
 const IMPORT_VA: u64 = 0x2000;
 
-/// An environment no default would be mistaken for.
-const HOST_CONTROL: u64 = 1 << fpcr::RM;
-const HOST_STATUS: u64 = 1 << fpsr::DZC;
-const GUEST_MODES: u64 = 1 << fpcr::RP | 1 << fpcr::FZ;
-
 /// What the host has once `run` returns from guest code whose modes are [`GUEST_MODES`].
 fn host_after(run: impl FnOnce()) -> (u64, u64) {
     set_host_control(HOST_CONTROL);
     set_host_status(HOST_STATUS);
     run();
     let after = (host_control(), host_status());
-    set_host_control(0);
+    set_host_control(host::DEFAULT_CONTROL);
     set_host_status(0);
     after
 }
@@ -371,9 +440,9 @@ static BRIDGE_SAW: AtomicU64 = AtomicU64::new(0);
 unsafe extern "C" fn change_mxcsr(ctx: *mut RegisterContext, _va: u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     BRIDGE_SAW.store(u64::from(ctx.mxcsr), Ordering::SeqCst);
-    assert_eq!(host_control(), 0);
+    assert_eq!(host_control(), host::DEFAULT_CONTROL);
     // The host's own exceptions are not the guest's.
-    set_host_status(1 << fpsr::OFC);
+    set_host_status(host::OVERFLOW);
     ctx.mxcsr = MXCSR_RESET | DOWN;
     0
 }
@@ -419,7 +488,7 @@ fn a_masked_bridge_shares_the_status_flags() {
         let bridge = BridgeImport::direct("masked", change_mxcsr as *const u8)
             .with_effects(BridgeEffects::new(mask, mask));
         let mut config = LifterConfig {
-            fp_environment: BASELINE,
+            fp_environment: NATIVE,
             ..LifterConfig::default()
         };
         config.register_bridge_import(IMPORT_VA, bridge);
@@ -431,23 +500,42 @@ fn a_masked_bridge_shares_the_status_flags() {
     assert_eq!(full - masked, 2);
 }
 
+/// Compile an empty region lifted for `environment` on this host with other settings.
+fn compile_with(
+    environment: FpEnvironment,
+    flags: microlift::cranelift_codegen::settings::Flags,
+    settings: &[(&str, &str)],
+) -> microlift::Result<()> {
+    let config = LifterConfig {
+        fp_environment: environment,
+        ..LifterConfig::default()
+    };
+    let code = lift_to_code::<X86_64>(&[0xC3], 0x1000, config)?;
+    microlift::backend::CraneliftBackend::with_flags(flags, settings)?.compile_lifted(code)?;
+    Ok(())
+}
+
 #[test]
 fn the_isa_must_match_the_environment() {
-    let compile = |environment: FpEnvironment, flags, settings| {
-        let config = LifterConfig {
-            fp_environment: environment,
-            ..LifterConfig::default()
-        };
-        let code = lift_to_code::<X86_64>(&[0xC3], 0x1000, config).unwrap();
-        microlift::backend::CraneliftBackend::with_flags(flags, settings)
-            .unwrap()
-            .compile_lifted(code)
-            .map(|_| ())
+    let flags = |environment| Opt::Speed.flags_for(environment);
+    let emulated = FpEnvironment::Emulated;
+    let foreign = match NATIVE {
+        FpEnvironment::NativeMxcsr => FpEnvironment::Native { afp: false },
+        _ => FpEnvironment::NativeMxcsr,
     };
+    assert!(compile_with(NATIVE, flags(NATIVE), NATIVE.isa_settings()).is_ok());
+    assert!(compile_with(emulated, flags(emulated), &[]).is_ok());
+    assert!(compile_with(NATIVE, flags(emulated), &[]).is_err());
+    assert!(compile_with(foreign, flags(foreign), &[]).is_err());
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn the_isa_must_match_the_alternate_behaviors() {
+    use host::{ALTERNATE, BASELINE};
+    let compile = compile_with;
     let emulated = FpEnvironment::Emulated;
     let flags = |environment| Opt::Speed.flags_for(environment);
-    assert!(compile(BASELINE, flags(BASELINE), BASELINE.isa_settings()).is_ok());
-    assert!(compile(BASELINE, flags(emulated), &[]).is_err());
     assert!(compile(BASELINE, flags(BASELINE), ALTERNATE.isa_settings()).is_err());
     assert!(compile(ALTERNATE, flags(BASELINE), &[]).is_err());
     assert!(compile(emulated, flags(emulated), ALTERNATE.isa_settings()).is_err());
@@ -465,7 +553,7 @@ fn pinned_link() -> BlockLinkConfig {
 #[test]
 fn only_the_entry_thunk_switches_environments() {
     let config = LifterConfig {
-        fp_environment: BASELINE,
+        fp_environment: NATIVE,
         block_link: Some(pinned_link()),
         ..LifterConfig::default()
     };
@@ -478,6 +566,10 @@ fn only_the_entry_thunk_switches_environments() {
 }
 
 #[test]
+#[cfg_attr(
+    target_arch = "x86_64",
+    ignore = "a tail call needs frame pointers there, which the testkit does not ask for"
+)]
 fn a_link_carries_the_environment_to_the_next_region() {
     for environment in environments() {
         let region = |bytes: &[u8], at| {
@@ -526,10 +618,239 @@ fn a_link_carries_the_environment_to_the_next_region() {
 fn the_register_mapping_is_available_to_the_host() {
     let guest = MXCSR_RESET | UP | FTZ;
     let raised = 1 << fpsr::IOC | 1 << fpsr::UFC | 1 << fpsr::IDC;
+    let modes = 1 << fpcr::RP | 1 << fpcr::FZ;
     let baseline = RegisterContext::fp_environment(false);
-    assert_eq!(baseline.host_control(guest), GUEST_MODES);
+    assert_eq!(baseline.host_control(guest), modes);
     assert_eq!(baseline.guest_flags(raised), IE | UE | PE);
     let alternate = RegisterContext::fp_environment(true);
-    assert_eq!(alternate.host_control(guest), GUEST_MODES | fpcr::ALTERNATE);
+    assert_eq!(alternate.host_control(guest), modes | fpcr::ALTERNATE);
     assert_eq!(alternate.guest_flags(raised), IE | UE | DE);
+
+    let x86_64 = X86_64::fp_environment(FpEnvironment::NativeMxcsr).unwrap();
+    assert_eq!(x86_64.host_control(guest | IE), guest.into());
+    // A host must not trap on what the guest unmasks.
+    assert_eq!(x86_64.host_control(UP), (MXCSR_RESET | UP).into());
+    assert_eq!(x86_64.guest_flags((guest | IE | DE).into()), IE | DE);
+}
+
+/// An AArch64 guest's NaN rules are not x86's.
+#[test]
+fn an_aarch64_guest_refuses_an_x86_environment() {
+    use microlift::arch::aarch64::Aarch64;
+    assert!(Aarch64::fp_environment(FpEnvironment::NativeMxcsr).is_none());
+    assert!(Aarch64::fp_environment(FpEnvironment::Native { afp: true }).is_none());
+    assert!(Aarch64::fp_environment(FpEnvironment::Native { afp: false }).is_some());
+}
+
+/// Lifted code against the processor running the same instruction.
+#[cfg(target_arch = "x86_64")]
+mod against_the_processor {
+    use super::*;
+
+    const OPERANDS: [[u32; 4]; 7] = [
+        [0x3F80_0000, 0x4040_0000, 0xBFC0_0000, 0x0000_0000],
+        [0x0000_0001, 0x8000_0001, 0x007F_FFFF, 0x0080_0000],
+        [0x7F80_0000, 0xFF80_0000, 0x7F7F_FFFF, 0xFF7F_FFFF],
+        [QUIET_NAN, SIGNALING_NAN, 0xFFC0_0005, 0xFF80_0007],
+        [0x4F00_0000, 0xCF00_0000, 0x4EFF_FFFF, 0x5F00_0000],
+        [0x8000_0000, 0x3F00_0000, 0x4020_0000, 0x3400_0000],
+        [0x2000_0001, 0x1FFF_FFFF, 0x0100_0000, 0x7E80_0001],
+    ];
+
+    #[derive(Debug, PartialEq)]
+    struct State {
+        xmm0: [u64; 2],
+        rax: u64,
+        mxcsr: u32,
+    }
+
+    struct Case {
+        name: &'static str,
+        bytes: &'static [u8],
+        run: fn([u64; 2], [u64; 2], u64, u32) -> State,
+    }
+
+    macro_rules! cases {
+        ($($text:literal => $bytes:expr,)*) => {
+            &[$(Case {
+                name: $text,
+                bytes: &$bytes,
+                run: |a, b, rax, control| {
+                    let mut xmm0 = a;
+                    let mut result = rax;
+                    let mut saved = 0u32;
+                    let mut mxcsr = control;
+                    // SAFETY: the instruction touches only these registers and `MXCSR`, which is
+                    // put back.
+                    unsafe {
+                        asm!(
+                            "movups xmm0, [{a}]",
+                            "movups xmm1, [{b}]",
+                            "stmxcsr [{saved}]",
+                            "ldmxcsr [{mxcsr}]",
+                            $text,
+                            "stmxcsr [{mxcsr}]",
+                            "ldmxcsr [{saved}]",
+                            "movups [{a}], xmm0",
+                            a = in(reg) &raw mut xmm0,
+                            b = in(reg) &raw const b,
+                            saved = in(reg) &raw mut saved,
+                            mxcsr = in(reg) &raw mut mxcsr,
+                            inout("rax") result,
+                            out("xmm0") _,
+                            out("xmm1") _,
+                        );
+                    }
+                    State { xmm0, rax: result, mxcsr }
+                },
+            }),*]
+        };
+    }
+
+    const CASES: &[Case] = cases! {
+        "addss xmm0, xmm1" => [0xF3, 0x0F, 0x58, 0xC1],
+        "addsd xmm0, xmm1" => [0xF2, 0x0F, 0x58, 0xC1],
+        "addps xmm0, xmm1" => [0x0F, 0x58, 0xC1],
+        "addpd xmm0, xmm1" => [0x66, 0x0F, 0x58, 0xC1],
+        "subss xmm0, xmm1" => [0xF3, 0x0F, 0x5C, 0xC1],
+        "subps xmm0, xmm1" => [0x0F, 0x5C, 0xC1],
+        "mulss xmm0, xmm1" => [0xF3, 0x0F, 0x59, 0xC1],
+        "mulsd xmm0, xmm1" => [0xF2, 0x0F, 0x59, 0xC1],
+        "mulps xmm0, xmm1" => [0x0F, 0x59, 0xC1],
+        "divss xmm0, xmm1" => [0xF3, 0x0F, 0x5E, 0xC1],
+        "divsd xmm0, xmm1" => [0xF2, 0x0F, 0x5E, 0xC1],
+        "divps xmm0, xmm1" => [0x0F, 0x5E, 0xC1],
+        "sqrtss xmm0, xmm1" => [0xF3, 0x0F, 0x51, 0xC1],
+        "sqrtsd xmm0, xmm1" => [0xF2, 0x0F, 0x51, 0xC1],
+        "sqrtps xmm0, xmm1" => [0x0F, 0x51, 0xC1],
+        "minss xmm0, xmm1" => [0xF3, 0x0F, 0x5D, 0xC1],
+        "minsd xmm0, xmm1" => [0xF2, 0x0F, 0x5D, 0xC1],
+        "minps xmm0, xmm1" => [0x0F, 0x5D, 0xC1],
+        "maxss xmm0, xmm1" => [0xF3, 0x0F, 0x5F, 0xC1],
+        "maxps xmm0, xmm1" => [0x0F, 0x5F, 0xC1],
+        "cvtss2sd xmm0, xmm1" => [0xF3, 0x0F, 0x5A, 0xC1],
+        "cvtsd2ss xmm0, xmm1" => [0xF2, 0x0F, 0x5A, 0xC1],
+        "cvtps2pd xmm0, xmm1" => [0x0F, 0x5A, 0xC1],
+        "cvtpd2ps xmm0, xmm1" => [0x66, 0x0F, 0x5A, 0xC1],
+        "cvtdq2ps xmm0, xmm1" => [0x0F, 0x5B, 0xC1],
+        "cvtps2dq xmm0, xmm1" => [0x66, 0x0F, 0x5B, 0xC1],
+        "cvttps2dq xmm0, xmm1" => [0xF3, 0x0F, 0x5B, 0xC1],
+        "cvtpd2dq xmm0, xmm1" => [0xF2, 0x0F, 0xE6, 0xC1],
+        "cvttpd2dq xmm0, xmm1" => [0x66, 0x0F, 0xE6, 0xC1],
+        "cvtss2si eax, xmm1" => [0xF3, 0x0F, 0x2D, 0xC1],
+        "cvttss2si eax, xmm1" => [0xF3, 0x0F, 0x2C, 0xC1],
+        "cvtsd2si rax, xmm1" => [0xF2, 0x48, 0x0F, 0x2D, 0xC1],
+        "cvtsi2ss xmm0, eax" => [0xF3, 0x0F, 0x2A, 0xC0],
+        "roundss xmm0, xmm1, 0" => [0x66, 0x0F, 0x3A, 0x0A, 0xC1, 0x00],
+        "roundss xmm0, xmm1, 9" => [0x66, 0x0F, 0x3A, 0x0A, 0xC1, 0x09],
+        "roundps xmm0, xmm1, 2" => [0x66, 0x0F, 0x3A, 0x08, 0xC1, 0x02],
+        "roundps xmm0, xmm1, 4" => [0x66, 0x0F, 0x3A, 0x08, 0xC1, 0x04],
+        "roundsd xmm0, xmm1, 12" => [0x66, 0x0F, 0x3A, 0x0B, 0xC1, 0x0C],
+        "cmpps xmm0, xmm1, 0" => [0x0F, 0xC2, 0xC1, 0x00],
+        "cmpps xmm0, xmm1, 1" => [0x0F, 0xC2, 0xC1, 0x01],
+        "cmpss xmm0, xmm1, 2" => [0xF3, 0x0F, 0xC2, 0xC1, 0x02],
+        "cmpps xmm0, xmm1, 3" => [0x0F, 0xC2, 0xC1, 0x03],
+        "cmpss xmm0, xmm1, 4" => [0xF3, 0x0F, 0xC2, 0xC1, 0x04],
+        "cmpps xmm0, xmm1, 5" => [0x0F, 0xC2, 0xC1, 0x05],
+        "cmppd xmm0, xmm1, 6" => [0x66, 0x0F, 0xC2, 0xC1, 0x06],
+        "ucomiss xmm0, xmm1; seta al" => [0x0F, 0x2E, 0xC1, 0x0F, 0x97, 0xC0],
+        "comisd xmm0, xmm1; setb al" => [0x66, 0x0F, 0x2F, 0xC1, 0x0F, 0x92, 0xC0],
+        "addsubps xmm0, xmm1" => [0xF2, 0x0F, 0xD0, 0xC1],
+        "haddps xmm0, xmm1" => [0xF2, 0x0F, 0x7C, 0xC1],
+    };
+
+    fn vector(lanes: [u32; 4]) -> [u64; 2] {
+        let pair = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
+        [pair(lanes[0], lanes[1]), pair(lanes[2], lanes[3])]
+    }
+
+    fn rotated(lanes: [u32; 4], by: usize) -> [u64; 2] {
+        let mut lanes = lanes;
+        lanes.rotate_left(by);
+        vector(lanes)
+    }
+
+    /// The SDM ranks a NaN before a denormal, so `CMPUNORD` of the two raises no `DE`; Rosetta 2
+    /// raises it.
+    fn orders_a_denormal_and_a_nan(a: [u64; 2], b: [u64; 2]) -> bool {
+        let singles = |v: [u64; 2]| v.map(|half| [half as u32, (half >> 32) as u32]);
+        let pairs = singles(a)
+            .into_iter()
+            .flatten()
+            .zip(singles(b).into_iter().flatten());
+        pairs.into_iter().any(|(a, b)| {
+            let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+            a.is_subnormal() && b.is_nan() || a.is_nan() && b.is_subnormal()
+        })
+    }
+
+    fn check(vector_xmm: bool) {
+        let controls: Vec<u32> = [0, DOWN, UP, DOWN | UP]
+            .into_iter()
+            .flat_map(|rounding| {
+                [0, FTZ, DAZ, FTZ | DAZ].map(|flush| MXCSR_RESET | rounding | flush)
+            })
+            .collect();
+        let doubles = [
+            [1f64, 3.0],
+            [f64::NAN, -0.0],
+            [2_147_483_648.5, -2_147_483_648.5],
+            [f64::MIN_POSITIVE / 2.0, f64::MAX],
+            [2.5, f64::NEG_INFINITY],
+        ]
+        .map(|lanes| lanes.map(f64::to_bits));
+        let singles = OPERANDS
+            .into_iter()
+            .flat_map(|lanes| (0..4).map(move |by| rotated(lanes, by)));
+        let operands: Vec<[u64; 2]> = singles.chain(doubles).collect();
+
+        for &Case { name, bytes, run } in CASES {
+            let program = [bytes, &[0xC3]].concat();
+            let mut lifted = LiftTest::new(&program)
+                .opt(Opt::Speed)
+                .vector_xmm(vector_xmm)
+                .fp_environment(NATIVE)
+                .no_unicorn()
+                .compile()
+                .unwrap();
+            let start = lifted.ctx;
+            for (i, &a) in operands.iter().enumerate() {
+                for (j, &b) in operands.iter().enumerate() {
+                    let control = controls[(i + j) % controls.len()];
+                    let rax = a[0] ^ b[1];
+                    lifted.ctx = start;
+                    lifted.ctx.rax = rax;
+                    lifted.ctx.xmm[0] = a;
+                    lifted.ctx.xmm[1] = b;
+                    lifted.ctx.mxcsr = control;
+                    // SAFETY: the word is in the stack the harness owns.
+                    unsafe { (lifted.ctx.rsp as *mut u64).write(EXIT_TRAMPOLINE) };
+                    assert_eq!(lifted.enter(), ExitReason::Return);
+                    let actual = State {
+                        xmm0: lifted.ctx.xmm[0],
+                        rax: lifted.ctx.rax,
+                        mxcsr: lifted.ctx.mxcsr,
+                    };
+                    let mut expected = run(a, b, rax, control);
+                    if name.ends_with(", 3") && orders_a_denormal_and_a_nan(a, b) {
+                        expected.mxcsr = expected.mxcsr & !DE | actual.mxcsr & DE;
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "{name} {a:x?} {b:x?} mxcsr {control:#x}, vectors {vector_xmm}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_register_lowerings_agree() {
+        check(true);
+    }
+
+    #[test]
+    fn lane_by_lane_lowerings_agree() {
+        check(false);
+    }
 }

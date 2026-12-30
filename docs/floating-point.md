@@ -1,6 +1,6 @@
 # Floating-point environment
 
-For an [AArch64 guest](aarch64.md#register-and-fp-options), use native mode with `afp: false` on an AArch64 host. The guest has separate FPCR and FPSR fields. The MXCSR mappings below apply to x86-64 guests.
+For an [AArch64 guest](aarch64.md#register-and-fp-options), use native mode with `afp: false` on an AArch64 host. The guest has separate FPCR and FPSR fields. Lifting it for any other native mode is refused, because x86's NaN rules are not its own. The MXCSR mappings below apply to x86-64 guests.
 
 `LifterConfig::fp_environment` decides who provides `MXCSR`'s rounding mode, flush modes and exception flags for SSE.
 
@@ -9,6 +9,7 @@ For an [AArch64 guest](aarch64.md#register-and-fp-options), use native mode with
 | `Emulated` (default) | Runs in whatever environment the host has. | `RC` applies to conversions and `ROUND*` only; `FTZ`, `DAZ` and the flags do nothing. |
 | `Native { afp: false }` | Runs with the guest's modes in `FPCR`. Any AArch64 host. | Honored, with the gaps below. |
 | `Native { afp: true }` | Also sets `FPCR.AH` and `FPCR.NEP` (FEAT_AFP), which give the host x86's NaNs, `MINSD`/`MAXSD`, denormal handling and scalar merges. | Honored. |
+| `NativeMxcsr` | Runs with the guest's modes in the host's own `MXCSR`. Any x86-64 host with SSE4.1. | Honored. |
 
 Exceptions are recorded, never trapped, even when unmasked. x87 has its own control and status words and is unaffected.
 
@@ -29,6 +30,8 @@ Configure only the ISA that compiles guest regions. Host code Microlift compiles
 
 ## Where the environment is switched
 
+`FPCR` and `FPSR` below stand for the control bits and the flag bits of `MXCSR` on an x86-64 host.
+
 * Entry and exit of guest code. The host's `FPCR` and `FPSR` are restored exactly.
 * Around an inline host call. A fast import, or a bridge whose effects leave out `RegMask::fp_environment`, switches only the modes; an exception it raises becomes the guest's. Other bridges and callbacks also see and may change `mxcsr`.
 * `LDMXCSR`. `FXRSTOR` is not lifted; the interpreter callback that runs it may change `mxcsr` like any other.
@@ -40,7 +43,7 @@ A link between regions switches nothing. A register is never written with the va
 A handler that interrupts guest code inherits the guest's modes, because the kernel need not reset `FPCR` (macOS does not). A host that takes signals during guest code must, in the handler:
 
 1. Load `FPCR` from the context's `host_fp_control` before running host code.
-2. Merge the interrupted `FPSR` into the guest's flags with `RegisterContext::fp_environment(afp).guest_flags(fpsr)` if it is going to show the guest's `mxcsr` to anyone.
+2. Merge the interrupted `FPSR` into the guest's flags with `X86_64::fp_environment(environment)` and its `guest_flags(fpsr)` if it is going to show the guest's `mxcsr` to anyone.
 
 Returning from the handler restores the interrupted registers.
 
@@ -72,11 +75,13 @@ Changing `FPCR` costs about 8 ns. FEAT_AFP therefore pays off for guests that sp
 
 Compared with Rosetta 2 over 2.5 million cases of SSE arithmetic, comparison and conversion in every rounding and flush mode, FEAT_AFP gives the same values in all of them. The flags differ in one place: Rosetta raises `DE` for a scalar `CMPUNORD`/`CMPORD` of a denormal and a NaN, where the SDM ranks the NaN first.
 
-Without FEAT_AFP:
+`NativeMxcsr` runs the guest's own instructions, so values and flags are the processor's. `fp_environment_tests` compares the two on an x86-64 host. It has only been run under Rosetta 2.
+
+On AArch64 without FEAT_AFP:
 
 * `DE` is never raised.
 * `FTZ` and `DAZ` share one mode, so setting either acts as both.
 * `UE` is raised for a result that rounds up to the smallest normal number.
 * Of a quiet and a signaling NaN, the signaling one is propagated.
 
-Without `Spec::FpToInt` (FEAT_FRINTTS), converting an out-of-range double that is not integral also raises `PE`. The exception of a `CMPPS`-family compare is lost when nothing reads its mask.
+On AArch64 without `Spec::FpToInt` (FEAT_FRINTTS), converting an out-of-range double that is not integral also raises `PE`. The exception of a `CMPPS`-family compare is lost when nothing reads its mask.

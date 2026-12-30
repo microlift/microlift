@@ -100,7 +100,7 @@ Optimizations are held to the same standard. A target specialization may not cha
 
 ## Known limitations
 
-* MXCSR is mostly not honored by default. Its rounding mode applies to float/integer conversions and `ROUND*` with imm bit 2, but not to arithmetic or `CVTSD2SS`/`CVTPD2PS`; FZ/DAZ and sticky flags are stored faithfully but do not affect lifted arithmetic. On AArch64, `LifterConfig::fp_environment` runs guest code with MXCSR in the host's FPCR and FPSR instead; see [docs/floating-point.md](docs/floating-point.md). Unmasked exceptions never trap.
+* MXCSR is mostly not honored by default. Its rounding mode applies to float/integer conversions and `ROUND*` with imm bit 2, but not to arithmetic or `CVTSD2SS`/`CVTPD2PS`; FZ/DAZ and sticky flags are stored faithfully but do not affect lifted arithmetic. On AArch64 and x86-64, `LifterConfig::fp_environment` runs guest code with MXCSR in the host's own control and status registers instead; see [docs/floating-point.md](docs/floating-point.md). Unmasked exceptions never trap.
 * x87 is software. Cranelift has no 80-bit float, so the FPU is pure IR, apfloat-verified. Transcendentals (`FSIN`/`FCOS`/`FPTAN`, `FYL2X`, `F2XM1`) are outlined kernels faithful to about 1 ulp, not bit-exact. `FPATAN` and `FYL2XP1` are unimplemented.
 * NaN emulation overhead. Hosts whose NaN rules differ from x86 (such as AArch64) pay extra comparisons in vectorized floating point, unless FEAT_AFP is in use.
 * AES-NI is not constant time. Do not rely on guest AES-NI for timing-attack resistance.

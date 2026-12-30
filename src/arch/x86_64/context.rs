@@ -72,6 +72,7 @@ const MXCSR_ALTERNATE: GuestFpEnvironment = GuestFpEnvironment {
         (fpsr::IXC, mxcsr::PE),
     ]),
     always: fpcr::ALTERNATE,
+    alternate: fpcr::ALTERNATE,
     ..MXCSR_BASELINE
 };
 
@@ -101,6 +102,28 @@ const MXCSR_BASELINE: GuestFpEnvironment = GuestFpEnvironment {
         (fpsr::IXC, mxcsr::PE),
     ]),
     always: 0,
+    alternate: 0,
+};
+
+/// `MXCSR` on an x86-64 host's own: exact, but that every exception is masked.
+pub const MXCSR_ON_X86_64: GuestFpEnvironment = GuestFpEnvironment {
+    control: BitMap(&[
+        (mxcsr::DAZ, mxcsr::DAZ),
+        (mxcsr::RC_DOWN, mxcsr::RC_DOWN),
+        (mxcsr::RC_UP, mxcsr::RC_UP),
+        (mxcsr::FTZ, mxcsr::FTZ),
+    ]),
+    status: BitMap(&[
+        (mxcsr::IE, mxcsr::IE),
+        (mxcsr::DE, mxcsr::DE),
+        (mxcsr::ZE, mxcsr::ZE),
+        (mxcsr::OE, mxcsr::OE),
+        (mxcsr::UE, mxcsr::UE),
+        (mxcsr::PE, mxcsr::PE),
+    ]),
+    // The masks are all `MXCSR` holds at reset.
+    always: MXCSR_RESET as u64,
+    ..MXCSR_BASELINE
 };
 
 /// Host routines lifted code calls inline; contract: [`crate::core::callback`].
@@ -186,8 +209,8 @@ pub struct RegisterContext {
     /// The full 2-bit tag word of `FNSTENV`/`FLDENV` is derived from it.
     pub fpu_tag: u16,
 
-    /// Honoured in full under [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native), which keeps the
-    /// exception flags in the host's `FPSR` until guest code exits. Unmasked exceptions never trap.
+    /// Honoured in full under a native [`FpEnvironment`](crate::core::fpenv::FpEnvironment), which keeps the
+    /// exception flags in the host's status register until guest code exits. Unmasked exceptions never trap.
     ///
     /// Otherwise only `RC` is a control input: it rounds float-to-integer, integer-to-float and `ROUND*` imm-bit-2
     /// conversions. FIXME (ACCURACY): arithmetic and `CVTSD2SS`/`CVTPD2PS` always round to nearest; `FZ`, `DAZ`
@@ -223,8 +246,8 @@ pub struct RegisterContext {
     /// [`SideStackOffsets`](crate::core::sidestack::SideStackOffsets).
     pub matched_returns: u64,
     pub missed_returns: u64,
-    /// The host's `FPCR` while guest code runs under
-    /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native). Maintained by lifted code.
+    /// The host's floating-point control register while guest code runs under a native
+    /// [`FpEnvironment`](crate::core::fpenv::FpEnvironment). Maintained by lifted code.
     pub host_fp_control: u64,
 }
 
@@ -311,7 +334,8 @@ impl RegisterContext {
         Self::default()
     }
 
-    /// How [`Self::mxcsr`] maps onto the host's registers under a native environment.
+    /// How [`Self::mxcsr`] maps onto an AArch64 host's registers under a native environment; for
+    /// an x86-64 host, [`MXCSR_ON_X86_64`].
     pub const fn fp_environment(afp: bool) -> GuestFpEnvironment {
         if afp { MXCSR_ALTERNATE } else { MXCSR_BASELINE }
     }

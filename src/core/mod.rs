@@ -110,9 +110,9 @@ pub trait GuestArch: Sized {
         None
     }
 
-    /// How [`FpEnvironment::Native`] maps onto this guest's registers, with FEAT_AFP or
-    /// without, or `None`, which refuses to lift for one.
-    fn fp_environment(_afp: bool) -> Option<GuestFpEnvironment> {
+    /// How a native `environment` maps onto this guest's registers, or `None`, which refuses to
+    /// lift for it.
+    fn fp_environment(_environment: FpEnvironment) -> Option<GuestFpEnvironment> {
         None
     }
 

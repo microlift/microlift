@@ -1,9 +1,10 @@
 //! The guest's floating-point environment, run on the host's own.
 //!
-//! Under [`FpEnvironment::Native`] the guest's rounding mode, flush modes and sticky
-//! exception flags live in AArch64's `FPCR` and `FPSR` while guest code runs, so guest
-//! arithmetic needs no fix-up for them. They are switched only where guest code starts or
-//! stops running:
+//! Under a native [`FpEnvironment`] the guest's rounding mode, flush modes and sticky
+//! exception flags live in the host's registers while guest code runs, so guest arithmetic
+//! needs no fix-up for them. Those are AArch64's `FPCR` and `FPSR`, or the control and the
+//! flag bits of x86-64's `MXCSR`, called `FPCR` and `FPSR` here too. They are switched only
+//! where guest code starts or stops running:
 //!
 //! ```text
 //!   entry:         host = FPCR;  FPCR = guest control;  status = FPSR;  FPSR = 0
@@ -27,6 +28,7 @@
 
 use cranelift::prelude::*;
 use cranelift_codegen::isa::TargetIsa;
+use target_lexicon::Architecture;
 
 use super::optimize::{Optimization, Optimizations};
 use super::{GuestArch, LiftEngine, LifterConfig};
@@ -38,8 +40,7 @@ pub enum FpEnvironment {
     /// conversions follow the guest's rounding mode, and no exception flag is recorded.
     #[default]
     Emulated,
-    /// The host's control and status registers. AArch64 only, and the ISA must be
-    /// [configured](Self::configure) for it.
+    /// AArch64's `FPCR` and `FPSR`. The ISA must be [configured](Self::configure) for it.
     Native {
         /// Run with FEAT_AFP's alternate behaviors (`FPCR.AH` and `FPCR.NEP`), under which the
         /// host's NaNs, minimum and maximum, denormal handling and scalar merges are x86's.
@@ -48,19 +49,24 @@ pub enum FpEnvironment {
         /// [`Optimization::UnsafeSkipAfpReset`].
         afp: bool,
     },
+    /// An x86-64 host's `MXCSR`. The ISA must be [configured](Self::configure) for it.
+    NativeMxcsr,
 }
 
 impl FpEnvironment {
-    /// The most `isa`'s processor supports.
+    /// The most `isa`'s processor supports. Not every guest can run in every environment; see
+    /// [`GuestArch::fp_environment`].
     pub fn for_isa(isa: &dyn TargetIsa) -> Self {
         if !isa.has_fp_environment_lowering() {
             return Self::Emulated;
         }
-        let afp = isa
-            .isa_flags()
-            .iter()
-            .any(|flag| flag.name == HAS_AFP && flag.as_bool() == Some(true));
-        Self::Native { afp }
+        match isa.triple().architecture {
+            Architecture::Aarch64(_) => Self::Native {
+                afp: isa_flag(isa, HAS_AFP),
+            },
+            Architecture::X86_64 | Architecture::X86_64h => Self::NativeMxcsr,
+            _ => Self::Emulated,
+        }
     }
 
     /// [`Self::for_isa`] of the processor this runs on.
@@ -83,8 +89,9 @@ impl FpEnvironment {
     /// The ISA settings code lifted for this environment must be compiled with.
     pub fn isa_settings(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Native { afp: true } => &[(HAS_AFP, "true"), ("use_afp", "true")],
-            _ => &[],
+            Self::Native { afp: true } => &[(HAS_AFP, "true"), (USE_AFP, "true")],
+            Self::NativeMxcsr => &[("has_sse41", "true")],
+            Self::Emulated | Self::Native { afp: false } => &[],
         }
     }
 
@@ -96,12 +103,23 @@ impl FpEnvironment {
         self == Self::Native { afp: true }
     }
 
+    /// Whether host arithmetic has x86's NaNs, minimum and maximum, and denormal handling.
+    pub fn has_x86_arithmetic(self) -> bool {
+        self.uses_afp() || self == Self::NativeMxcsr
+    }
+
     /// Refuses an ISA that would compile code lifted for this environment to something else.
     pub(crate) fn check_isa(self, isa: &dyn TargetIsa) -> crate::Result<()> {
         let refuse = |why: &str| Err(crate::MicroliftError::CraneliftError(why.into()));
         if self.is_native() {
-            if !isa.has_fp_environment_lowering() {
-                return refuse("a native floating-point environment needs an AArch64 host");
+            let supported = Self::for_isa(isa);
+            if !supported.is_native()
+                || (self == Self::NativeMxcsr) != (supported == Self::NativeMxcsr)
+            {
+                return refuse(
+                    "the ISA does not have the lift's native floating-point environment; \
+                     see FpEnvironment::for_isa",
+                );
             }
             if !isa.flags().preserve_fp_environment() {
                 return refuse(
@@ -110,7 +128,7 @@ impl FpEnvironment {
                 );
             }
         }
-        if self.uses_afp() != isa.has_x86_fmin_fmax_lowering() {
+        if self.uses_afp() != isa_flag(isa, USE_AFP) {
             return refuse(
                 "the ISA's use_afp does not match the lift's floating-point environment; \
                  see FpEnvironment::isa_settings",
@@ -122,6 +140,14 @@ impl FpEnvironment {
 
 /// The ISA setting a processor with FEAT_AFP has.
 const HAS_AFP: &str = "has_afp";
+/// The ISA setting for code that runs with FEAT_AFP's alternate behaviors.
+const USE_AFP: &str = "use_afp";
+
+fn isa_flag(isa: &dyn TargetIsa, name: &str) -> bool {
+    isa.isa_flags()
+        .iter()
+        .any(|flag| flag.name == name && flag.as_bool() == Some(true))
+}
 
 /// AArch64's `FPCR`.
 pub mod fpcr {
@@ -215,6 +241,8 @@ pub struct GuestFpEnvironment {
     pub status: BitMap,
     /// The `FPCR` bits every guest control value has.
     pub always: u64,
+    /// Those of `always` that [`Optimization::UnsafeSkipAfpReset`] leaves on for host code.
+    pub alternate: u64,
 }
 
 impl GuestFpEnvironment {
@@ -233,17 +261,15 @@ impl GuestFpEnvironment {
 pub(super) fn active<A: GuestArch>(
     config: &LifterConfig,
 ) -> crate::Result<Option<GuestFpEnvironment>> {
-    let FpEnvironment::Native { afp } = config.fp_environment else {
-        return Ok(None);
-    };
-    if config.analysis_mode {
+    if !config.fp_environment.is_native() || config.analysis_mode {
         return Ok(None);
     }
-    match A::fp_environment(afp) {
+    match A::fp_environment(config.fp_environment) {
         Some(environment) => Ok(Some(environment)),
-        None => Err(crate::MicroliftError::CraneliftError(
-            "this guest has no native floating-point environment".into(),
-        )),
+        None => Err(crate::MicroliftError::CraneliftError(format!(
+            "this guest cannot run in {:?}",
+            config.fp_environment
+        ))),
     }
 }
 
@@ -324,7 +350,7 @@ impl FpSwitch {
     /// runs with exactly those.
     fn set_host_modes(&self, b: &mut FunctionBuilder, ctx_ptr: Value) -> Option<Value> {
         // Without FEAT_AFP the guest has no bits of its own there to reset or to keep.
-        let alternate = self.environment.always as i64;
+        let alternate = self.environment.alternate as i64;
         let control = match (self.reset_modes, self.reset_alternate) {
             (true, true) => self.load_host_control(b, ctx_ptr),
             (true, false) => {

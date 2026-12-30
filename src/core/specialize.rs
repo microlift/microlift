@@ -76,6 +76,7 @@ pub enum Spec {
     /// already x86's. Needs [`IsaFeatures::round_to_int`], and only applies under
     /// [`FpEnvironment::Native`](crate::core::fpenv::FpEnvironment::Native), where the
     /// host rounds as the guest asked.
+    /// [`NativeMxcsr`](crate::core::fpenv::FpEnvironment::NativeMxcsr) uses them regardless.
     FpToInt,
     /// AArch64 guest: Advanced SIMD as whole-register opcodes and shuffles, chosen so that an
     /// AArch64 host gets the guest's instruction or a short sequence back, instead of lane by lane.
