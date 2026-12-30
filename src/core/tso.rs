@@ -12,10 +12,14 @@
 //! host's own tables are this thread's alone. A block starts with whatever its
 //! predecessors leave pending, so a fence is not repeated across a branch. The entry
 //! and every call are treated as having both kinds pending, since what ran before them
-//! is not visible here.
+//! is not visible here, unless the caller promises more ([`Entered`]).
+//!
+//! An access may carry its own order instead: `load_ordered` comes before everything after
+//! it, and `store_ordered` after everything before it. Only the ordinary accesses around
+//! them need fences.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::entity::SecondaryMap;
+use cranelift_codegen::entity::{EntitySet, SecondaryMap};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{AliasRegion, Block, Function, Inst, InstBuilder, Opcode};
 
@@ -23,18 +27,41 @@ use cranelift_codegen::ir::{AliasRegion, Block, Function, Inst, InstBuilder, Opc
 struct Pending {
     load: bool,
     store: bool,
+    /// Stores one guest instruction makes in no particular order.
+    string: bool,
 }
 
 impl Pending {
     const UNKNOWN: Self = Self {
         load: true,
         store: true,
+        string: true,
     };
 
     fn join(self, other: Self) -> Self {
         Self {
             load: self.load || other.load,
             store: self.store || other.store,
+            string: self.string || other.string,
+        }
+    }
+}
+
+/// How a function whose accesses are ordered is entered and left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entered {
+    /// From anywhere, with any access before it still pending.
+    Anywhere,
+    /// Only from code that leaves no load pending: another function ordered this way, or a
+    /// host that fences first. The function leaves none in turn.
+    WithLoadsOrdered,
+}
+
+impl Entered {
+    fn pending(self) -> Pending {
+        Pending {
+            load: self == Self::Anywhere,
+            ..Pending::UNKNOWN
         }
     }
 }
@@ -44,12 +71,27 @@ enum Effect {
     Unrelated,
     Ordered,
     Unknown,
-    Access { load: bool, store: bool },
+    Exit,
+    Load,
+    Store,
+    OrderedLoad,
+    OrderedStore,
+    StringStore,
 }
 
-fn effect(func: &Function, inst: Inst, guest: AliasRegion) -> Effect {
+/// What the instructions of a function are to be ordered by.
+struct Rules<'a> {
+    guest: AliasRegion,
+    entered: Entered,
+    string_stores: &'a EntitySet<Inst>,
+}
+
+fn effect(func: &Function, inst: Inst, rules: &Rules) -> Effect {
     let data = &func.dfg.insts[inst];
     let opcode = data.opcode();
+    if opcode.is_return() {
+        return Effect::Exit;
+    }
     if opcode.is_call() {
         return Effect::Unknown;
     }
@@ -57,47 +99,47 @@ fn effect(func: &Function, inst: Inst, guest: AliasRegion) -> Effect {
         return Effect::Ordered;
     }
     let (load, store) = (opcode.can_load(), opcode.can_store());
-    if !(load || store) || data.alias_region(&func.dfg) != Some(guest) {
+    if !(load || store) || data.alias_region(&func.dfg) != Some(rules.guest) {
         return Effect::Unrelated;
     }
-    // Atomics are already sequentially consistent on every host Cranelift has.
-    if load && store {
-        return Effect::Ordered;
+    match opcode {
+        Opcode::LoadOrdered => Effect::OrderedLoad,
+        Opcode::StoreOrdered => Effect::OrderedStore,
+        _ if rules.string_stores.contains(inst) => Effect::StringStore,
+        // Atomics are already sequentially consistent on every host Cranelift has.
+        _ if load && store => Effect::Ordered,
+        _ if store => Effect::Store,
+        _ => Effect::Load,
     }
-    Effect::Access { load, store }
 }
 
 /// Advance `pending` past one instruction, saying whether a fence must go before it.
-fn step(pending: &mut Pending, effect: Effect) -> bool {
-    match effect {
-        Effect::Unrelated => false,
-        Effect::Ordered => {
-            *pending = Pending::default();
-            false
-        }
-        Effect::Unknown => {
-            *pending = Pending::UNKNOWN;
-            false
-        }
-        Effect::Access { load, store } => {
-            let needs = match store {
-                true => pending.load || pending.store,
-                false => pending.load,
-            };
-            if needs {
-                *pending = Pending::default();
-            }
-            pending.load |= load;
-            pending.store |= store;
-            needs
-        }
+fn step(pending: &mut Pending, effect: Effect, entered: Entered) -> bool {
+    let needs = match effect {
+        Effect::Unrelated | Effect::Ordered | Effect::Unknown | Effect::OrderedStore => false,
+        Effect::Exit => pending.load && entered == Entered::WithLoadsOrdered,
+        Effect::Load | Effect::OrderedLoad => pending.load,
+        Effect::Store => *pending != Pending::default(),
+        Effect::StringStore => pending.load || pending.store,
+    };
+    if needs {
+        *pending = Pending::default();
     }
+    match effect {
+        Effect::Unrelated | Effect::Exit | Effect::OrderedLoad => {}
+        Effect::Ordered => *pending = Pending::default(),
+        Effect::Unknown => *pending = Pending::UNKNOWN,
+        Effect::Load => pending.load = true,
+        Effect::Store | Effect::OrderedStore => pending.store = true,
+        Effect::StringStore => pending.string = true,
+    }
+    needs
 }
 
-fn exit_state(func: &Function, block: Block, entry: Pending, guest: AliasRegion) -> Pending {
+fn exit_state(func: &Function, block: Block, entry: Pending, rules: &Rules) -> Pending {
     let mut pending = entry;
     for inst in func.layout.block_insts(block) {
-        step(&mut pending, effect(func, inst, guest));
+        step(&mut pending, effect(func, inst, rules), rules.entered);
     }
     pending
 }
@@ -106,12 +148,14 @@ fn exit_state(func: &Function, block: Block, entry: Pending, guest: AliasRegion)
 fn entry_states(
     func: &Function,
     cfg: &ControlFlowGraph,
-    guest: AliasRegion,
+    rules: &Rules,
 ) -> SecondaryMap<Block, Pending> {
     let blocks: Vec<Block> = func.layout.blocks().collect();
     let mut entry = SecondaryMap::with_default(Pending::default());
     for &block in &blocks {
-        if Some(block) == func.layout.entry_block() || cfg.pred_iter(block).next().is_none() {
+        if Some(block) == func.layout.entry_block() {
+            entry[block] = rules.entered.pending();
+        } else if cfg.pred_iter(block).next().is_none() {
             entry[block] = Pending::UNKNOWN;
         }
     }
@@ -124,7 +168,7 @@ fn entry_states(
                 .pred_iter(block)
                 .fold(entry[block], |acc, pred| acc.join(exit[pred.block]));
             entry[block] = joined;
-            let out = exit_state(func, block, joined, guest);
+            let out = exit_state(func, block, joined, rules);
             if out != exit[block] {
                 exit[block] = out;
                 changed = true;
@@ -137,13 +181,31 @@ fn entry_states(
 /// Insert the fences TSO needs around every access to `guest` in `func`.
 pub fn insert_fences(func: &mut Function, guest: Option<AliasRegion>) {
     let Some(guest) = guest else { return };
+    order_accesses(func, guest, Entered::Anywhere, &EntitySet::new());
+}
+
+/// As [`insert_fences`], for a function some of whose accesses are ordered already.
+///
+/// `string_stores` need no order among themselves: each is one of the stores of a guest
+/// string instruction, and any other such instruction is a fence away.
+pub fn order_accesses(
+    func: &mut Function,
+    guest: AliasRegion,
+    entered: Entered,
+    string_stores: &EntitySet<Inst>,
+) {
+    let rules = Rules {
+        guest,
+        entered,
+        string_stores,
+    };
     let cfg = ControlFlowGraph::with_function(func);
-    let entry = entry_states(func, &cfg, guest);
+    let entry = entry_states(func, &cfg, &rules);
     let mut cursor = FuncCursor::new(func);
     while let Some(block) = cursor.next_block() {
         let mut pending = entry[block];
         while let Some(inst) = cursor.next_inst() {
-            if step(&mut pending, effect(cursor.func, inst, guest)) {
+            if step(&mut pending, effect(cursor.func, inst, &rules), entered) {
                 cursor.ins().fence();
             }
         }
