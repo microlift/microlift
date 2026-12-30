@@ -123,11 +123,11 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   use V0-V15 in order on AArch64 PIC code. Keep host call frames disabled in that mode.
 * An AArch64 host gets three more [specializations](optimization.md#target-specialization), so build
   the config with `Specialization::for_isa` or `::host`. `PackedSimd` lifts integer vector
-  instructions and permutations on whole registers. A 64-bit form runs at full width and clears
-  the upper half of its result. `HostNaN` leaves choosing and quieting NaNs to the host outside
-  `FpEnvironment::Native`, which never needs it. `LoadStorePair` moves two X registers in one
-  access. Saturating arithmetic, shifts by register, `CLZ`, `CLS`, `RBIT`, structure transfers and
-  floating-point vectors remain lane by lane.
+  instructions and permutations, structure transfers included, on whole registers. A 64-bit form
+  runs at full width and clears the upper half of its result. `HostNaN` leaves choosing and
+  quieting NaNs to the host outside `FpEnvironment::Native`, which never needs it. `LoadStorePair`
+  moves two X registers in one access. Saturating arithmetic, shifts by register, `CLZ`, `CLS`,
+  `RBIT` and floating-point vectors remain lane by lane.
 * Integer saturation sets FPSR.QC (bit 27) in both FP modes. Any saturated lane sets
   the bit, and it stays set until explicitly cleared. [Long doubling multiply-add](https://www.scs.stanford.edu/~zyedidia/arm64/sqdmlal_advsimd_vec.html)
   can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)

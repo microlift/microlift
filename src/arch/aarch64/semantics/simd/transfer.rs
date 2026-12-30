@@ -112,6 +112,25 @@ impl Lifter64<'_> {
                     }
                 }
             }
+            SIMDRegisterGroup(width, first, size, count) if self.packs_simd() => {
+                let regs: Vec<_> = (0..count).map(|i| (first + u16::from(i)) % 32).collect();
+                let (ty, bits) = (scalar(size), scalar(width).bits());
+                match op {
+                    LD1R | LD2R | LD3R | LD4R => {
+                        for (i, &reg) in regs.iter().enumerate() {
+                            let disp = i as i32 * ty.bytes() as i32;
+                            let val = self.builder.ins().load(ty, flags, addr, disp);
+                            let v = self.builder.ins().splat(packed::full(ty), val);
+                            self.put_sized(reg, v, bits);
+                        }
+                    }
+                    LD3 => self.load_triples([regs[0], regs[1], regs[2]], ty, bits, addr),
+                    ST3 => self.store_triples([regs[0], regs[1], regs[2]], ty, bits, addr),
+                    LD2 | LD4 => self.load_interleaved(&regs, ty, bits, addr),
+                    ST2 | ST4 => self.store_interleaved(&regs, ty, bits, addr),
+                    _ => return Err(unsupported(op)),
+                }
+            }
             SIMDRegisterGroup(width, first, size, count) => {
                 let ty = scalar(size);
                 let lanes = (scalar(width).bits() / ty.bits()) as u8;

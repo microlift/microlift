@@ -591,6 +591,137 @@ impl Lifter64<'_> {
         let y = self.widen(y, signed, upper);
         self.combine_long(op, dst, 0, x, y).map(Some)
     }
+
+    /// Consecutive memory in whole registers, the last of which may be a half.
+    fn load_parts(&mut self, bits: u32, addr: Value) -> Vec<Value> {
+        let flags = self.guest_flags;
+        (0..bits.div_ceil(REGISTER_BITS))
+            .map(|i| {
+                let offset = (i * types::I64X2.bytes()) as i32;
+                if bits - i * REGISTER_BITS >= REGISTER_BITS {
+                    self.builder.ins().load(types::I64X2, flags, addr, offset)
+                } else {
+                    let v = self.builder.ins().load(types::F64, flags, addr, offset);
+                    let v = self.builder.ins().scalar_to_vector(types::F64X2, v);
+                    self.v_cast(v, types::I64X2)
+                }
+            })
+            .collect()
+    }
+
+    /// The inverse of [`Self::load_parts`].
+    fn store_parts(&mut self, parts: &[Value], bits: u32, addr: Value) {
+        let flags = self.guest_flags;
+        for (i, &part) in (0u32..).zip(parts) {
+            let offset = (i * types::I64X2.bytes()) as i32;
+            if bits - i * REGISTER_BITS >= REGISTER_BITS {
+                let part = self.v_cast(part, types::I64X2);
+                self.builder.ins().store(flags, part, addr, offset);
+            } else {
+                let part = self.v_cast(part, types::F64X2);
+                let low = self.builder.ins().extractlane(part, 0);
+                self.builder.ins().store(flags, low, addr, offset);
+            }
+        }
+    }
+
+    // FIXME (ACCURACY): the structure transfers below access whole registers, so an element is
+    // only as atomic as the host makes a part of an access that is not aligned to its own size.
+
+    /// `LD2` and `LD4` of `bits`-wide registers.
+    pub(super) fn load_interleaved(&mut self, regs: &[u16], ty: Type, bits: u32, addr: Value) {
+        let mut parts = self.load_parts(bits * regs.len() as u32, addr);
+        // Separate by the lowest bit of the register number, then by the next.
+        let rounds = regs.len().ilog2();
+        for round in 1..=rounds {
+            // The last round of half registers has one source for every two results.
+            let sources = if bits == HALF_BITS && round == rounds {
+                1
+            } else {
+                2
+            };
+            let mut separated = [Vec::new(), Vec::new()];
+            for group in parts.chunks(sources) {
+                let (a, b) = (group[0], group[sources - 1]);
+                separated[0].push(self.unzip(a, b, ty, false));
+                separated[1].push(self.unzip(a, b, ty, true));
+            }
+            parts = separated.concat();
+        }
+        for (&reg, part) in regs.iter().zip(parts) {
+            self.put_sized(reg, part, bits);
+        }
+    }
+
+    /// `ST2` and `ST4` of `bits`-wide registers.
+    pub(super) fn store_interleaved(&mut self, regs: &[u16], ty: Type, bits: u32, addr: Value) {
+        let half = bits == HALF_BITS;
+        let sources: Vec<_> = regs
+            .iter()
+            .map(|&reg| self.packed(reg, types::I64X2))
+            .collect();
+        let zip = |this: &mut Self, a, b| {
+            let low = this.zip(a, b, ty, false);
+            if half {
+                vec![low]
+            } else {
+                vec![low, this.zip(a, b, ty, true)]
+            }
+        };
+        let parts = if let &[a, b, c, d] = &sources[..] {
+            let even = zip(self, a, c);
+            let odd = zip(self, b, d);
+            let mut parts = Vec::new();
+            for (a, b) in even.into_iter().zip(odd) {
+                parts.push(self.zip(a, b, ty, false));
+                parts.push(self.zip(a, b, ty, true));
+            }
+            parts
+        } else {
+            zip(self, sources[0], sources[1])
+        };
+        self.store_parts(&parts, bits * regs.len() as u32, addr);
+    }
+
+    /// `LD3` of `bits`-wide registers.
+    pub(super) fn load_triples(&mut self, regs: [u16; 3], ty: Type, bits: u32, addr: Value) {
+        let parts = self.load_parts(bits * regs.len() as u32, addr);
+        let lanes = REGISTER_BITS / ty.bits();
+        let wanted = bits / ty.bits();
+        for (n, reg) in (0..).zip(regs) {
+            let at = |i: u32| 3 * i + n;
+            // Gather from the first two parts, then replace what is in the third.
+            let mut v = self.permute(parts[0], parts[1], ty, |i| at(i) % (2 * lanes));
+            if let Some(&last) = parts.get(2) {
+                v = self.permute(v, last, ty, |i| {
+                    if at(i) < 2 * lanes { i } else { at(i) - lanes }
+                });
+            }
+            debug_assert!(at(wanted - 1) < parts.len() as u32 * lanes);
+            self.put_sized(reg, v, bits);
+        }
+    }
+
+    /// `ST3` of `bits`-wide registers.
+    pub(super) fn store_triples(&mut self, regs: [u16; 3], ty: Type, bits: u32, addr: Value) {
+        let [a, b, c] = regs.map(|reg| self.packed(reg, types::I64X2));
+        let lanes = REGISTER_BITS / ty.bits();
+        let total = bits * regs.len() as u32;
+        let parts: Vec<_> = (0..total.div_ceil(REGISTER_BITS))
+            .map(|part| {
+                let at = |i: u32| part * lanes + i;
+                let pair = self.permute(a, b, ty, |i| at(i) / 3 % lanes + (at(i) % 3 % 2) * lanes);
+                self.permute(pair, c, ty, |i| {
+                    if at(i) % 3 == 2 {
+                        lanes + at(i) / 3 % lanes
+                    } else {
+                        i
+                    }
+                })
+            })
+            .collect();
+        self.store_parts(&parts, total, addr);
+    }
 }
 
 /// The floating-point type as wide as an integer lane of 32 or 64 bits.

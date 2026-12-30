@@ -304,6 +304,65 @@ fn packed_forms_lower_on_every_target_with_vectors() {
     }
 }
 
+const FIRST: usize = 30;
+const LONGEST: usize = 4 * 16;
+/// Written around a transfer to notice one that is too long.
+const GUARD: u8 = 0xa5;
+
+fn lanes(ctx: &Context, reg: usize) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&ctx.v[reg % 32].map(u64::to_le_bytes).concat());
+    bytes
+}
+
+fn check_structures(packed: bool, generic: bool) {
+    for &(count, elements, size, [load, store, replicate]) in STRUCTURES {
+        let what = format!("{count} x {elements} x {size} packed={packed} generic={generic}");
+        let program = |word| Program::new(&[word], packed, generic, FpEnvironment::Emulated);
+        let used = count * elements * size;
+        let mut memory: [u8; LONGEST] = std::array::from_fn(|i| i as u8 + 1);
+        let mut ctx = Context::new();
+        ctx.v = std::array::from_fn(|i| [0x0101_0101_0101_0101 * i as u64, !(i as u64)]);
+        ctx.x[0] = memory.as_mut_ptr() as u64;
+
+        // Element `e` of register `n` is at `e * count + n`, except that LD1 fills them in turn.
+        let position = |n: usize, e: usize| {
+            if count == 1 { e } else { e * count + n }
+        };
+        for (word, repeated) in [(load, false), (replicate, true)] {
+            let out = program(word).run(ctx);
+            for n in 0..count {
+                let mut want = [0; 16];
+                for e in 0..elements {
+                    let from = size * if repeated { n } else { position(n, e) };
+                    want[e * size..][..size].copy_from_slice(&memory[from..][..size]);
+                }
+                assert_eq!(lanes(&out, FIRST + n), want, "{what} {word:08x} v{n}");
+            }
+        }
+
+        memory.fill(GUARD);
+        ctx.x[0] = memory.as_mut_ptr() as u64;
+        program(store).run(ctx);
+        let mut want = [GUARD; LONGEST];
+        for n in 0..count {
+            let register = lanes(&ctx, FIRST + n);
+            for e in 0..elements {
+                want[size * position(n, e)..][..size]
+                    .copy_from_slice(&register[e * size..][..size]);
+            }
+        }
+        assert_eq!(memory, want, "{what} {store:08x}, {used} bytes");
+    }
+}
+
+#[test]
+fn structure_transfers_interleave_the_elements_of_consecutive_registers() {
+    for (packed, generic) in [(false, true), (true, true), (true, false)] {
+        check_structures(packed, generic);
+    }
+}
+
 /// Vector forms the packed lowering handles, in assorted shapes.
 const PACKED_WORDS: &[u32] = &[
     0x0e228420, // add v0.8b,v1.8b,v2.8b
@@ -1219,4 +1278,37 @@ const FORWARDED: &[&[u32]] = &[
     &[0x9e670020, 0x1e204000, 0x9e660000],
     // fmov d0,x1; smov x0,v0.b[0]
     &[0x9e670020, 0x4e012c00],
+];
+
+/// How many registers from V30 on, how many lanes of how many bytes, and the `LDn`, `STn` and
+/// `LDnR` that transfer them.
+const STRUCTURES: &[(usize, usize, usize, [u32; 3])] = &[
+    (1, 16, 1, [0x4c40701e, 0x4c00701e, 0x4d40c01e]), // 1 x .16b
+    (2, 16, 1, [0x4c40801e, 0x4c00801e, 0x4d60c01e]), // 2 x .16b
+    (3, 16, 1, [0x4c40401e, 0x4c00401e, 0x4d40e01e]), // 3 x .16b
+    (4, 16, 1, [0x4c40001e, 0x4c00001e, 0x4d60e01e]), // 4 x .16b
+    (1, 8, 2, [0x4c40741e, 0x4c00741e, 0x4d40c41e]),  // 1 x .8h
+    (2, 8, 2, [0x4c40841e, 0x4c00841e, 0x4d60c41e]),  // 2 x .8h
+    (3, 8, 2, [0x4c40441e, 0x4c00441e, 0x4d40e41e]),  // 3 x .8h
+    (4, 8, 2, [0x4c40041e, 0x4c00041e, 0x4d60e41e]),  // 4 x .8h
+    (1, 4, 4, [0x4c40781e, 0x4c00781e, 0x4d40c81e]),  // 1 x .4s
+    (2, 4, 4, [0x4c40881e, 0x4c00881e, 0x4d60c81e]),  // 2 x .4s
+    (3, 4, 4, [0x4c40481e, 0x4c00481e, 0x4d40e81e]),  // 3 x .4s
+    (4, 4, 4, [0x4c40081e, 0x4c00081e, 0x4d60e81e]),  // 4 x .4s
+    (1, 2, 8, [0x4c407c1e, 0x4c007c1e, 0x4d40cc1e]),  // 1 x .2d
+    (2, 2, 8, [0x4c408c1e, 0x4c008c1e, 0x4d60cc1e]),  // 2 x .2d
+    (3, 2, 8, [0x4c404c1e, 0x4c004c1e, 0x4d40ec1e]),  // 3 x .2d
+    (4, 2, 8, [0x4c400c1e, 0x4c000c1e, 0x4d60ec1e]),  // 4 x .2d
+    (1, 8, 1, [0x0c40701e, 0x0c00701e, 0x0d40c01e]),  // 1 x .8b
+    (2, 8, 1, [0x0c40801e, 0x0c00801e, 0x0d60c01e]),  // 2 x .8b
+    (3, 8, 1, [0x0c40401e, 0x0c00401e, 0x0d40e01e]),  // 3 x .8b
+    (4, 8, 1, [0x0c40001e, 0x0c00001e, 0x0d60e01e]),  // 4 x .8b
+    (1, 4, 2, [0x0c40741e, 0x0c00741e, 0x0d40c41e]),  // 1 x .4h
+    (2, 4, 2, [0x0c40841e, 0x0c00841e, 0x0d60c41e]),  // 2 x .4h
+    (3, 4, 2, [0x0c40441e, 0x0c00441e, 0x0d40e41e]),  // 3 x .4h
+    (4, 4, 2, [0x0c40041e, 0x0c00041e, 0x0d60e41e]),  // 4 x .4h
+    (1, 2, 4, [0x0c40781e, 0x0c00781e, 0x0d40c81e]),  // 1 x .2s
+    (2, 2, 4, [0x0c40881e, 0x0c00881e, 0x0d60c81e]),  // 2 x .2s
+    (3, 2, 4, [0x0c40481e, 0x0c00481e, 0x0d40e81e]),  // 3 x .2s
+    (4, 2, 4, [0x0c40081e, 0x0c00081e, 0x0d60e81e]),  // 4 x .2s
 ];
