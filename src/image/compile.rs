@@ -5,6 +5,7 @@ mod vectors;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use cranelift_codegen::Context;
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::function::{FunctionParameters, FunctionStencil};
@@ -26,7 +27,14 @@ pub struct PicCompiler {
     isa: Arc<dyn TargetIsa>,
     helpers: Mutex<HashMap<&'static str, Arc<CodeObject>>>,
     thunks: [Mutex<Option<Arc<CompiledThunk>>>; 2],
+    /// Idle compilation contexts, kept for their allocations. One for each compilation that
+    /// has run at the same time as others.
+    contexts: Mutex<Vec<Context>>,
 }
+
+/// A context that has compiled a function with more instructions than this is not kept, so
+/// that one large function does not hold on to memory.
+const MAX_KEPT_CONTEXT_INSTS: usize = 1 << 15;
 
 struct CompiledThunk {
     stencil: FunctionStencil,
@@ -45,6 +53,7 @@ impl PicCompiler {
             isa,
             helpers: Mutex::default(),
             thunks: Default::default(),
+            contexts: Mutex::default(),
         })
     }
 
@@ -103,6 +112,7 @@ impl PicCompiler {
             })
         };
 
+        let mut ctx = self.take_context();
         let mut object = CodeObject::default();
         let mut branches = Vec::new();
         let mut ranges = Vec::new();
@@ -125,6 +135,7 @@ impl PicCompiler {
             }
             let body = aligned_end(&object);
             let map = self.compile_into(
+                &mut ctx,
                 &mut object,
                 &mut branches,
                 func,
@@ -140,6 +151,7 @@ impl PicCompiler {
             }));
             starts.push(start);
         }
+        self.keep_context(ctx);
         for branch in &branches {
             let part = (branch.callee as usize).checked_sub(functions);
             let target = part.and_then(|part| starts.get(part)).ok_or_else(|| {
@@ -203,7 +215,9 @@ impl PicCompiler {
             )))
         };
         let mut object = CodeObject::default();
+        let mut ctx = self.take_context();
         self.compile_into(
+            &mut ctx,
             &mut object,
             &mut Vec::new(),
             helper.func,
@@ -211,6 +225,7 @@ impl PicCompiler {
             None,
             &names,
         )?;
+        self.keep_context(ctx);
         let object = Arc::new(object);
         // Two threads may both compile a helper; the first one stored is shared.
         Ok(Arc::clone(self.lock().entry(helper.name).or_insert(object)))
@@ -220,10 +235,12 @@ impl PicCompiler {
         // Keep one template per entry shape. The body and guest PC are relocated per region.
         let slot = &self.thunks[usize::from(sole_entry)];
         let lock = || slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = lock().as_ref().filter(|t| t.stencil == func.stencil) {
-            return Ok(Arc::clone(hit));
+        // Compare outside the lock: every region compiled gets here.
+        let template = lock().clone();
+        if let Some(hit) = template.filter(|t| t.stencil == func.stencil) {
+            return Ok(hit);
         }
-        let mut ctx = cranelift_codegen::Context::for_function(func.clone());
+        let mut ctx = Context::for_function(func.clone());
         let compiled = ctx
             .compile(&*self.isa, &mut ControlPlane::default())
             .map_err(|e| crate::MicroliftError::CraneliftError(format!("{:?}", e.inner)))?;
@@ -240,11 +257,27 @@ impl PicCompiler {
         self.helpers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn take_context(&self) -> Context {
+        let idle = self.contexts().pop();
+        idle.unwrap_or_else(Context::new)
+    }
+
+    fn keep_context(&self, mut ctx: Context) {
+        // Functions are built elsewhere, so there is nothing in one to reuse.
+        ctx.func = Function::new();
+        self.contexts().push(ctx);
+    }
+
+    fn contexts(&self) -> std::sync::MutexGuard<'_, Vec<Context>> {
+        self.contexts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Compiles `func` onto the end of `object`; returns its guest map, relative to
     /// the function's start, given a source map. Branches to the region's other functions
     /// are added to `branches`, to patch once those are placed.
     fn compile_into(
         &self,
+        ctx: &mut Context,
         object: &mut CodeObject,
         branches: &mut Vec<Branch>,
         func: Function,
@@ -252,7 +285,7 @@ impl PicCompiler {
         points: Option<&FaultPoints>,
         names: &dyn Fn(UserExternalName) -> crate::Result<GotTarget>,
     ) -> crate::Result<GuestCodeMap> {
-        let mut ctx = cranelift_codegen::Context::for_function(func);
+        ctx.func = func;
         let compiled = ctx
             .compile(&*self.isa, &mut ControlPlane::default())
             .map_err(|e| crate::MicroliftError::CraneliftError(format!("{:?}", e.inner)))?;
@@ -271,6 +304,11 @@ impl PicCompiler {
         };
         let relocs = compiled.buffer.relocs().to_vec();
         Self::relocate(object, start, branches, &ctx.func.params, &relocs, names)?;
+        if ctx.func.dfg.num_insts() > MAX_KEPT_CONTEXT_INSTS {
+            *ctx = Context::new();
+        } else {
+            ctx.clear();
+        }
         Ok(map)
     }
 
