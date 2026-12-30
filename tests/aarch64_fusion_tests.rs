@@ -199,6 +199,30 @@ fn every_condition_after_a_float_comparison_agrees_with_its_flags() {
     }
 }
 
+#[test]
+fn a_carry_reaches_the_next_limb_from_the_operation_that_set_it() {
+    for words in CARRIES {
+        let fused = [true, false].map(|generic| Program::new(words, generic, EMULATED));
+        let (last, first) = words.split_last().unwrap();
+        let apart = [first, &[NEXT_BLOCK, *last]].concat();
+        let apart = Program::new(&apart, true, EMULATED);
+        for input in integer_pairs() {
+            let want = apart.run(input);
+            #[cfg(feature = "unicorn-oracle")]
+            check_oracle(words, &input, &want);
+            for program in &fused {
+                let got = program.run(input);
+                assert_eq!(
+                    state(&want),
+                    state(&got),
+                    "{words:08x?} {:x?}",
+                    &input.x[..2]
+                );
+            }
+        }
+    }
+}
+
 /// What a bitfield move of `bits`-wide registers leaves in one that held `old`.
 fn bitfield(opcode: u32, bits: u32, r: u32, s: u32, src: u64, old: u64) -> u64 {
     let ones = |n: u32| u64::MAX.checked_shr(64 - n).unwrap_or(0);
@@ -438,4 +462,30 @@ const FLOAT_FLAGS: &[&[u32]] = &[
 const CSETS: [u32; 14] = [
     0x9a9f17e3, 0x9a9f07e4, 0x9a9f37e5, 0x9a9f27e6, 0x9a9f57e7, 0x9a9f47e8, 0x9a9f77e9, 0x9a9f67ea,
     0x9a9f97eb, 0x9a9f87ec, 0x9a9fb7ed, 0x9a9fa7ee, 0x9a9fd7ef, 0x9a9fc7f0,
+];
+
+/// Chains through the carry, into X3 at the end.
+const CARRIES: &[&[u32]] = &[
+    // adds x2,x0,x1; adc x3,x1,x0
+    &[0xab010002, 0x9a000023],
+    // subs x2,x0,x1; sbc x3,x1,x0
+    &[0xeb010002, 0xda000023],
+    // adds w2,w0,w1; adc x3,x1,x0
+    &[0x2b010002, 0x9a000023],
+    // adds x2,x0,x1; adc w3,w1,w0
+    &[0xab010002, 0x1a000023],
+    // subs x2,x0,x1; adc x3,x1,x0
+    &[0xeb010002, 0x9a000023],
+    // adds x2,x0,x1; sbc x3,x1,x0
+    &[0xab010002, 0xda000023],
+    // adds x0,x0,x1; adcs x1,x1,x0; adc x3,x0,x1
+    &[0xab010000, 0xba000021, 0x9a010003],
+    // subs x0,x0,x1; sbcs x1,x1,x0; ngc x3,x0
+    &[0xeb010000, 0xfa000021, 0xda0003e3],
+    // cmp x0,x1; ccmp x0,#0,#2,eq; sbc x3,x1,x0
+    &[0xeb01001f, 0xfa400802, 0xda000023],
+    // adds x2,x0,#1; adc x3,x1,xzr
+    &[0xb1000402, 0x9a1f0023],
+    // cmn x0,x1; adcs x3,x1,x0
+    &[0xab01001f, 0xba000023],
 ];

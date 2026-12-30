@@ -112,7 +112,8 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   Host-visible flags are always decoded. The frontend also records flag definitions for
   `eliminate_dead_flags`. A condition in the same block as the last instruction to write every
   flag (`ADDS`, `SUBS`, `ANDS`, `FCMP`, or a conditional compare after any of them) compares
-  that instruction's operands instead of combining flags.
+  that instruction's operands instead of combining flags, and an `ADC` or `SBC` right after
+  `ADDS` or `SUBS` takes its carry from a 128-bit operation.
 * `use_vector_xmm` selects packed 128-bit V registers and enables vector pinning. Some
   full-width operations use vector IR directly. With `Spec::PairwiseMultiplyAdd`, full-width
   SDOT and UDOT widen the products and reduce in 32-bit lanes. Indexed native FP multiplies

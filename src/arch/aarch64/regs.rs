@@ -53,6 +53,7 @@ pub(crate) enum FlagOrigin {
     },
     Add {
         lhs: Value,
+        rhs: Value,
         result: Value,
     },
     /// C and V are clear.

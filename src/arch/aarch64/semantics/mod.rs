@@ -551,15 +551,19 @@ impl<'a> Lifter64<'a> {
         let ty = size_ty(size);
         let a = self.read_source(lhs, ty)?;
         let b = self.read_source(rhs, ty)?;
-        let b = if matches!(opcode, Opcode::SBC | Opcode::SBCS) {
+        let is_sub = matches!(opcode, Opcode::SBC | Opcode::SBCS);
+        let wide = self.upper_half(a, b, is_sub);
+        let b = if is_sub {
             self.builder.ins().bnot(b)
         } else {
             b
         };
         let carry = self.get_flag(Nzcv::C);
-        let carry_wide = self.builder.ins().uextend(ty, carry);
-        let partial = self.builder.ins().iadd(a, b);
-        let result = self.builder.ins().iadd(partial, carry_wide);
+        let result = wide.unwrap_or_else(|| {
+            let carry_wide = self.builder.ins().uextend(ty, carry);
+            let partial = self.builder.ins().iadd(a, b);
+            self.builder.ins().iadd(partial, carry_wide)
+        });
         if matches!(opcode, Opcode::ADCS | Opcode::SBCS) {
             self.set_nzcv(a, b, result, ty, false);
             // Adding an all-ones operand with carry wraps back to a.
@@ -572,6 +576,29 @@ impl<'a> Lifter64<'a> {
         }
         self.write_reg_val(rd, false, ty, result);
         Ok(())
+    }
+
+    /// The sum or difference of `a` and `b` with the carry of the `ADDS` or `SUBS` just before, as
+    /// the upper half of the 128-bit operation the two make.
+    fn upper_half(&mut self, a: Value, b: Value, is_sub: bool) -> Option<Value> {
+        let source = self.state.flag_source?;
+        let (lhs, rhs) = match source.origin {
+            FlagOrigin::Add { lhs, rhs, .. } if !is_sub => (lhs, rhs),
+            FlagOrigin::Subtract { lhs, rhs, .. } if is_sub => (lhs, rhs),
+            _ => return None,
+        };
+        let dfg = &self.builder.func.dfg;
+        if source.guard.is_some() || [a, lhs].iter().any(|&v| dfg.value_type(v) != types::I64) {
+            return None;
+        }
+        let x = self.builder.ins().iconcat(lhs, a);
+        let y = self.builder.ins().iconcat(rhs, b);
+        let wide = if is_sub {
+            self.builder.ins().isub(x, y)
+        } else {
+            self.builder.ins().iadd(x, y)
+        };
+        Some(self.builder.ins().isplit(wide).1)
     }
 
     fn handle_addsub(
@@ -605,6 +632,7 @@ impl<'a> Lifter64<'a> {
             } else {
                 FlagOrigin::Add {
                     lhs: a,
+                    rhs: b,
                     result,
                 }
             });
@@ -698,6 +726,7 @@ impl<'a> Lifter64<'a> {
         } else {
             FlagOrigin::Add {
                 lhs: a,
+                rhs: b,
                 result,
             }
         };
