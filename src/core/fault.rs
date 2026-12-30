@@ -11,13 +11,13 @@
 //! pure integer, bitwise or lane operation ([`Node::Op`]). Anything else is [`Recovered::Unknown`]: a value no
 //! later instruction reads, mostly.
 
-use std::collections::HashMap;
+use std::ops::Range;
 
 use cranelift_codegen::ir::{
     Endianness, Function, InstructionData, Opcode, Type, Value, ValueDef, ValueLabel,
     ValueLabelAssignments, ValueLabelStart,
 };
-use cranelift_codegen::{CompiledCode, LabelValueLoc, RegClass, ValueLabelsRanges};
+use cranelift_codegen::{CompiledCode, FxHashMap, LabelValueLoc, RegClass, ValueLabelsRanges};
 
 use crate::core::srcloc::GuestCodeMap;
 
@@ -172,7 +172,10 @@ enum Recipe {
 #[derive(Debug, Default)]
 pub struct Recorder {
     fields: Vec<Field>,
-    points: Vec<(u64, Vec<Value>)>,
+    /// The instruction each point is before.
+    points: Vec<u64>,
+    /// `fields.len()` values for each of `points`.
+    values: Vec<Value>,
 }
 
 impl Recorder {
@@ -189,8 +192,8 @@ impl Recorder {
                 .map(|&(field, _)| field)
                 .eq(self.fields.iter().copied())
         );
-        self.points
-            .push((guest_va, state.iter().map(|&(_, v)| v).collect()));
+        self.points.push(guest_va);
+        self.values.extend(state.iter().map(|&(_, value)| value));
     }
 
     /// Label what the points need in `func`, which no IR pass changes after this.
@@ -202,31 +205,30 @@ impl Recorder {
             .layout
             .entry_block()
             .and_then(|block| func.dfg.block_params(block).first().copied());
-        let mut recipes = HashMap::new();
+        let mut recipes = FxHashMap::default();
         let mut labelled = Vec::new();
-        let points = self
-            .points
-            .into_iter()
-            .map(|(guest_va, values)| {
-                let origins = values
-                    .into_iter()
-                    .zip(&self.fields)
-                    .map(|(value, &field)| {
-                        let value = func.dfg.resolve_aliases(value);
-                        let origin = origin(func, ctx, field, value);
-                        if let Origin::Value(value) = origin {
-                            collect(func, value, 0, &mut recipes, &mut labelled);
-                        }
-                        origin
-                    })
-                    .collect();
-                (guest_va, origins)
-            })
-            .collect();
+        let width = self.fields.len();
+        let mut origins: Vec<Origin> = Vec::with_capacity(self.values.len());
+        for (index, &value) in self.values.iter().enumerate() {
+            // Most fields hold what they did at the point before.
+            if let Some(before) = index.checked_sub(width)
+                && self.values[before] == value
+            {
+                origins.push(origins[before]);
+                continue;
+            }
+            let value = func.dfg.resolve_aliases(value);
+            let origin = origin(func, ctx, self.fields[index % width], value);
+            if let Origin::Value(value) = origin {
+                collect(func, value, 0, &mut recipes, &mut labelled);
+            }
+            origins.push(origin);
+        }
         label(func, labelled);
         FaultPoints {
             fields: self.fields,
-            points,
+            points: self.points,
+            origins,
             recipes,
         }
     }
@@ -272,7 +274,7 @@ fn collect(
     func: &Function,
     value: Value,
     depth: u32,
-    recipes: &mut HashMap<Value, Option<Recipe>>,
+    recipes: &mut FxHashMap<Value, Option<Recipe>>,
     labelled: &mut Vec<Value>,
 ) {
     if recipes.contains_key(&value) {
@@ -439,8 +441,11 @@ fn label(func: &mut Function, values: Vec<Value>) {
 #[derive(Debug, Clone, Default)]
 pub struct FaultPoints {
     fields: Vec<Field>,
-    points: Vec<(u64, Vec<Origin>)>,
-    recipes: HashMap<Value, Option<Recipe>>,
+    /// The instruction each point is before.
+    points: Vec<u64>,
+    /// `fields.len()` origins for each of `points`.
+    origins: Vec<Origin>,
+    recipes: FxHashMap<Value, Option<Recipe>>,
 }
 
 impl FaultPoints {
@@ -486,10 +491,14 @@ impl FaultStates {
         if points.is_empty() {
             return Self::default();
         }
-        let mut by_va: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (index, (guest_va, _)) in points.points.iter().enumerate() {
-            by_va.entry(*guest_va).or_default().push(index);
-        }
+        // Every point, by the instruction it is before, then in the order noted.
+        let mut by_va: Vec<(u64, usize)> = points
+            .points
+            .iter()
+            .enumerate()
+            .map(|(index, &guest_va)| (guest_va, index))
+            .collect();
+        by_va.sort_unstable();
         let mut offsets: Vec<u32> = compiled.buffer.traps().iter().map(|t| t.offset).collect();
         offsets.sort_unstable();
         offsets.dedup();
@@ -501,25 +510,33 @@ impl FaultStates {
                 fields: points.fields.clone(),
                 ..Self::default()
             },
-            interned: HashMap::new(),
+            interned: FxHashMap::default(),
+            found: vec![None; points.fields.len()],
         };
+        let mut best = Vec::new();
+        let mut sources = Vec::new();
         let mut current = vec![UNKNOWN; points.fields.len()];
         for offset in offsets {
             let Some(guest_va) = map.lookup(offset) else {
                 continue;
             };
-            let Some(candidates) = by_va.get(&guest_va) else {
-                continue;
-            };
+            let first = by_va.partition_point(|&(va, _)| va < guest_va);
+            let candidates = by_va[first..].iter().take_while(|&&(va, _)| va == guest_va);
             // The same instruction lifted twice: take whichever copy this code is.
-            let sources = candidates
-                .iter()
-                .map(|&index| builder.sources(index, offset))
-                .max_by_key(|sources| sources.iter().filter(|&&s| s != UNKNOWN).count())
-                .expect("at least one candidate");
-            builder
-                .states
-                .push_site(&mut current, offset, guest_va, &sources);
+            let mut most_known = None;
+            for &(_, point) in candidates {
+                builder.sources(point, offset, &mut sources);
+                let known = sources.iter().filter(|&&s| s != UNKNOWN).count();
+                if most_known.is_none_or(|most| known >= most) {
+                    most_known = Some(known);
+                    std::mem::swap(&mut best, &mut sources);
+                }
+            }
+            if most_known.is_some() {
+                builder
+                    .states
+                    .push_site(&mut current, offset, guest_va, &best);
+            }
         }
         builder.states
     }
@@ -877,24 +894,62 @@ struct Builder<'a> {
     points: &'a FaultPoints,
     ranges: &'a ValueLabelsRanges,
     states: FaultStates,
-    interned: HashMap<Node, u32>,
+    interned: FxHashMap<Node, u32>,
+    /// By field, the last value resolved for it.
+    found: Vec<Option<Found>>,
+}
+
+/// The source of `value` at every offset in `within`.
+#[derive(Clone)]
+struct Found {
+    value: Value,
+    within: Range<u32>,
+    source: u32,
 }
 
 impl Builder<'_> {
-    fn sources(&mut self, point: usize, offset: u32) -> Vec<u32> {
-        let origins = &self.points.points[point].1;
-        origins
-            .iter()
-            .map(|&origin| match origin {
+    /// Fill `out` with each field's source at `offset`, as `point` noted it.
+    fn sources(&mut self, point: usize, offset: u32, out: &mut Vec<u32>) {
+        let points = self.points;
+        let width = points.fields.len();
+        out.clear();
+        for (field, &origin) in points.origins[point * width..][..width].iter().enumerate() {
+            out.push(match origin {
                 Origin::Context => CONTEXT,
                 Origin::Unknown => UNKNOWN,
-                Origin::Value(value) => self.resolve(value, offset, 0).unwrap_or(UNKNOWN),
-            })
-            .collect()
+                Origin::Value(value) => self.source(field, value, offset),
+            });
+        }
     }
 
-    fn resolve(&mut self, value: Value, offset: u32, depth: u32) -> Option<u32> {
-        if let Some(at) = self.located(value, offset) {
+    fn source(&mut self, field: usize, value: Value, offset: u32) -> u32 {
+        if let Some(found) = &self.found[field]
+            && found.value == value
+            && found.within.contains(&offset)
+        {
+            return found.source;
+        }
+        let mut within = 0..u32::MAX;
+        let source = self
+            .resolve(value, offset, 0, &mut within)
+            .unwrap_or(UNKNOWN);
+        self.found[field] = Some(Found {
+            value,
+            within,
+            source,
+        });
+        source
+    }
+
+    /// `value`'s node at `offset`. Narrows `within` to offsets with the same answer.
+    fn resolve(
+        &mut self,
+        value: Value,
+        offset: u32,
+        depth: u32,
+        within: &mut Range<u32>,
+    ) -> Option<u32> {
+        if let Some(at) = self.located(value, offset, within) {
             return Some(self.intern(Node::At(at)));
         }
         match (*self.points.recipes.get(&value)?)? {
@@ -917,7 +972,7 @@ impl Builder<'_> {
             } if depth < MAX_DEPTH => {
                 let mut nodes = [0; 2];
                 for (node, arg) in nodes.iter_mut().zip(args) {
-                    *node = self.resolve(arg, offset, depth + 1)?;
+                    *node = self.resolve(arg, offset, depth + 1, within)?;
                 }
                 Some(self.intern(Node::Op {
                     op,
@@ -930,11 +985,22 @@ impl Builder<'_> {
         }
     }
 
-    fn located(&self, value: Value, offset: u32) -> Option<Location> {
+    /// Where `value` is at `offset`. Narrows `within` to offsets with the same answer.
+    fn located(&self, value: Value, offset: u32, within: &mut Range<u32>) -> Option<Location> {
         let ranges = self.ranges.get(&ValueLabel::from_u32(value.as_u32()))?;
-        let range = ranges
-            .iter()
-            .find(|range| range.start <= offset && offset < range.end)?;
+        let range = ranges.iter().find(|range| {
+            if offset < range.start {
+                within.end = within.end.min(range.start);
+                false
+            } else if range.end <= offset {
+                within.start = within.start.max(range.end);
+                false
+            } else {
+                within.start = within.start.max(range.start);
+                within.end = within.end.min(range.end);
+                true
+            }
+        })?;
         match range.loc {
             LabelValueLoc::Reg(reg) => {
                 let real = reg.to_real_reg()?;

@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use cranelift_codegen::entity::{EntitySet, SecondaryMap};
+use cranelift_codegen::FxHashMap;
+use cranelift_codegen::entity::EntitySet;
 use cranelift_codegen::ir::{Function, Inst, InstructionData, Opcode, Value, ValueDef};
 
 use crate::core::dce;
@@ -22,7 +23,7 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
     }
 
     // A block parameter depends on every incoming argument.
-    let mut incoming: SecondaryMap<Value, Vec<Value>> = SecondaryMap::new();
+    let mut incoming: dce::Lists<Value, Value> = dce::Lists::with_capacity(func.dfg.num_values());
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             for call in func.dfg.insts[inst]
@@ -31,8 +32,10 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
                 let params = func.dfg.block_params(call.block(&func.dfg.value_lists));
                 for (&param, arg) in params.iter().zip(call.args(&func.dfg.value_lists)) {
                     if let Some(value) = arg.as_value() {
-                        incoming[func.dfg.resolve_aliases(param)]
-                            .push(func.dfg.resolve_aliases(value));
+                        incoming.push(
+                            func.dfg.resolve_aliases(param),
+                            func.dfg.resolve_aliases(value),
+                        );
                     }
                 }
             }
@@ -53,7 +56,7 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
                     work.extend_from_slice(func.dfg.inst_args(inst));
                 }
             }
-            ValueDef::Param(_, _) => work.extend_from_slice(&incoming[value]),
+            ValueDef::Param(_, _) => work.extend(incoming.iter(value)),
             _ => {}
         }
     }
@@ -79,14 +82,14 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
                     work.extend_from_slice(func.dfg.inst_args(inst));
                 }
             }
-            ValueDef::Param(_, _) => work.extend_from_slice(&incoming[value]),
+            ValueDef::Param(_, _) => work.extend(incoming.iter(value)),
             _ => {}
         }
     }
 
     let mut dead = Vec::new();
     let mut plain = Vec::new();
-    let mut flagged = HashMap::new();
+    let mut flagged = FxHashMap::default();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             if !candidates.contains(inst) {

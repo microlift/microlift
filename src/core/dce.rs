@@ -2,15 +2,92 @@
 //!
 //! Cranelift does not remove unread block parameters; the SSA builder makes many.
 
-use cranelift_codegen::entity::{EntitySet, SecondaryMap};
-use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, Value};
+use cranelift_codegen::entity::{EntityRef, EntitySet, SecondaryMap};
+use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, Value, ValueDef};
+
+/// Lists of `T` by key, sharing one allocation. A list yields its last push first.
+pub(crate) struct Lists<K: EntityRef, T> {
+    /// One past the index in `links` of each list's first entry; 0 for an empty list.
+    heads: SecondaryMap<K, u32>,
+    links: Vec<(T, u32)>,
+}
+
+impl<K: EntityRef, T: Copy> Lists<K, T> {
+    pub(crate) fn with_capacity(keys: usize) -> Self {
+        Self {
+            heads: SecondaryMap::with_capacity(keys),
+            links: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, key: K, item: T) {
+        let head = &mut self.heads[key];
+        self.links.push((item, *head));
+        *head = self.links.len() as u32;
+    }
+
+    pub(crate) fn iter(&self, key: K) -> impl Iterator<Item = T> + '_ {
+        let mut next = self.heads[key];
+        std::iter::from_fn(move || {
+            let (item, after) = self.links[next.checked_sub(1)? as usize];
+            next = after;
+            Some(item)
+        })
+    }
+}
+
+/// Removes unread block parameters, and those of `loads` nothing reads. The loads must be
+/// free of side effects.
+pub(crate) fn remove_dead_params_and_loads(func: &mut Function, loads: &[Inst]) {
+    loop {
+        let live = live_values(func);
+        // Whether a removed load may have been all that read some block parameter.
+        let mut unlocked = false;
+        for &load in loads {
+            if func.layout.inst_block(load).is_none() {
+                continue;
+            }
+            let read = func
+                .dfg
+                .inst_results(load)
+                .iter()
+                .any(|&result| live.contains(func.dfg.resolve_aliases(result)));
+            if read {
+                continue;
+            }
+            unlocked |= func
+                .dfg
+                .inst_args(load)
+                .iter()
+                .any(|&arg| is_removable_param(func, func.dfg.resolve_aliases(arg)));
+            func.dfg.clear_results(load);
+            func.layout.remove_inst(load);
+        }
+        remove_params(func, &live);
+        if !unlocked {
+            break;
+        }
+    }
+}
+
+/// Whether `value` is a parameter of a block other than the entry.
+fn is_removable_param(func: &Function, value: Value) -> bool {
+    match func.dfg.value_def(value) {
+        ValueDef::Param(block, _) => Some(block) != func.layout.entry_block(),
+        _ => false,
+    }
+}
 
 /// Removes unread block parameters and their branch arguments; returns whether anything changed.
 ///
 /// The entry block is skipped (its parameters are the signature).
 pub fn remove_dead_block_params(func: &mut Function) -> bool {
     let live = live_values(func);
+    remove_params(func, &live)
+}
 
+/// Removes the block parameters not in `live`, which [`live_values`] found.
+fn remove_params(func: &mut Function, live: &EntitySet<Value>) -> bool {
     let mut doomed: Vec<(Block, Vec<bool>)> = Vec::new();
     let entry = func.layout.entry_block();
     for block in func.layout.blocks() {
@@ -51,7 +128,7 @@ pub fn remove_dead_block_params(func: &mut Function) -> bool {
 fn live_values(func: &Function) -> EntitySet<Value> {
     let mut live: EntitySet<Value> = EntitySet::with_capacity(func.dfg.num_values());
     // Each parameter's incoming arguments, both resolved.
-    let mut feeds: SecondaryMap<Value, Vec<Value>> = SecondaryMap::new();
+    let mut feeds: Lists<Value, Value> = Lists::with_capacity(func.dfg.num_values());
     let mut work: Vec<Value> = Vec::new();
 
     for block in func.layout.blocks() {
@@ -67,21 +144,21 @@ fn live_values(func: &Function) -> EntitySet<Value> {
             for call in calls {
                 let target = call.block(&func.dfg.value_lists);
                 let params = func.dfg.block_params(target);
-                for (i, arg) in call.args(&func.dfg.value_lists).enumerate() {
-                    let Some(&param) = params.get(i) else {
-                        continue;
-                    };
+                for (&param, arg) in params.iter().zip(call.args(&func.dfg.value_lists)) {
                     let Some(value) = arg.as_value() else {
                         continue;
                     };
-                    feeds[func.dfg.resolve_aliases(param)].push(func.dfg.resolve_aliases(value));
+                    feeds.push(
+                        func.dfg.resolve_aliases(param),
+                        func.dfg.resolve_aliases(value),
+                    );
                 }
             }
         }
     }
 
     while let Some(value) = work.pop() {
-        for &fed in &feeds[value] {
+        for fed in feeds.iter(value) {
             if live.insert(fed) {
                 work.push(fed);
             }

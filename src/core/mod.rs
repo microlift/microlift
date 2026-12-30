@@ -56,15 +56,15 @@ use crate::core::symbol::{
 use crate::function_traits::{DynamicSymbol, FunctionArgumentType};
 use crate::os::get_host_calling_conv;
 use cranelift::prelude::*;
-use cranelift_codegen::entity::EntitySet;
 use cranelift_codegen::ir::{
     BlockArg, ExtFuncData, ExternalName, FuncRef, Function, Inst, SigRef, SourceLoc,
     UserExternalName, UserExternalNameRef, UserFuncName,
 };
 use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::{FxHashMap, FxHashSet};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A guest frontend; semantics are inherent methods on `LiftEngine<'a, Self>`.
@@ -1531,11 +1531,11 @@ impl RegionDispatch {
 
 /// What phase 1 found.
 struct Discovery<A: GuestArch> {
-    decoded: HashMap<u64, A::Instr>,
-    leaders: HashSet<u64>,
+    decoded: FxHashMap<u64, A::Instr>,
+    leaders: FxHashSet<u64>,
     /// Where calls return to, and where those inside the region link to; dispatchable since
     /// the host can't name them.
-    call_entries: HashSet<u64>,
+    call_entries: FxHashSet<u64>,
 }
 
 /// The generic lift engine. `A` selects the guest architecture frontend.
@@ -1543,8 +1543,8 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     pub builder: FunctionBuilder<'a>,
     pub state: A::RegState,
     pub config: LifterConfig,
-    pub blocks: HashMap<u64, Block>,
-    pub sealed_blocks: HashSet<Block>,
+    pub blocks: FxHashMap<u64, Block>,
+    pub sealed_blocks: FxHashSet<Block>,
     pub lift_base: u64,
     pub lift_end: u64,
     /// Bytes of `[lift_base, lift_end)` this lift covers: normalised [`LifterConfig::block_ranges`]
@@ -1559,28 +1559,28 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     fault_points: fault::FaultPoints,
     /// `next_ip` of the instruction being lifted.
     pub current_ip: u64,
-    pub visited_blocks: HashSet<Block>,
+    pub visited_blocks: FxHashSet<Block>,
     /// In-region block addresses, possibly already visited, that phase 2 has yet to look at.
     pending_leaders: BTreeSet<u64>,
     pub block_terminated: bool,
     /// Condition-flag values before dead-code removal; seeds the candidate graph.
     flag_values: Vec<Value>,
-    callback_sigs: HashMap<usize, SigRef>,
+    callback_sigs: FxHashMap<usize, SigRef>,
     /// Fast-call data for supported imports by VA, filled lazily.
-    pub fast_calls: HashMap<u64, FastCall>,
+    pub fast_calls: FxHashMap<u64, FastCall>,
     /// One callee per [`HostSymbol`] (a PLT stub and its GOT slot share one); a
     /// duplicate would break `FuncId(i) == i` in the module backends.
-    host_func_refs: HashMap<HostSymbol, (FuncRef, usize)>,
+    host_func_refs: FxHashMap<HostSymbol, (FuncRef, usize)>,
     bridge_sig: Option<SigRef>,
     /// External functions; index `i` is `ExternalName::user(0, i)`.
     pub aot_imports: Vec<HostImport>,
     /// External data in first-use order; indices provisional until [`Self::finish`].
     data_imports: Vec<DataImportEntry>,
-    data_import_refs: HashMap<DataTarget, (cranelift_codegen::ir::GlobalValue, u64)>,
+    data_import_refs: FxHashMap<DataTarget, (cranelift_codegen::ir::GlobalValue, u64)>,
     /// [`LiftedCode::import_decisions`]; behind a cell because lookups are `&self`.
     import_decisions: RefCell<BTreeMap<u64, ImportDecision>>,
     /// Transfer kind of each unvisited block, for `finish()`.
-    pub block_transfer_kinds: HashMap<Block, TransferKind>,
+    pub block_transfer_kinds: FxHashMap<Block, TransferKind>,
     /// Analysis mode: callee VA per `call`, indexed by `ExternalName::user(ANALYSIS_CALL_NAMESPACE, i)`;
     /// [`u64::MAX`] for indirect calls.
     pub analysis_call_targets: Vec<u64>,
@@ -1588,7 +1588,7 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     /// Outlined helpers in first-call order; indices are provisional until [`Self::finish`].
     helpers: Vec<HelperEntry>,
     /// One call target per helper symbol.
-    helper_refs: HashMap<&'static str, FuncRef>,
+    helper_refs: FxHashMap<&'static str, FuncRef>,
     /// Guest-address encoding for emitted `SourceLoc`s, set from `ip` in [`Self::lift`].
     /// See [`crate::core::srcloc`].
     pub source_map: SourceLocMap,
@@ -1601,7 +1601,7 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     /// Where calls to inside this function return to.
     internal_returns: BTreeSet<u64>,
     /// In-region addresses resumable VM exits continue at; see [`Self::resumes_at`].
-    pub exit_resumes: HashSet<u64>,
+    pub exit_resumes: FxHashSet<u64>,
     /// The shared block-link probes, created on first use and filled in [`Self::finish`].
     /// Parameters: the PC to look up, then [`LinkableExit::host_pc`] if its key has one.
     link_blocks: Vec<(ProbeKey, Block)>,
@@ -1623,7 +1623,7 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     fp_switch: Option<fpenv::FpSwitch>,
     /// What this function's exits undo; `None` if its caller does.
     fp_entered: Option<fpenv::Entered>,
-    ctx_flags: HashMap<i32, MemFlagsData>,
+    ctx_flags: FxHashMap<i32, MemFlagsData>,
     /// One region for the `TOP`-relative x87 stack.
     x87_flags: MemFlagsData,
     /// A field, not a method, so `builder.ins().load(.., self.guest_flags, ..)` borrow-checks.
@@ -1636,15 +1636,15 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     callret_flags: MemFlagsData,
     side_stack_flags: MemFlagsData,
     /// The [side stack](sidestack)'s pad functions, by the link cell they read.
-    return_pads: HashMap<usize, FuncRef>,
+    return_pads: FxHashMap<usize, FuncRef>,
     /// Link-cell array in cell order ([`LiftedCode::link_sites`]).
     link_sites: Vec<crate::core::link::LinkSite>,
     /// Cell index by target, so branches to one address share a cell.
-    link_cell_by_target: HashMap<u64, usize>,
+    link_cell_by_target: FxHashMap<u64, usize>,
     /// Read-only tables in first-use order; indices provisional until [`Self::finish`].
     data_objects: Vec<DataEntry>,
     /// One `GlobalValue` per table symbol.
-    data_refs: HashMap<&'static str, cranelift_codegen::ir::GlobalValue>,
+    data_refs: FxHashMap<&'static str, cranelift_codegen::ir::GlobalValue>,
     pub const_data_flags: MemFlagsData,
 
     /// Cell array base, created on first use so its address is materialized once.
@@ -1652,7 +1652,7 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
 
     /// Every guest register defined during this lift (the [`crate::core::regsync`] write
     /// set); **never cleared**, since it answers "anywhere in the region".
-    written_slots: HashSet<regsync::RegSlot>,
+    written_slots: FxHashSet<regsync::RegSlot>,
     /// Set by [`Self::keep_all_sync`] once the whole register file was reloaded; no store may be pruned then.
     sync_prune_disabled: bool,
     /// Full-sync stores with their register, in emission order; prune candidates.
@@ -1729,7 +1729,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             })
             .unwrap_or_default();
         // One alias region per context field plus the whole-object ones, interned up front.
-        let mut ctx_flags: HashMap<i32, MemFlagsData> = HashMap::new();
+        let mut ctx_flags: FxHashMap<i32, MemFlagsData> = FxHashMap::default();
         for (offset, name) in A::context_fields(&config) {
             let flags = alias::region_flags(builder.func, offset as u32, name);
             // The insert must not live in `debug_assert!`: it compiles out in release.
@@ -1765,14 +1765,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let guest_flags = alias::guest_memory_flags(builder.func);
 
         // Built lazily by `fast_call_for`; eager building cost the whole import table per region.
-        let fast_calls: HashMap<u64, FastCall> = HashMap::new();
+        let fast_calls: FxHashMap<u64, FastCall> = FxHashMap::default();
 
         Self {
             builder,
             state,
             config,
-            blocks: HashMap::new(),
-            sealed_blocks: HashSet::new(),
+            blocks: FxHashMap::default(),
+            sealed_blocks: FxHashSet::default(),
             lift_base: 0,
             lift_end: 0,
             covered: Vec::new(),
@@ -1780,29 +1780,29 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             fault_recorder: fault::Recorder::default(),
             fault_points: fault::FaultPoints::default(),
             current_ip: 0,
-            visited_blocks: HashSet::new(),
+            visited_blocks: FxHashSet::default(),
             pending_leaders: BTreeSet::new(),
             block_terminated: false,
             flag_values: Vec::new(),
-            callback_sigs: HashMap::new(),
+            callback_sigs: FxHashMap::default(),
             fast_calls,
-            host_func_refs: HashMap::new(),
+            host_func_refs: FxHashMap::default(),
             bridge_sig: None,
             aot_imports: Vec::new(),
             data_imports: Vec::new(),
-            data_import_refs: HashMap::new(),
+            data_import_refs: FxHashMap::default(),
             import_decisions: RefCell::new(BTreeMap::new()),
-            block_transfer_kinds: HashMap::new(),
+            block_transfer_kinds: FxHashMap::default(),
             analysis_call_targets: Vec::new(),
             analysis_call_sig: None,
             helpers: Vec::new(),
-            helper_refs: HashMap::new(),
+            helper_refs: FxHashMap::default(),
             source_map: SourceLocMap::default(),
             jump_tables: HashMap::new(),
             emitted_resume_points: Vec::new(),
             part: None,
             internal_returns: BTreeSet::new(),
-            exit_resumes: HashSet::new(),
+            exit_resumes: FxHashSet::default(),
             link_blocks: Vec::new(),
             region_dispatch: [None; 2],
             pinned_slots,
@@ -1819,14 +1819,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             link_cell_flags,
             callret_flags,
             side_stack_flags,
-            return_pads: HashMap::new(),
+            return_pads: FxHashMap::default(),
             link_sites: Vec::new(),
-            link_cell_by_target: HashMap::new(),
+            link_cell_by_target: FxHashMap::default(),
             link_cell_base: None,
             data_objects: Vec::new(),
-            data_refs: HashMap::new(),
+            data_refs: FxHashMap::default(),
             const_data_flags,
-            written_slots: HashSet::new(),
+            written_slots: FxHashSet::default(),
             sync_prune_disabled: false,
             ctx_stores: Vec::new(),
             ctx_loads: Vec::new(),
@@ -1914,48 +1914,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             }
         }
 
-        // Dropping stores, dead params and loads unlock each other, so run to a fixpoint.
-        let mut loads = loads;
-        loop {
-            let dropped = self.drop_unused_ctx_loads(&mut loads);
-            let unhooked = dce::remove_dead_block_params(&mut self.builder.func);
-            if !dropped && !unhooked {
-                break;
-            }
-        }
-    }
-
-    /// Remove recorded loads nothing reads. Safe because they are `notrap`; asks the IR,
-    /// not a frontend read set.
-    fn drop_unused_ctx_loads(&mut self, loads: &mut Vec<Inst>) -> bool {
-        let func = &mut *self.builder.func;
-        // Bitset, not `HashSet`: hashing `Value` showed up in profiles (see `crate::core::dce`).
-        let mut used: EntitySet<Value> = EntitySet::with_capacity(func.dfg.num_values());
-        for block in func.layout.blocks() {
-            for inst in func.layout.block_insts(block) {
-                for arg in func.dfg.inst_values(inst) {
-                    used.insert(func.dfg.resolve_aliases(arg));
-                }
-            }
-        }
-        let mut dropped = false;
-        loads.retain(|&inst| {
-            if func.layout.inst_block(inst).is_none() {
-                return false;
-            }
-            let dead = func
-                .dfg
-                .inst_results(inst)
-                .iter()
-                .all(|&v| !used.contains(func.dfg.resolve_aliases(v)));
-            if dead {
-                func.dfg.clear_results(inst);
-                func.layout.remove_inst(inst);
-                dropped = true;
-            }
-            !dead
-        });
-        dropped
+        dce::remove_dead_params_and_loads(self.builder.func, &loads);
     }
 
     fn ctx_field_flags(&self, offset: i32) -> MemFlagsData {
@@ -2545,7 +2504,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// block leader, so every instruction in it was going to run anyway.
     fn interpreted_run(
         &self,
-        decoded: &mut HashMap<u64, A::Instr>,
+        decoded: &mut FxHashMap<u64, A::Instr>,
         bytes: &[u8],
         start: u64,
     ) -> (u64, u64) {
@@ -2575,7 +2534,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// The instruction at in-region `addr`, decoding it on first use.
     fn decode_cached<'d>(
         &self,
-        decoded: &'d mut HashMap<u64, A::Instr>,
+        decoded: &'d mut FxHashMap<u64, A::Instr>,
         bytes: &[u8],
         addr: u64,
     ) -> Option<&'d A::Instr> {
@@ -3905,7 +3864,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         // Address-keyed decoding lets a branch into the middle of an instruction decode fresh
         // there (sub-encoded/overlapping instructions). A linear sweep per covered range primes
         // it, then a worklist follows control flow.
-        let mut decoded: HashMap<u64, A::Instr> = HashMap::new();
+        let mut decoded: FxHashMap<u64, A::Instr> = FxHashMap::default();
         for range in &self.covered {
             let (lo, hi) = ((range.start - ip) as usize, (range.end - ip) as usize);
             for inst in A::decode_region(&bytes[lo..hi], range.start) {
@@ -3918,7 +3877,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.jump_tables = A::jump_table_targets(bytes, ip, &self.config.segments);
         }
 
-        let mut leaders: HashSet<u64> = self.entries().into_iter().collect();
+        let mut leaders: FxHashSet<u64> = self.entries().into_iter().collect();
         let mut work: Vec<u64> = decoded.keys().copied().collect();
         work.extend(&leaders);
         // Host resume points are leaders before discovery so code reachable from them is found too.
@@ -3931,8 +3890,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             }
         }
         // Always dispatchable: the host can't name them.
-        let mut call_entries: HashSet<u64> = HashSet::new();
-        let mut processed: HashSet<u64> = HashSet::new();
+        let mut call_entries: FxHashSet<u64> = FxHashSet::default();
+        let mut processed: FxHashSet<u64> = FxHashSet::default();
 
         while let Some(addr) = work.pop() {
             if !self.in_region(addr) {
@@ -4030,7 +3989,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     // Leaves can forward the bank untouched. Host calls would spill it.
-    fn keep_vectors(&self, decoded: &HashMap<u64, A::Instr>) -> bool {
+    fn keep_vectors(&self, decoded: &FxHashMap<u64, A::Instr>) -> bool {
         let mut returns = false;
         let mut calls = false;
         let mut vectors = 0u16;
@@ -4399,7 +4358,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.clear_source_loc();
         self.fill_region_dispatches()?;
 
-        let mut processed_blocks = HashSet::new();
+        let mut processed_blocks = FxHashSet::default();
         // **Sorted**, load-bearing: `HashMap` order is per-instance and would permute block
         // numbering and link-cell indices, costing reproducibility.
         let mut all_offsets: Vec<u64> = self.blocks.keys().cloned().collect();
