@@ -91,30 +91,33 @@ fn vector_copy_keeps_fences_and_stores_full_width_without_atomics() {
         0xf3, 0x0f, 0x7f, 0x07, // movdqu [rdi], xmm0
         0x48, 0xff, 0xc9, 0x75, 0xf3, 0xcc, // dec rcx; jnz; int3
     ];
-    let config = LifterConfig {
-        total_store_order: true,
-        use_vector_xmm: true,
-        ..LifterConfig::default()
-    };
-    let f = lift_to_function::<X86_64>(&bytes, 0x1000, config).unwrap();
-    let mut stores = Vec::new();
-    let mut fenced = false;
-    for inst in f.layout.blocks().flat_map(|b| f.layout.block_insts(b)) {
-        let op = f.dfg.insts[inst].opcode();
-        fenced |= op == Opcode::Fence;
-        if matches!(op, Opcode::Store | Opcode::AtomicStore)
-            && f.dfg.insts[inst].alias_region(&f.dfg).is_some_and(|r| {
-                f.dfg.alias_regions[r].user_id == microlift::core::alias::GUEST_MEMORY_ID
-            })
-        {
-            stores.push((op, f.dfg.value_type(f.dfg.inst_args(inst)[0])));
+    for interruptible_loops in [false, true] {
+        let config = LifterConfig {
+            total_store_order: true,
+            use_vector_xmm: true,
+            interruptible_loops,
+            ..LifterConfig::default()
+        };
+        let f = lift_to_function::<X86_64>(&bytes, 0x1000, config).unwrap();
+        let mut stores = Vec::new();
+        let mut fenced = false;
+        for inst in f.layout.blocks().flat_map(|b| f.layout.block_insts(b)) {
+            let op = f.dfg.insts[inst].opcode();
+            fenced |= op == Opcode::Fence;
+            if matches!(op, Opcode::Store | Opcode::AtomicStore)
+                && f.dfg.insts[inst].alias_region(&f.dfg).is_some_and(|r| {
+                    f.dfg.alias_regions[r].user_id == microlift::core::alias::GUEST_MEMORY_ID
+                })
+            {
+                stores.push((op, f.dfg.value_type(f.dfg.inst_args(inst)[0])));
+            }
         }
+        assert!(fenced);
+        assert_eq!(
+            stores,
+            [(Opcode::Store, types::I128), (Opcode::Store, types::I64X2)],
+            "{}",
+            f.display()
+        );
     }
-    assert!(fenced);
-    assert_eq!(
-        stores,
-        [(Opcode::Store, types::I128), (Opcode::Store, types::I64X2)],
-        "{}",
-        f.display()
-    );
 }

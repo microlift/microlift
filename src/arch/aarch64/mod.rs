@@ -199,6 +199,11 @@ impl GuestArch for Aarch64 {
         lifter.fault_state()
     }
 
+    fn flag_vars(state: &Self::RegState) -> Vec<Variable> {
+        let encoded = state.lazy_flags.into_iter().flatten();
+        state.flags.into_iter().chain(encoded).collect()
+    }
+
     fn context_ptr_var(state: &Self::RegState) -> Variable {
         state.context_ptr
     }

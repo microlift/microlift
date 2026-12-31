@@ -22,26 +22,7 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
         return;
     }
 
-    // A block parameter depends on every incoming argument.
-    let mut incoming: dce::Lists<Value, Value> = dce::Lists::with_capacity(func.dfg.num_values());
-    for block in func.layout.blocks() {
-        for inst in func.layout.block_insts(block) {
-            for call in func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                let params = func.dfg.block_params(call.block(&func.dfg.value_lists));
-                for (&param, arg) in params.iter().zip(call.args(&func.dfg.value_lists)) {
-                    if let Some(value) = arg.as_value() {
-                        incoming.push(
-                            func.dfg.resolve_aliases(param),
-                            func.dfg.resolve_aliases(value),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
+    let incoming = incoming_arguments(func);
     let mut candidates = EntitySet::<Inst>::new();
     let mut seen = EntitySet::<Value>::new();
     let mut work = flags.to_vec();
@@ -121,6 +102,78 @@ pub(crate) fn eliminate(func: &mut Function, flags: &[Value], native_fp: bool) {
         }
     }
     dce::remove_dead_block_params(func);
+}
+
+/// What each block parameter depends on: every argument it is passed.
+fn incoming_arguments(func: &Function) -> dce::Lists<Value, Value> {
+    let mut incoming = dce::Lists::with_capacity(func.dfg.num_values());
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            for call in func.dfg.insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let params = func.dfg.block_params(call.block(&func.dfg.value_lists));
+                for (&param, arg) in params.iter().zip(call.args(&func.dfg.value_lists)) {
+                    if let Some(value) = arg.as_value() {
+                        incoming.push(
+                            func.dfg.resolve_aliases(param),
+                            func.dfg.resolve_aliases(value),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    incoming
+}
+
+/// Settles `reads`, each an integer identity on a flag value: its operand if anything else
+/// needs that, and otherwise zero, so that the read alone keeps no flag computed.
+///
+/// Must run after all blocks are sealed.
+pub(crate) fn settle_optional_reads(func: &mut Function, reads: &[Inst], native_fp: bool) {
+    if reads.is_empty() {
+        return;
+    }
+    let incoming = incoming_arguments(func);
+    let mut optional = EntitySet::<Inst>::new();
+    optional.extend(reads.iter().copied());
+    let mut work = Vec::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if !optional.contains(inst) && !removable(func, inst, native_fp) {
+                work.extend_from_slice(func.dfg.inst_args(inst));
+            }
+        }
+    }
+    let mut live = EntitySet::<Value>::new();
+    while let Some(value) = work.pop() {
+        let value = func.dfg.resolve_aliases(value);
+        if !live.insert(value) {
+            continue;
+        }
+        match func.dfg.value_def(value) {
+            ValueDef::Result(inst, _) if !optional.contains(inst) => {
+                work.extend_from_slice(func.dfg.inst_args(inst));
+            }
+            ValueDef::Param(_, _) => work.extend(incoming.iter(value)),
+            _ => {}
+        }
+    }
+    for &inst in reads {
+        let read = func.dfg.first_result(inst);
+        let value = func.dfg.resolve_aliases(func.dfg.inst_args(inst)[0]);
+        if live.contains(value) {
+            func.layout.remove_inst(inst);
+            func.dfg.clear_results(inst);
+            func.dfg.change_to_alias(read, value);
+        } else {
+            func.dfg.insts[inst] = InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm: 0.into(),
+            };
+        }
+    }
 }
 
 /// The arithmetic an overflow op computes; its signed and unsigned forms share it.
@@ -319,6 +372,28 @@ mod tests {
             .flat_map(|b| func.layout.block_insts(b))
             .filter(|&i| func.dfg.insts[i].opcode() == opcode)
             .count()
+    }
+
+    #[test]
+    fn an_optional_read_keeps_no_flag_computed() {
+        for needed in [false, true] {
+            let mut read = None;
+            let (mut func, flags) = function(|b| {
+                let x = b.block_params(b.current_block().unwrap())[0];
+                let flag = b.ins().bxor_imm_u(x, 16);
+                let optional = b.ins().band(flag, flag);
+                read = b.func.dfg.value_def(optional).inst();
+                let kept = if needed { flag } else { x };
+                let sum = b.ins().iadd(kept, optional);
+                b.ins().return_(&[sum]);
+                vec![flag]
+            });
+            settle_optional_reads(&mut func, &[read.unwrap()], false);
+            eliminate(&mut func, &flags, false);
+            check(&func);
+            assert_eq!(count(&func, Opcode::Bxor), usize::from(needed));
+            assert_eq!(count(&func, Opcode::Band), 0);
+        }
     }
 
     #[test]

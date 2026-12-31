@@ -52,6 +52,10 @@ An exit whose destination is known at lift time gets its own `BlockLinkEntry`, i
 
 A region lifted with `supersedable` checks, on every entry, a flag the host sets once it has replaced the region (`Translation::supersede`), and exits with `TransferKind::Superseded` if set. A thread that only ever links then still reaches the replacement. It takes link cell 0, so it needs `link_cells` and `block_link`, or it is inert.
 
+## Interrupting loops: `interruptible_loops`
+
+A null `ctx.link_table` ends a chain of probes, but not a loop inside a region or one closed by a link cell. With `interruptible_loops`, loop heads count turns in a register, load the table every `INTERRUPT_LOOP_EVERY` turns and exit with `TransferKind::Interrupted` if it is null, and a static jump backwards out of the region checks it before taking its cell. A host can then stop a guest from a signal handler by nulling the table. It must enter with a table set, or a loop never goes around.
+
 ## Rules
 
 * `emit_exit(&LinkableExit)` terminates every linkable exit after `sync_registers`. Pinned, the exit details are stored only on paths that return to the host. An exit whose details are already stored uses `emit_recorded_exit`. Things the host must handle first keep using `return_`.

@@ -219,6 +219,12 @@ impl GuestArch for X86_64 {
         }
     }
 
+    fn flag_vars(state: &Self::RegState) -> Vec<Variable> {
+        let decoded = lazy_flags::ENCODED.iter().map(|flag| state.flags[flag]);
+        let encoded = state.lazy_flags.iter().flat_map(|v| [v.kc, v.a, v.b]);
+        decoded.chain(encoded).collect()
+    }
+
     fn context_ptr_var(state: &Self::RegState) -> Variable {
         state.context_ptr
     }

@@ -90,6 +90,11 @@ pub const SUPERSEDE_CELL: usize = 0;
 /// loop, this often: a loop about to end is not worth the lift that would take it over.
 pub const LEAVE_LOOP_AFTER: u64 = 1 << 14;
 
+/// How many turns a loop makes between looks at the link table
+/// ([`LifterConfig::interruptible_loops`](crate::core::LifterConfig::interruptible_loops)); a
+/// power of two. A load every turn is slow between the fences of total store order.
+pub const INTERRUPT_LOOP_EVERY: u64 = 1 << 6;
+
 /// Symbol name of a region's zero-initialised link-cell array.
 pub const CELL_SYMBOL: &str = "lifted_cells";
 

@@ -112,6 +112,7 @@ impl LifterConfig {
             side_stack,
             direct_entries,
             supersedable,
+            interruptible_loops,
             optimizations,
             live_immediates,
             fault_states,
@@ -151,6 +152,7 @@ impl LifterConfig {
         side_stack.hash(&mut hasher);
         direct_entries.hash(&mut hasher);
         supersedable.hash(&mut hasher);
+        interruptible_loops.hash(&mut hasher);
         optimizations.hash(&mut hasher);
         fault_states.hash(&mut hasher);
         hasher.finish()

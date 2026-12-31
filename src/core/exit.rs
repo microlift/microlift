@@ -190,6 +190,14 @@ pub enum TransferKind {
     ///
     /// [`LifterConfig::supersedable`]: crate::core::LifterConfig::supersedable
     Superseded = 9,
+    /// The host took the link table away, and a loop was about to go around
+    /// ([`LifterConfig::interruptible_loops`]).
+    ///
+    /// PC is the head of the loop; the host continues there once it has done what it
+    /// stopped the guest for.
+    ///
+    /// [`LifterConfig::interruptible_loops`]: crate::core::LifterConfig::interruptible_loops
+    Interrupted = 10,
 }
 
 impl TryFrom<u32> for TransferKind {
@@ -216,6 +224,8 @@ impl TryFrom<u32> for TransferKind {
             Ok(Self::IndirectCall)
         } else if value == Self::Superseded as u32 {
             Ok(Self::Superseded)
+        } else if value == Self::Interrupted as u32 {
+            Ok(Self::Interrupted)
         } else {
             Err(())
         }
@@ -235,6 +245,7 @@ impl std::fmt::Display for TransferKind {
             TransferKind::NoResumePoint => "no-resume-point",
             TransferKind::IndirectCall => "indirect-call",
             TransferKind::Superseded => "superseded",
+            TransferKind::Interrupted => "interrupted",
         })
     }
 }
@@ -347,6 +358,10 @@ mod tests {
         assert_eq!(
             TransferKind::try_from(TransferKind::Superseded as u32),
             Ok(TransferKind::Superseded)
+        );
+        assert_eq!(
+            TransferKind::try_from(TransferKind::Interrupted as u32),
+            Ok(TransferKind::Interrupted)
         );
     }
 

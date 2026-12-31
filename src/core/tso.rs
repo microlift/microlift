@@ -218,17 +218,21 @@ pub fn order_accesses(
 fn order_vector_copies(func: &mut Function, cfg: &ControlFlowGraph, guest: AliasRegion) {
     use cranelift_codegen::ir::types;
 
+    let quiet = |block: Block| {
+        let mut insts = func.layout.block_insts(block);
+        insts.all(|i| func.dfg.insts[i].alias_region(&func.dfg) != Some(guest))
+    };
     let mut stores = Vec::new();
     for block in func.layout.blocks() {
-        if !cfg.succ_iter(block).any(|succ| {
-            succ == block || {
-                let mut edge = func.layout.block_insts(succ);
-                edge.next()
-                    .is_some_and(|i| func.dfg.insts[i].opcode() == Opcode::Jump)
-                    && edge.next().is_none()
-                    && cfg.succ_iter(succ).next() == Some(block)
-            }
-        }) {
+        // The way back may pass a block that carries arguments and a check at the loop's head.
+        let loops = cfg.succ_iter(block).any(|succ| {
+            succ == block
+                || quiet(succ)
+                    && cfg.succ_iter(succ).any(|next| {
+                        next == block || quiet(next) && cfg.succ_iter(next).any(|b| b == block)
+                    })
+        });
+        if !loops {
             continue;
         }
         let mut load = None;
