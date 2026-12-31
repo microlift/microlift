@@ -97,6 +97,20 @@ pub(crate) fn shift_round(
     }
 }
 
+/// Whether a result whose biased exponent `exp` makes it `subnormal` is still below the smallest
+/// normal once rounded as if the exponent had no limit, which `carried` to a power of two or not.
+/// That is what x86 calls tiny.
+pub(crate) fn tiny_after_rounding(
+    b: &mut FunctionBuilder,
+    subnormal: Value,
+    exp: Value,
+    carried: Value,
+) -> Value {
+    let just_below = b.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+    let reaches_normal = b.ins().band(just_below, carried);
+    b.ins().band_not(subnormal, reaches_normal)
+}
+
 pub(super) struct Wide {
     pub sign: Value,
     /// Biased, possibly outside the representable range.
@@ -159,8 +173,8 @@ impl Wide {
         let rounded = shift_round(b, mant, tail, shift, sign, rc);
         let sig = b.ins().ishl(rounded.value, drop);
         let wrapped = b.ins().icmp_imm_s(IntCC::Equal, sig, 0);
-        let tiny = b.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 1);
-        let carry = b.ins().band_not(wrapped, tiny);
+        let below = b.ins().icmp_imm_s(IntCC::SignedLessThan, exp, 1);
+        let carry = b.ins().band_not(wrapped, below);
         let msb = b.ins().iconst(types::I64, INT_BIT);
         let sig = b.ins().select(carry, msb, sig);
         let carry = b.ins().uextend(types::I32, carry);
@@ -183,6 +197,10 @@ impl Wide {
         let ov_flags = flag(b, infinity, C1);
         let ov_flags = b.ins().bor_imm_u(ov_flags, OVERFLOW | INEXACT);
         let inexact = b.ins().icmp_imm_s(IntCC::NotEqual, rounded.flags, 0);
+        let unbounded = shift_round(b, mant, tail, drop, sign, rc);
+        let unbounded = b.ins().ishl(unbounded.value, drop);
+        let carried = b.ins().icmp_imm_s(IntCC::Equal, unbounded, 0);
+        let tiny = tiny_after_rounding(b, below, exp, carried);
         let underflow = b.ins().band(tiny, inexact);
         let uf_flags = flag(b, underflow, UNDERFLOW);
         let flags = b.ins().bor(rounded.flags, uf_flags);

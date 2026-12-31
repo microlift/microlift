@@ -246,9 +246,10 @@ impl<A: GuestArch> LiftEngine<'_, A> {
         let miss = self.builder.create_block();
         self.builder.ins().brif(matches, hit, &[], miss, &[]);
         self.builder.seal_block(hit);
-        self.builder.seal_block(miss);
 
         self.builder.switch_to_block(hit);
+        self.emit_interrupted_return(miss);
+        self.builder.seal_block(miss);
         self.count_return(config, offsets.matched);
         // The continuation may dispatch on the PC, and a pad that cannot link reports it.
         let ctx_ptr = self.builder.use_var(A::context_ptr_var(&self.state));

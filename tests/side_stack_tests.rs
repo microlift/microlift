@@ -5,6 +5,8 @@
 use std::sync::{Arc, RwLock};
 
 use cranelift_codegen::settings::{self, Configurable};
+use microlift::arch::aarch64::Aarch64;
+use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::x86_64::X86_64;
 use microlift::arch::x86_64::context::RegisterContext;
 use microlift::arch::x86_64::pin;
@@ -12,8 +14,8 @@ use microlift::backend::CraneliftBackend;
 use microlift::core::bridge::{BridgeImport, RESUME_CALLED};
 use microlift::core::exit::{ExitReason, TransferKind};
 use microlift::core::link::BlockLinkConfig;
-use microlift::core::pin::PinnedAbi;
-use microlift::core::sidestack::{SideStackConfig, SideStackEntry};
+use microlift::core::pin::{PinnedAbi, PinnedReg};
+use microlift::core::sidestack::{PAIR_SIZE, SideStackConfig, SideStackEntry};
 use microlift::core::split::SplitConfig;
 use microlift::core::{AddressMode, LifterConfig, lift_to_code};
 use microlift::cranelift_codegen;
@@ -210,6 +212,71 @@ fn a_return_reaches_its_caller_without_a_link_row() {
             }
         }
     }
+}
+
+#[test]
+fn a_loop_around_a_call_stops_once_the_table_is_gone() {
+    // again: call CALLEE ; jmp again
+    let caller = [0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xEB, 0xF9];
+    #[rustfmt::skip]
+    let callee = [
+        0x48, 0xFF, 0xC9,  // dec rcx
+        0x78, 0x06,        // js missed
+        0x75, 0x03,        // jnz out
+        0x48, 0x89, 0x07,  // mov [rdi], rax
+        0xC3,              // out: ret
+        0x0F, 0xA2,        // missed: cpuid
+        0xC3,              // ret
+    ];
+    for config in configs() {
+        let config = LifterConfig {
+            interruptible_loops: true,
+            ..config
+        };
+        let mut guest = Guest::new(&config, &[(&caller, CALLER), (&callee, CALLEE)]);
+        guest.runtime.ctx.rcx = 3;
+        guest.runtime.ctx.rdi = &raw mut guest.runtime.ctx.link_table as u64;
+        let top = guest.runtime.ctx.side_stack;
+        let step = guest.step();
+        assert_eq!(step, Step::Exit(ExitReason::UnknownJump), "{}", guest.at());
+        let ctx = &guest.runtime.ctx;
+        assert_eq!((ctx.rip, ctx.rcx), (RESUME, 0));
+        assert_eq!(ctx.side_stack, top, "out of step");
+    }
+}
+
+/// The interrupted `BL` pushes an empty pair, as any call that does not link.
+#[test]
+fn an_interrupted_aarch64_call_stays_in_step() {
+    // str xzr, [x1] ; bl CALLER
+    let words: [u32; 2] = [0xF900_003F, 0x97FF_FBFF];
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let table = BlockLinkConfig::new(16).pinned(PinnedAbi::new().with(PinnedReg::gpr(0)));
+    let config = LifterConfig {
+        block_link: Some(table),
+        interruptible_loops: true,
+        ..config()
+    };
+    let code = lift_to_code::<Aarch64>(&bytes, CALLEE, config.clone()).unwrap();
+    let mut plain = settings::builder();
+    plain.set("enable_pinned_reg", "true").unwrap();
+    let module = CraneliftBackend::with_flags(settings::Flags::new(plain), &[]).unwrap();
+    let cache = Arc::new(RwLock::new(CodeCache::new()));
+    let ctx = Aarch64RegisterContext::new();
+    let mut runtime = ThreadRuntime::with_context(ctx, table, Arc::clone(&cache))
+        .with_side_stack(config.side_stack.unwrap());
+    let region = Translation::compile_with(code, CALLEE, module).unwrap();
+    let region = cache.write().unwrap().insert(region);
+    assert!(runtime.publish_at(&region, CALLEE));
+    runtime.ctx.pc = CALLEE;
+    runtime.ctx.x[1] = &raw mut runtime.ctx.link_table as u64;
+    let top = runtime.ctx.side_stack;
+    // SAFETY: compiled above for this context and table.
+    let step = unsafe { runtime.step() };
+    assert_eq!(step, Step::Exit(ExitReason::UnknownJump));
+    assert_eq!(runtime.ctx.pc, CALLER);
+    let config = config.side_stack.unwrap();
+    assert_eq!(runtime.ctx.side_stack, config.step(top, -(PAIR_SIZE as i64)));
 }
 
 #[test]

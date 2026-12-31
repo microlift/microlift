@@ -100,6 +100,10 @@ pub trait GuestArch: Sized {
         None
     }
 
+    /// Whether a call stores its return address on the guest stack, so that calls which never
+    /// return run out of it.
+    const CALLS_USE_STACK: bool;
+
     /// Side-stack field, or `None`, which makes [`LifterConfig::side_stack`] inert.
     fn side_stack_offsets() -> Option<sidestack::SideStackOffsets> {
         None
@@ -258,6 +262,12 @@ pub trait GuestArch: Sized {
 
     /// Whether `i` may access memory, and so fault ([`LifterConfig::fault_states`]).
     fn may_fault(_i: &Self::Instr) -> bool {
+        false
+    }
+
+    /// Whether the lift of `i` calls [`LiftEngine::note_fault_state`] itself, as one must that
+    /// can fault with only a part of its work done.
+    fn notes_fault_states(_i: &Self::Instr) -> bool {
         false
     }
 
@@ -1335,7 +1345,8 @@ pub struct LifterConfig {
     /// Leave a loop with `TransferKind::Interrupted` once the context's link table is null,
     /// so a host can stop a guest that never leaves translated code: nulling the table is
     /// async-signal-safe. Checked every [`link::INTERRUPT_LOOP_EVERY`] turns of the loops in a
-    /// function, and on a jump back to code outside it, which exits as it would without a link.
+    /// function, and on a predicted return or a jump back to code outside it, which exit as
+    /// they would without a link.
     ///
     /// The host must enter with a table, even without [`block_link`](Self::block_link), or
     /// the guest makes no progress.
@@ -1569,6 +1580,8 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     live_immediates: Vec<Range<u64>>,
     /// See [`flags::settle_optional_reads`].
     optional_flag_reads: Vec<Inst>,
+    /// Turns of the loops since the region was entered, if they check for an interrupt.
+    loop_turns: Option<Variable>,
     /// The guest state before each instruction that may fault ([`LifterConfig::fault_states`]).
     fault_recorder: fault::Recorder,
     /// What [`Self::finish`] made of `fault_recorder`.
@@ -1796,6 +1809,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             covered: Vec::new(),
             live_immediates: Vec::new(),
             optional_flag_reads: Vec::new(),
+            loop_turns: None,
             fault_recorder: fault::Recorder::default(),
             fault_points: fault::FaultPoints::default(),
             current_ip: 0,
@@ -2407,6 +2421,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             };
             self.builder.switch_to_block(block);
             self.visited_blocks.insert(block);
+            A::block_started(self);
             let target = self.builder.block_params(block)[0];
 
             // A part serves the returns of its own calls; any other is a link. Under a side
@@ -2421,9 +2436,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             if !links {
                 let target_offset = self.to_lift_offset(target);
                 let external = self.builder.create_block();
-                self.emit_region_switch(target_offset, external, |lifter, offset| {
+                self.emit_region_switch(target, target_offset, external, |lifter, offset| {
                     !returns_only || lifter.internal_returns.contains(&offset)
-                });
+                })?;
                 self.builder.switch_to_block(external);
                 self.builder.seal_block(external);
             }
@@ -2528,6 +2543,18 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     ) -> crate::Result<()> {
         let offset = A::callback_offsets().interpreter_fallback;
         self.emit_callback(offset, pc, resume, &[instructions])
+    }
+
+    /// Record the guest state now as the one a fault in the instruction at `va` reports, if
+    /// [`LifterConfig::fault_states`] asks for it.
+    pub fn note_fault_state(&mut self, va: u64) {
+        if !self.config.fault_states {
+            return;
+        }
+        let state = A::fault_state(self);
+        let block = (self.builder.current_block()).expect("an instruction is lifted into a block");
+        let place = fault::Place::new(block, self.builder.func);
+        self.fault_recorder.note(va, place, state);
     }
 
     /// The end and length of the interpreted run starting at `start`.
@@ -3025,10 +3052,11 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// that starts there, else `external`.
     fn emit_region_switch(
         &mut self,
+        target: Value,
         rel: Value,
         external: Block,
         serves: impl Fn(&Self, u64) -> bool,
-    ) {
+    ) -> crate::Result<()> {
         let span = self.lift_end.wrapping_sub(self.lift_base);
         let inside = self.builder.create_block();
         let outside =
@@ -3039,6 +3067,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
         self.builder.switch_to_block(inside);
         self.builder.seal_block(inside);
+        // Any of the blocks may be behind the jump.
+        self.emit_loop_checks(|_| target)?;
         let mut switch = Switch::new();
         // Sorted: `HashMap` order is per-instance and `Switch::emit` follows insertion order.
         let mut arms: Vec<(u64, Block)> = self
@@ -3052,6 +3082,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             switch.set_entry(self.dispatch_key(offset), block);
         }
         switch.emit(&mut self.builder, rel, external);
+        Ok(())
     }
 
     /// Whether this lift emits link probes at all.
@@ -3134,9 +3165,10 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
 
     /// At the head of a loop, exit with `TransferKind::Superseded` if the host has replaced
     /// this region and the loop goes on; see [`link::LEAVE_LOOP_AFTER`].
-    fn emit_loop_supersede_check(&mut self, va: u64) -> crate::Result<()> {
-        self.current_ip = va;
-        self.set_source_loc(va);
+    fn emit_loop_supersede_check(
+        &mut self,
+        pc: impl FnOnce(&mut Self) -> Value,
+    ) -> crate::Result<()> {
         let (superseded, entered) = self.count_entry();
         let replaced = self.builder.create_block();
         let exit = self.builder.create_block();
@@ -3156,7 +3188,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.builder.switch_to_block(exit);
         self.visited_blocks.insert(exit);
         self.builder.set_cold_block(exit);
-        let pc = self.runtime_addr(va);
+        let pc = pc(self);
         A::sync_to_context(self, Some(pc), ExitReason::UnknownJump)?;
         self.write_exit_code(TransferKind::Superseded as u32);
         self.emit_host_return();
@@ -3173,6 +3205,27 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             return None;
         }
         Some(A::block_link_offsets()?.table)
+    }
+
+    /// Leave for `declined` instead of taking a predicted return if the host nulled the link
+    /// table: the ordinary exit there finds it null too, and returns to the host.
+    fn emit_interrupted_return(&mut self, declined: Block) {
+        if let Some(offset) = self.interrupt_offset() {
+            let stay = self.emit_interrupted_branch(offset);
+            self.builder.ins().jump(declined, &[]);
+            self.builder.switch_to_block(stay);
+        }
+    }
+
+    /// Check for the host having interrupted or superseded a loop that goes on at `pc`.
+    fn emit_loop_checks(&mut self, pc: impl Fn(&mut Self) -> Value) -> crate::Result<()> {
+        if let (Some(offset), Some(turns)) = (self.interrupt_offset(), self.loop_turns) {
+            self.emit_loop_interrupt_check(&pc, offset, turns)?;
+        }
+        if self.config.supersedable && self.link_cells() {
+            self.emit_loop_supersede_check(&pc)?;
+        }
+        Ok(())
     }
 
     /// Branch on whether the host took the link table at `offset` away, leaving the builder
@@ -3198,16 +3251,14 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     /// FIXME (ACCURACY): flags the guest overwrites before it reads them are zero in the
     /// context then, not what it last computed. A guest signal handler can see that.
     ///
-    /// The count starts over in each function, but control cannot go around through others
-    /// for ever unseen: some static exit on the way must go back, and checks.
+    /// The count starts over in each function, so whatever takes control around through others
+    /// checks on its own: static exits that go back, and predicted returns.
     fn emit_loop_interrupt_check(
         &mut self,
-        va: u64,
+        pc: impl FnOnce(&mut Self) -> Value,
         offset: i32,
         turns: Variable,
     ) -> crate::Result<()> {
-        self.current_ip = va;
-        self.set_source_loc(va);
         let count = self.builder.use_var(turns);
         let count = self.builder.ins().iadd_imm_s(count, 1);
         self.builder.def_var(turns, count);
@@ -3229,7 +3280,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.optional_flag_reads
                 .extend(self.builder.func.dfg.value_def(read).inst());
         }
-        let pc = self.runtime_addr(va);
+        let pc = pc(self);
         A::sync_to_context(self, Some(pc), ExitReason::UnknownJump)?;
         self.write_exit_code(TransferKind::Interrupted as u32);
         self.emit_host_return();
@@ -3246,7 +3297,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     /// Where control goes back to in the region: the head of every loop that is not closed by
-    /// a return, and perhaps more.
+    /// a region dispatch, which checks on its own, and perhaps more.
     fn loop_heads(&self, decoded: &FxHashMap<u64, A::Instr>) -> FxHashSet<u64> {
         let mut heads = FxHashSet::default();
         for (&va, inst) in decoded {
@@ -3523,12 +3574,16 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let index = self.link_cell_for(target, kind);
         let unrecorded = self.record_unless_pinned(exit);
         // A cell is taken whether or not there is a link table, and may close a loop unless
-        // it goes past all the code here. A loop of calls alone runs out of stack.
+        // it goes past all the code here. A loop of calls that push runs out of stack.
+        let runs_out = A::CALLS_USE_STACK && exit.kind == Some(TransferKind::DirectCall);
         if let Some(offset) = self.interrupt_offset()
             && self.covered.last().is_some_and(|code| target < code.end)
-            && exit.kind != Some(TransferKind::DirectCall)
+            && !runs_out
         {
             let stay = self.emit_interrupted_branch(offset);
+            if exit.call.is_some() {
+                self.push_empty_pair();
+            }
             if let Some(exit) = unrecorded {
                 self.record_exit(exit);
             }
@@ -3706,6 +3761,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             .iadd_imm_s(off, crate::core::callret::FRAME_SIZE as i64);
         let next = self.builder.ins().band_imm_u(next, config.mask());
         self.ctx_store(next, ctx_ptr, offsets.offset);
+        self.emit_interrupted_return(slow);
         let cell =
             self.builder
                 .ins()
@@ -4240,17 +4296,17 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let start_block = self.get_block(entries[0]);
 
         let supersedable = self.config.supersedable && self.link_cells();
-        let interruptible = self.interrupt_offset();
-        let loop_heads = match supersedable || interruptible.is_some() {
+        let interruptible = self.interrupt_offset().is_some();
+        let loop_heads = match supersedable || interruptible {
             true => self.loop_heads(&decoded),
             false => FxHashSet::default(),
         };
-        let interruptible = interruptible.map(|offset| {
+        if interruptible {
             let turns = self.builder.declare_var(types::I32);
             let none = self.builder.ins().iconst(types::I32, 0);
             self.builder.def_var(turns, none);
-            (offset, turns)
-        });
+            self.loop_turns = Some(turns);
+        }
 
         // The dispatch is emitted after phase 2, which registers resumable-exit points. Until
         // then the entry jumps to an empty block; the jump folds away.
@@ -4274,12 +4330,9 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             self.block_terminated = false;
             A::block_started(self);
             if loop_heads.contains(&leader) {
-                if let Some((offset, turns)) = interruptible {
-                    self.emit_loop_interrupt_check(leader, offset, turns)?;
-                }
-                if supersedable {
-                    self.emit_loop_supersede_check(leader)?;
-                }
+                self.current_ip = leader;
+                self.set_source_loc(leader);
+                self.emit_loop_checks(|engine| engine.runtime_addr(leader))?;
             }
 
             let mut cur = leader;
@@ -4351,9 +4404,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
                 let next_ip = A::instr_next_ip(inst);
                 self.set_source_loc(A::instr_ip(inst));
                 self.current_ip = next_ip;
-                if self.config.fault_states && A::may_fault(inst) {
-                    let state = A::fault_state(self);
-                    self.fault_recorder.note(A::instr_ip(inst), state);
+                if A::may_fault(inst) && !A::notes_fault_states(inst) {
+                    self.note_fault_state(A::instr_ip(inst));
                 }
                 A::lift_instruction(self, inst)?;
                 if self.block_terminated {

@@ -182,6 +182,41 @@ fn gradual_underflow_distinguishes_exact_and_inexact_results() {
     assert_eq!(execute(&mut mul, EXTENDED, [INT, 0], ONE), ([INT, 1], DE));
 }
 
+/// Checked against Rosetta. A result is tiny only if it is below the smallest normal once rounded
+/// to its precision with no limit on the exponent.
+#[test]
+fn a_result_that_rounds_up_to_the_smallest_normal_does_not_underflow() {
+    let mut mul = compile(&[0xd8, 0xc9, 0xc3]);
+    const SINGLE: u16 = 0x007f;
+    let half = [INT, 0x3ffe];
+    let below = [u64::MAX, 1];
+    let largest_subnormal = [0x7fff_ff00_0000_0000, 0];
+    for (cw, want) in [
+        (SINGLE, ([INT, 1], PE | C1)),
+        (SINGLE | RC_UP, ([INT, 1], PE | C1)),
+        (SINGLE | RC_DOWN, (largest_subnormal, UE | PE)),
+        // All 64 bits fit in the precision, so only the exponent's limit rounds it up.
+        (EXTENDED, ([INT, 1], UE | PE | C1)),
+    ] {
+        assert_eq!(execute(&mut mul, cw, below, half), want, "{cw:#x}");
+    }
+
+    let mut store = compile(&[0xd9, 0x17, 0xc3]); // fst dword [rdi]
+    let mut out = 0u32;
+    store.ctx.rdi = &mut out as *mut _ as u64;
+    let just_below = 0x3fff - 127;
+    let least_normal = f32::MIN_POSITIVE.to_bits();
+    for (cw, mant, want) in [
+        (EXTENDED, 0xffff_ffff_ff00_0000, (least_normal, PE | C1)),
+        (EXTENDED | RC_DOWN, 0xffff_ffff_ff00_0000, (least_normal - 1, UE | PE)),
+        // Rounds down to 24 bits, but up to the 23 of a subnormal.
+        (EXTENDED, 0xffff_ff40_0000_0000, (least_normal, UE | PE | C1)),
+    ] {
+        let (_, flags) = execute(&mut store, cw, [mant, just_below], ONE);
+        assert_eq!((out, flags), want, "{cw:#x} {mant:#x}");
+    }
+}
+
 #[test]
 fn division_preserves_nan_payload_and_distinguishes_invalid_from_zero_divide() {
     let mut div = compile(&[0xd8, 0xf1, 0xc3]);

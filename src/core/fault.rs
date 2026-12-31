@@ -13,11 +13,14 @@
 
 use std::ops::Range;
 
+use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
-    Endianness, Function, InstructionData, Opcode, Type, Value, ValueDef, ValueLabel,
+    Block, Endianness, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef, ValueLabel,
     ValueLabelAssignments, ValueLabelStart,
 };
-use cranelift_codegen::{CompiledCode, FxHashMap, LabelValueLoc, RegClass, ValueLabelsRanges};
+use cranelift_codegen::{
+    CompiledCode, FxHashMap, FxHashSet, LabelValueLoc, RegClass, ValueLabelsRanges,
+};
 
 use crate::core::srcloc::GuestCodeMap;
 
@@ -27,6 +30,13 @@ use crate::core::srcloc::GuestCodeMap;
 pub struct Field {
     pub offset: u32,
     pub bytes: u8,
+}
+
+impl Field {
+    fn range(self) -> Range<i64> {
+        let start = i64::from(self.offset);
+        start..start + i64::from(self.bytes)
+    }
 }
 
 /// Enough for 32 integer registers, NZCV, TLS and 32 split vector registers.
@@ -168,20 +178,44 @@ enum Recipe {
     },
 }
 
+/// Where in the IR a point is: after the instructions of `block` numbered below `end`. Passes
+/// that delete or add instructions leave it valid.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    block: Block,
+    end: usize,
+}
+
+impl Place {
+    /// The end of `block`, which `func` is being extended at.
+    pub fn new(block: Block, func: &Function) -> Self {
+        Self {
+            block,
+            end: func.dfg.num_insts(),
+        }
+    }
+
+    fn is_after(self, inst: Inst) -> bool {
+        (inst.as_u32() as usize) < self.end
+    }
+}
+
 /// What a lift noted, collected until [`Recorder::finish`].
 #[derive(Debug, Default)]
 pub struct Recorder {
     fields: Vec<Field>,
     /// The instruction each point is before.
     points: Vec<u64>,
+    /// Where each of `points` is.
+    places: Vec<Place>,
     /// `fields.len()` values for each of `points`.
     values: Vec<Value>,
 }
 
 impl Recorder {
-    /// The guest's state before the instruction at `guest_va`, as `(field, value)`, in the
-    /// same field order every time.
-    pub fn note(&mut self, guest_va: u64, state: Vec<(Field, Value)>) {
+    /// The guest's state at `place`, before the instruction at `guest_va`, as `(field, value)`,
+    /// in the same field order every time.
+    pub fn note(&mut self, guest_va: u64, place: Place, state: Vec<(Field, Value)>) {
         let state = &state[..state.len().min(MAX_FIELDS)];
         if self.fields.is_empty() {
             self.fields = state.iter().map(|&(field, _)| field).collect();
@@ -193,6 +227,7 @@ impl Recorder {
                 .eq(self.fields.iter().copied())
         );
         self.points.push(guest_va);
+        self.places.push(place);
         self.values.extend(state.iter().map(|&(_, value)| value));
     }
 
@@ -208,17 +243,23 @@ impl Recorder {
         let mut recipes = FxHashMap::default();
         let mut labelled = Vec::new();
         let width = self.fields.len();
+        let context = ContextFields::new(func, ctx, &self.fields, &self.places);
         let mut origins: Vec<Origin> = Vec::with_capacity(self.values.len());
         for (index, &value) in self.values.iter().enumerate() {
+            let (place, field) = (self.places[index / width], index % width);
             // Most fields hold what they did at the point before.
             if let Some(before) = index.checked_sub(width)
                 && self.values[before] == value
+                && !context.varies(field)
             {
                 origins.push(origins[before]);
                 continue;
             }
             let value = func.dfg.resolve_aliases(value);
-            let origin = origin(func, ctx, self.fields[index % width], value);
+            let mut origin = origin(func, ctx, self.fields[field], value);
+            if matches!(origin, Origin::Context) && !context.holds(field, value, place) {
+                origin = Origin::Value(value);
+            }
             if let Origin::Value(value) = origin {
                 collect(func, value, 0, &mut recipes, &mut labelled);
             }
@@ -247,8 +288,157 @@ fn origin(func: &Function, ctx: Option<Value>, field: Field, value: Value) -> Or
     }
 }
 
-/// A reload of `field` itself: the context holds the value until a sync stores the
-/// variable over it, and a sync stores what the variable holds.
+/// What the context fields hold at each point, as far as loads and stores of them say.
+///
+/// A register can hold what was loaded from its field while the field holds something else: a
+/// bridge call stores registers in between, and the guest can move the loaded value back.
+struct ContextFields {
+    /// By field, each block's loads and stores of it in order, with the value the field then
+    /// holds; `None` where that is no one value. Left out for a field that holds one value.
+    accesses: Vec<FxHashMap<Block, Vec<(Inst, Option<Value>)>>>,
+    /// By field, what it holds where each block starts.
+    entering: Vec<FxHashMap<Block, Option<Value>>>,
+}
+
+impl ContextFields {
+    fn new(func: &Function, ctx: Option<Value>, fields: &[Field], places: &[Place]) -> Self {
+        let cfg = ControlFlowGraph::with_function(func);
+        let mut last = FxHashMap::default();
+        for &place in places {
+            last.insert(place.block, place);
+        }
+        // An exit stores every register, but what no point comes after does not matter.
+        let mut leads_to_point = FxHashSet::default();
+        let mut work: Vec<Block> = last.keys().copied().collect();
+        while let Some(block) = work.pop() {
+            work.extend(
+                (cfg.pred_iter(block).map(|pred| pred.block))
+                    .filter(|&pred| leads_to_point.insert(pred)),
+            );
+        }
+
+        let mut accesses = vec![FxHashMap::<_, Vec<_>>::default(); fields.len()];
+        let mut by_offset: Vec<(Range<i64>, usize)> = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.range(), index))
+            .collect();
+        by_offset.sort_unstable_by_key(|(range, _)| range.start);
+        for block in func.layout.blocks() {
+            let onward = leads_to_point.contains(&block);
+            let last = last.get(&block);
+            if !onward && last.is_none() {
+                continue;
+            }
+            for inst in func.layout.block_insts(block) {
+                if !onward && last.is_some_and(|last| !last.is_after(inst)) {
+                    break;
+                }
+                let Some((range, value)) = context_access(func, ctx, inst) else {
+                    continue;
+                };
+                let first = by_offset.partition_point(|(field, _)| field.end <= range.start);
+                for (field, index) in &by_offset[first..] {
+                    if range.end <= field.start {
+                        break;
+                    }
+                    let held = (*field == range).then_some(value);
+                    accesses[*index]
+                        .entry(block)
+                        .or_default()
+                        .push((inst, held));
+                }
+            }
+        }
+
+        let entry = func.layout.entry_block();
+        let entering = accesses
+            .iter_mut()
+            .map(|accesses| {
+                let mut held = accesses.values().flatten().map(|&(_, held)| held);
+                let first = held.next().flatten();
+                if first.is_some() && held.all(|held| held == first) {
+                    accesses.clear();
+                }
+                match accesses.is_empty() {
+                    true => FxHashMap::default(),
+                    false => entering(&cfg, entry, accesses),
+                }
+            })
+            .collect();
+        Self { accesses, entering }
+    }
+
+    /// Whether `field` may hold different values at different points.
+    fn varies(&self, field: usize) -> bool {
+        !self.accesses[field].is_empty()
+    }
+
+    /// Whether `field` holds `value`, which was loaded from it, at `place`.
+    fn holds(&self, field: usize, value: Value, place: Place) -> bool {
+        if !self.varies(field) {
+            return true;
+        }
+        let before = self.accesses[field]
+            .get(&place.block)
+            .and_then(|accesses| (accesses.iter().rev()).find(|&&(inst, _)| place.is_after(inst)));
+        let held = match before {
+            Some(&(_, held)) => held,
+            None => self.entering[field].get(&place.block).copied().flatten(),
+        };
+        held == Some(value)
+    }
+}
+
+/// What a field holds where each block starts, or `None` where paths disagree.
+fn entering(
+    cfg: &ControlFlowGraph,
+    entry: Option<Block>,
+    accesses: &FxHashMap<Block, Vec<(Inst, Option<Value>)>>,
+) -> FxHashMap<Block, Option<Value>> {
+    let mut entering = FxHashMap::<Block, Option<Value>>::default();
+    let mut work: Vec<(Block, Option<Value>)> =
+        entry.map(|entry| (entry, None)).into_iter().collect();
+    while let Some((block, held)) = work.pop() {
+        let held = match entering.get(&block) {
+            Some(&before) if before == held || before.is_none() => continue,
+            Some(_) => None,
+            None => held,
+        };
+        entering.insert(block, held);
+        let leaving = (accesses.get(&block).and_then(|accesses| accesses.last()))
+            .map_or(held, |&(_, held)| held);
+        work.extend(cfg.succ_iter(block).map(|next| (next, leaving)));
+    }
+    entering
+}
+
+/// The bytes of the context `inst` loads or stores, and the value they then hold.
+fn context_access(func: &Function, ctx: Option<Value>, inst: Inst) -> Option<(Range<i64>, Value)> {
+    let (base, offset, value) = match func.dfg.insts[inst] {
+        InstructionData::Load {
+            opcode: Opcode::Load,
+            arg,
+            offset,
+            ..
+        } => (arg, offset, func.dfg.first_result(inst)),
+        InstructionData::Store {
+            opcode: Opcode::Store,
+            args: [value, base],
+            offset,
+            ..
+        } => (base, offset, func.dfg.resolve_aliases(value)),
+        _ => return None,
+    };
+    if Some(func.dfg.resolve_aliases(base)) != ctx {
+        return None;
+    }
+    let start = i64::from(i32::from(offset));
+    let bytes = i64::from(func.dfg.value_type(value).bytes());
+    Some((start..start + bytes, value))
+}
+
+/// A load of `field` itself.
 fn is_context_load(
     func: &Function,
     ctx: Option<Value>,

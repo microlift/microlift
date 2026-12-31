@@ -282,7 +282,7 @@ impl<'a> Lifter<'a> {
     }
 
     /// Whether a `REP`/`REPE`/`REPNE` prefix is present; iced reports F3 through any of the accessors.
-    fn has_rep_prefix(instruction: &Instruction) -> bool {
+    pub(crate) fn has_rep_prefix(instruction: &Instruction) -> bool {
         instruction.has_rep_prefix()
             || instruction.has_repe_prefix()
             || instruction.has_repne_prefix()
@@ -361,7 +361,7 @@ impl<'a> Lifter<'a> {
         let done_block = self.builder.create_block();
 
         if let (Some(bulk), 8) = (bulk, addr_size) {
-            self.emit_string_bulk(size, bulk, instruction.segment_prefix())?;
+            self.emit_string_bulk(instruction, size, bulk)?;
         }
 
         let count = self.get_reg_val(count_reg)?;
@@ -384,6 +384,7 @@ impl<'a> Lifter<'a> {
             .brif(is_zero, done_block, &[], body_block, &[]);
 
         self.builder.switch_to_block(body_block);
+        self.note_fault_state(instruction.ip());
         body(self, size, addr_size, instruction.segment_prefix())?;
         let cur = self.get_reg_val(count_reg)?;
         let dec = self.builder.ins().iadd_imm_s(cur, -1);
@@ -433,7 +434,13 @@ impl<'a> Lifter<'a> {
     /// A move takes this path only when the destination does not start within 16 bytes
     /// after the source, the one overlap where a chunk would read bytes the element-wise
     /// copy writes first. Fast-string stores are unordered among themselves on x86 too.
-    fn emit_string_bulk(&mut self, size: usize, bulk: BulkChunk, segment: Register) -> crate::Result<()> {
+    fn emit_string_bulk(
+        &mut self,
+        instruction: &Instruction,
+        size: usize,
+        bulk: BulkChunk,
+    ) -> crate::Result<()> {
+        let segment = instruction.segment_prefix();
         let per_chunk = (BULK_BYTES / size) as i64;
 
         let check_block = self.builder.create_block();
@@ -472,18 +479,15 @@ impl<'a> Lifter<'a> {
             .brif(enough, bulk_block, &[], exit_block, &[]);
 
         self.builder.switch_to_block(bulk_block);
+        self.note_fault_state(instruction.ip());
         let dst = self.get_reg_val(Register::RDI)?;
         let chunk = match bulk {
             BulkChunk::Move => {
                 let src = self.get_reg_val(Register::RSI)?;
                 let source = self.add_segment_base(src, segment);
-                let chunk = self
-                    .builder
+                self.builder
                     .ins()
-                    .load(types::I8X16, self.guest_flags, source, 0);
-                let src = self.builder.ins().iadd_imm_s(src, BULK_BYTES as i64);
-                self.set_reg_val(Register::RSI, src)?;
-                chunk
+                    .load(types::I8X16, self.guest_flags, source, 0)
             }
             BulkChunk::Store => {
                 let element = self.get_reg_val(Self::string_acc_reg(size))?;
@@ -493,7 +497,13 @@ impl<'a> Lifter<'a> {
                 self.builder.ins().splat(lanes, element)
             }
         };
+        // Advance only after the store, which may fault and needs the indices before it.
         self.builder.ins().store(self.guest_flags, chunk, dst, 0);
+        if matches!(bulk, BulkChunk::Move) {
+            let src = self.get_reg_val(Register::RSI)?;
+            let src = self.builder.ins().iadd_imm_s(src, BULK_BYTES as i64);
+            self.set_reg_val(Register::RSI, src)?;
+        }
         let dst = self.builder.ins().iadd_imm_s(dst, BULK_BYTES as i64);
         self.set_reg_val(Register::RDI, dst)?;
         let count = self.get_reg_val(Register::RCX)?;

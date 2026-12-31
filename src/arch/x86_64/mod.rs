@@ -37,6 +37,8 @@ impl GuestArch for X86_64 {
     /// No legal x86-64 encoding exceeds fifteen bytes.
     const MAX_INSTRUCTION_LEN: u64 = 15;
 
+    const CALLS_USE_STACK: bool = true;
+
     type Instr = Instruction;
     type RegState = RegisterState;
 
@@ -448,7 +450,14 @@ impl GuestArch for X86_64 {
                 | Mnemonic::Prefetcht2
                 | Mnemonic::Prefetchw
         );
-        (touches && !only_addresses) || i.stack_pointer_increment() != 0
+        // iced-x86 reports no increment for `LEAVE`, as it is not a constant.
+        let pops = i.stack_pointer_increment() != 0 || i.mnemonic() == Mnemonic::Leave;
+        (touches && !only_addresses) || pops
+    }
+
+    /// A repeated string operation faults with the elements before done.
+    fn notes_fault_states(i: &Self::Instr) -> bool {
+        i.is_string_instruction() && Lifter::has_rep_prefix(i)
     }
 
     fn fault_state(lifter: &mut LiftEngine<'_, Self>) -> Vec<(crate::core::fault::Field, Value)> {

@@ -296,6 +296,10 @@ name = "link_cell_tests"
 required-features = ["testkit"]
 
 [[test]]
+name = "fault_state_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "interrupt_tests"
 required-features = ["testkit"]
 

@@ -26,6 +26,9 @@ impl GuestArch for Aarch64 {
     /// A complete A64 instruction occupies four bytes.
     const MAX_INSTRUCTION_LEN: u64 = 4;
 
+    /// `BL` only writes X30.
+    const CALLS_USE_STACK: bool = false;
+
     type Instr = A64Instr;
     type RegState = Aarch64RegState;
 

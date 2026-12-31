@@ -79,6 +79,7 @@ fn interrupted(regions: &[(&[u8], u64)], config: &LifterConfig) -> (TransferKind
     runtime.ctx.rsp = stack.as_ptr() as u64 + 255 * 8;
     runtime.ctx.rip = LOOP;
     runtime.ctx.rcx = TURNS;
+    runtime.ctx.rbx = LOOP;
     CONTEXT.store(&raw mut runtime.ctx, Ordering::Relaxed);
 
     // SAFETY: every translation was compiled by this test for this context and table.
@@ -135,9 +136,41 @@ fn a_loop_stops_where_it_looks_at_the_table() {
         0x0F, 0x85, 0xF7, 0xEF, 0xFF, 0xFF,  // jnz LOOP
         0xC3,                                // ret
     ];
+    #[rustfmt::skip]
+    let computed = [
+        0x48, 0xFF, 0xC9,              // dec rcx
+        0x51,                          // push rcx
+        0x48, 0x89, 0xCF,              // mov rdi, rcx
+        0xE8, 0xF4, 0x1F, 0x00, 0x00,  // call IMPORT
+        0x59,                          // pop rcx
+        0x48, 0x85, 0xC9,              // test rcx, rcx
+        0x74, 0x02,                    // jz out
+        0xFF, 0xE3,                    // jmp rbx
+        0xC3,                          // out: ret
+    ];
+    #[rustfmt::skip]
+    let returning = [
+        0x48, 0xFF, 0xC9,              // dec rcx
+        0x51,                          // push rcx
+        0x48, 0x89, 0xCF,              // mov rdi, rcx
+        0xE8, 0xF4, 0x1F, 0x00, 0x00,  // call IMPORT
+        0x59,                          // pop rcx
+        0x48, 0x85, 0xC9,              // test rcx, rcx
+        0x74, 0x01,                    // jz out
+        0x53,                          // push rbx
+        0xC3,                          // out: ret
+    ];
     for direct_entries in [false, true] {
         for supersedable in [false, true] {
             let config = config(direct_entries, supersedable);
+            // The first turn is not a jump back.
+            assert_eq!(
+                interrupted(&[(&computed, LOOP)], &config),
+                (TransferKind::Interrupted, LOOP, LEFT - 1)
+            );
+            let (_, at, left) = interrupted(&[(&returning, LOOP)], &config);
+            assert_eq!(at, LOOP);
+            assert!(left >= LEFT - 1, "{left}");
             assert_eq!(
                 interrupted(&[(&inside, LOOP)], &config),
                 (TransferKind::Interrupted, LOOP + 1, LEFT)
@@ -179,6 +212,43 @@ fn a_loop_checks_the_table_without_linking() {
     // SAFETY: as above.
     let exit = unsafe { microlift::runtime::enter(&region, &mut ctx) }.exit;
     assert_eq!((exit, ctx.x[0]), (ExitReason::Return, 0));
+}
+
+/// `BL` uses no stack, so nothing else ends a cycle of calls.
+#[test]
+fn a_cycle_of_aarch64_calls_checks_the_table() {
+    // sub x0, x0, #1 ; cbnz x0, +8 ; str xzr, [x1] ; tbnz x0, #63, +8 ; bl REST ; brk #0
+    let first: [u32; 6] = [
+        0xD100_0400, 0xB500_0040, 0xF900_003F, 0xB7F8_0040, 0x9400_03FC, 0xD420_0000,
+    ];
+    // bl LOOP
+    let second: [u32; 1] = [0x97FF_FC00];
+    let table = BlockLinkConfig::new(16);
+    let config = LifterConfig {
+        address_mode: AddressMode::Direct,
+        block_link: Some(table),
+        link_cells: true,
+        interruptible_loops: true,
+        ..LifterConfig::default()
+    };
+    let cache = Arc::new(RwLock::new(CodeCache::new()));
+    let ctx = Aarch64RegisterContext::new();
+    let mut runtime = ThreadRuntime::with_context(ctx, table, Arc::clone(&cache));
+    for (words, at) in [(&first[..], LOOP), (&second, REST)] {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let code = lift_to_code::<Aarch64>(&bytes, at, config.clone()).unwrap();
+        let region = Translation::compile(code, at).unwrap();
+        let region = cache.write().unwrap().insert(region);
+        runtime.publish(&region);
+    }
+    runtime.ctx.pc = LOOP;
+    runtime.ctx.x[0] = 3;
+    runtime.ctx.x[1] = &raw mut runtime.ctx.link_table as u64;
+
+    // SAFETY: every translation was compiled above for this context and table.
+    let step = unsafe { runtime.step() };
+    assert!(matches!(step, Step::Exit(ExitReason::UnknownJump)), "{step:?}");
+    assert_eq!((runtime.ctx.pc, runtime.ctx.x[0]), (LOOP, 0));
 }
 
 #[test]

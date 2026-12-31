@@ -169,6 +169,47 @@ fn a_return_is_predicted_with_no_table_at_all() {
     );
 }
 
+/// With `interruptible_loops`, a null table stops even a loop whose calls and returns are all
+/// predicted.
+#[test]
+fn a_loop_around_a_call_stops_once_the_table_is_gone() {
+    // again: call 0x2000 ; jmp again
+    let caller = [0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xEB, 0xF9];
+    #[rustfmt::skip]
+    let callee = [
+        0x48, 0xFF, 0xC9,  // dec rcx
+        0x78, 0x06,        // js missed
+        0x75, 0x03,        // jnz out
+        0x48, 0x89, 0x07,  // mov [rdi], rax
+        0xC3,              // out: ret
+        0x0F, 0xA2,        // missed: cpuid
+        0xC3,              // ret
+    ];
+    let cache = Arc::new(RwLock::new(CodeCache::new()));
+    let mut guest = Guest::new(&cache, true);
+    for (bytes, at) in [(&caller[..], DEFAULT_LIFT_BASE), (&callee, CALLEE)] {
+        let translation = LiftTest::new(bytes)
+            .at(at)
+            .image_base(at)
+            .with_config(config(true))
+            .with_config(|c| c.interruptible_loops = true)
+            .translation()
+            .expect("compiles");
+        let translation = cache.write().unwrap().insert(translation);
+        guest.runtime.publish(&translation);
+    }
+    guest.runtime.ctx.rcx = 3;
+    guest.runtime.ctx.rdi = &raw mut guest.runtime.ctx.link_table as u64;
+    let ring_offset = guest.runtime.ctx.callret_off;
+
+    // SAFETY: as above.
+    let step = unsafe { guest.runtime.step() };
+
+    assert_eq!(step, Step::Exit(ExitReason::UnknownJump));
+    assert_eq!((guest.runtime.ctx.rip, guest.runtime.ctx.rcx), (RETURN_TO, 0));
+    assert_eq!(guest.runtime.ctx.callret_off, ring_offset, "in step");
+}
+
 #[test]
 fn without_the_ring_the_same_return_needs_the_host() {
     // Ring off: the callee's RET has no cell and no table, so it exits.

@@ -54,7 +54,7 @@ A region lifted with `supersedable` checks, on every entry, a flag the host sets
 
 ## Interrupting loops: `interruptible_loops`
 
-A null `ctx.link_table` ends a chain of probes, but not a loop inside a region or one closed by a link cell. With `interruptible_loops`, loop heads count turns in a register, load the table every `INTERRUPT_LOOP_EVERY` turns and exit with `TransferKind::Interrupted` if it is null, and a static jump backwards out of the region checks it before taking its cell. A host can then stop a guest from a signal handler by nulling the table. It must enter with a table set, or a loop never goes around.
+A null `ctx.link_table` ends a chain of probes, but not a loop inside a region or one closed by a link cell. With `interruptible_loops`, loop heads count turns in a register, load the table every `INTERRUPT_LOOP_EVERY` turns and exit with `TransferKind::Interrupted` if it is null, and a static jump backwards out of the region or a predicted return checks it before it is taken. The dispatches for computed jumps and returns inside a region count as loop heads. A host can then stop a guest from a signal handler by nulling the table. It must enter with a table set, or a loop never goes around.
 
 ## Rules
 

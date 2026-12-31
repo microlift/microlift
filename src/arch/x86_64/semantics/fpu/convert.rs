@@ -86,7 +86,12 @@ impl<'a> Lifter<'a> {
         let magnitude = b.ins().select(overflow, limit, magnitude);
         let ov = round::flag(b, to_inf, round::C1);
         let ov = b.ins().bor_imm_u(ov, round::OVERFLOW | round::INEXACT);
-        let tiny = b.ins().icmp_imm_s(IntCC::NotEqual, extra, 0);
+        let subnormal = b.ins().icmp_imm_s(IntCC::NotEqual, extra, 0);
+        let drop = b.ins().iconst(types::I32, format.dropped_bits());
+        let unbounded = round::shift_round(b, mant, zero, drop, sign, rc);
+        let carried = b.ins().ushr_imm_u(unbounded.value, format.fraction_bits + 1);
+        let carried = b.ins().icmp_imm_s(IntCC::NotEqual, carried, 0);
+        let tiny = round::tiny_after_rounding(b, subnormal, e, carried);
         let inexact = b.ins().icmp_imm_s(IntCC::NotEqual, r.flags, 0);
         let underflow = b.ins().band(tiny, inexact);
         let uf = round::flag(b, underflow, round::UNDERFLOW);
