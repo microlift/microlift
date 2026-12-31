@@ -4,7 +4,9 @@
 //! Within a block, a virtual stack forwards full 80-bit values across
 //! pushes, pops and exchanges without reloading the physical registers.
 
+mod bcd;
 mod convert;
+mod state;
 
 use crate::MicroliftError;
 use crate::arch::x86_64::context::{RegisterContext, X87_CW_RESET};
@@ -649,13 +651,29 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// FPREM - `ST(0) = ST(0) - ST(1) * trunc(ST(0) / ST(1))`, or a step towards it with C2 set.
-    pub(super) fn handle_fprem(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+    /// FPREM and FPREM1 - `ST(0) = ST(0) - ST(1) * n`, or a step towards it with C2 set.
+    /// `n` is the quotient, truncated by FPREM and rounded to nearest even by FPREM1.
+    pub(super) fn handle_fprem(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let kernel = match instruction.mnemonic() {
+            Mnemonic::Fprem => F80Kernel::Prem,
+            Mnemonic::Fprem1 => F80Kernel::Prem1,
+            _ => unreachable!(),
+        };
         let cw = self.fpu_control();
         let (xm, xse) = self.fpu_read_st(0);
         let (ym, yse) = self.fpu_read_st(1);
-        let ((rm, rse), status) = self.f80_result(F80Kernel::Prem, &[xm, xse, ym, yse, cw]);
+        let ((rm, rse), status) = self.f80_result(kernel, &[xm, xse, ym, yse, cw]);
         self.fpu_store_cc(status);
+        self.fpu_write_st_raw(0, rm, rse);
+        Ok(())
+    }
+
+    /// FSCALE - `ST(0) = ST(0) * 2^trunc(ST(1))`.
+    pub(super) fn handle_fscale(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        let cw = self.fpu_control();
+        let (xm, xse) = self.fpu_read_st(0);
+        let (ym, yse) = self.fpu_read_st(1);
+        let (rm, rse) = self.f80_value_kernel(F80Kernel::Scale, &[xm, xse, ym, yse, cw]);
         self.fpu_write_st_raw(0, rm, rse);
         Ok(())
     }
@@ -729,7 +747,7 @@ impl<'a> Lifter<'a> {
         let (cos, cf) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS, cw);
         let sf = self.builder.ins().band_imm_u(sf, !SW_C1);
         let flags = self.builder.ins().bor(sf, cf);
-        self.fpu_trig_push_pair(out_of_range, (m, se), sin, cos, flags);
+        self.fpu_replace_and_push(out_of_range, (m, se), sin, cos, flags);
         Ok(())
     }
 
@@ -757,13 +775,13 @@ impl<'a> Lifter<'a> {
         let nan = softfloat::is_nan(&mut self.builder, tm, tse);
         let upper_m = self.builder.ins().select(nan, tm, one_m);
         let upper_se = self.builder.ins().select(nan, tse, one_se);
-        self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (upper_m, upper_se), flags);
+        self.fpu_replace_and_push(out_of_range, (m, se), (tm, tse), (upper_m, upper_se), flags);
         Ok(())
     }
 
-    /// The stack half of `FSINCOS`/`FPTAN`: replace `ST(0)` with `lower` and push `upper`; out of range, `ST(0)` keeps `orig` and nothing is pushed.
+    /// The stack half of `FSINCOS`/`FPTAN`/`FXTRACT`: replace `ST(0)` with `lower` and push `upper`; out of range, `ST(0)` keeps `orig` and nothing is pushed.
     /// Branchless: out of range `TOP` stays put and both stores hit the original slot with the same value.
-    fn fpu_trig_push_pair(
+    fn fpu_replace_and_push(
         &mut self,
         out_of_range: Value,
         orig: F80,
@@ -1111,6 +1129,35 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// FFREEP - `FFREE ST(i)`, then pop.
+    pub(super) fn handle_ffreep(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        self.handle_ffree(instruction)?;
+        self.fpu_pop();
+        Ok(())
+    }
+
+    /// FSTPNCE - `FSTP ST(i)` without the stack fault: an empty `ST(0)` is popped and `ST(i)` left alone.
+    pub(super) fn handle_fstpnce(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        self.fpu_clear_c1();
+        let i = self.fpu_st_index(instruction, 0)?;
+        let source = self.fpu_phys_index(0);
+        let target = self.fpu_phys_index(i);
+        let occupied = self.fpu_occupied(source);
+        let (m, se) = self.fpu_read_phys(source);
+        let (old_m, old_se) = self.fpu_read_phys(target);
+        let m = self.builder.ins().select(occupied, m, old_m);
+        let se = self.builder.ins().select(occupied, se, old_se);
+        self.fpu_write_phys_raw(target, m, se);
+        let tag = self.fpu_load_tag();
+        let bit = self.builder.ins().uextend(types::I32, occupied);
+        let bit = self.builder.ins().ishl(bit, target);
+        let tag = self.builder.ins().bor(tag, bit);
+        self.fpu_store_tag(tag);
+        self.fpu_slots()[i as usize] = Slot::Unknown;
+        self.fpu_pop();
+        Ok(())
+    }
+
     /// EMMS - mark every register empty in the tag word (MMX aliases the x87 stack); `TOP`, status and contents are unchanged.
     pub(super) fn handle_emms(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         self.fpu_slots().fill(Slot::Empty);
@@ -1121,6 +1168,7 @@ impl<'a> Lifter<'a> {
 
     /// FNOP / FWAIT - no effect: no unmasked exception is ever raised, which is also why the `9B`-prefixed
     /// `FSTENV`/`FCLEX`/`FINIT` spellings work (iced decodes them as `WAIT` + the `FN` form).
+    /// `FNENI`, `FNDISI` and `FNSETPM` only did anything on the 8087 and 80287.
     pub(super) fn handle_fpu_nop(&mut self, _instruction: &Instruction) -> crate::Result<()> {
         Ok(())
     }
@@ -1208,8 +1256,8 @@ impl<'a> Lifter<'a> {
     /// The x87 environment operand width: `m14byte` (16-bit operand size) or `m28byte` (the 64-bit-mode default).
     fn fpu_env_is_32bit(instruction: &Instruction, who: &str) -> crate::Result<bool> {
         match instruction.memory_size() {
-            MemorySize::FpuEnv28 => Ok(true),
-            MemorySize::FpuEnv14 => Ok(false),
+            MemorySize::FpuEnv28 | MemorySize::FpuState108 => Ok(true),
+            MemorySize::FpuEnv14 | MemorySize::FpuState94 => Ok(false),
             other => Err(MicroliftError::UnsupportedInstruction {
                 mnemonic: format!("{}-{:?}", who, other),
             }),
@@ -1218,11 +1266,23 @@ impl<'a> Lifter<'a> {
 
     /// FNSTENV m14/m28byte - store the x87 environment (control, status and tag words, pointers), then mask every FP exception.
     /// The stored control word is the pre-masking copy (`feholdexcept` relies on this).
-    /// `FIP`, `FCS`, the opcode, `FDP` and `FDS` are stored as zero: the last instruction's address is not tracked.
     pub(super) fn handle_fnstenv(&mut self, instruction: &Instruction) -> crate::Result<()> {
         let wide = Self::fpu_env_is_32bit(instruction, "fnstenv")?;
         let ptr = self.get_mem_ptr(instruction, 0)?;
+        self.fpu_store_env(ptr, wide);
 
+        // FNSTENV masks all six floating-point exceptions.
+        let ctx = self.fpu_ctx_ptr();
+        let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
+        let cw = self.ctx_load(types::I16, ctx, cw_off);
+        let masked = self.builder.ins().bor_imm_u(cw, 0x3F);
+        self.ctx_store(masked, ctx, cw_off);
+        Ok(())
+    }
+
+    /// Store the environment without changing it.
+    /// `FIP`, `FCS`, the opcode, `FDP` and `FDS` are stored as zero: the last instruction's address is not tracked.
+    fn fpu_store_env(&mut self, ptr: Value, wide: bool) {
         let ctx = self.fpu_ctx_ptr();
         let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
         let cw = self.ctx_load(types::I16, ctx, cw_off);
@@ -1250,11 +1310,6 @@ impl<'a> Lifter<'a> {
         self.builder
             .ins()
             .store(self.guest_flags, tw, ptr, stride * 2);
-
-        // FNSTENV masks all six floating-point exceptions.
-        let masked = self.builder.ins().bor_imm_u(cw, 0x3F);
-        self.ctx_store(masked, ctx, cw_off);
-        Ok(())
     }
 
     /// FXSAVE m512byte - save the legacy x87 and SSE state image.
@@ -1329,9 +1384,13 @@ impl<'a> Lifter<'a> {
     /// The control word is verbatim, the tag word collapsed, `TOP` restored from status bits 13-11; pointer/opcode fields are ignored.
     /// Data registers are untouched (`FRSTOR` restores those).
     pub(super) fn handle_fldenv(&mut self, instruction: &Instruction) -> crate::Result<()> {
-        self.state.x87 = Default::default();
         let wide = Self::fpu_env_is_32bit(instruction, "fldenv")?;
         let ptr = self.get_mem_ptr(instruction, 0)?;
+        self.fpu_load_env(ptr, wide);
+        Ok(())
+    }
+
+    fn fpu_load_env(&mut self, ptr: Value, wide: bool) {
         let stride = if wide { 4 } else { 2 };
 
         let cw = self
@@ -1346,7 +1405,15 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .load(types::I16, self.guest_flags, ptr, stride * 2);
+        self.fpu_restore_control(cw, sw);
+        let tw32 = self.builder.ins().uextend(types::I32, tw);
+        let abridged = self.fpu_collapse_tag_word(tw32);
+        self.fpu_store_tag(abridged);
+    }
 
+    /// Replace the control word, status word and `TOP`, forgetting the forwarded stack values.
+    fn fpu_restore_control(&mut self, cw: Value, sw: Value) {
+        self.state.x87 = Default::default();
         let ctx = self.fpu_ctx_ptr();
         let cw_off = std::mem::offset_of!(RegisterContext, fpu_cw) as i32;
         let sw_off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
@@ -1357,11 +1424,6 @@ impl<'a> Lifter<'a> {
         let top = self.builder.ins().ushr_imm_u(sw32, 11);
         let top = self.builder.ins().band_imm_u(top, 7);
         self.fpu_store_top(top);
-
-        let tw32 = self.builder.ins().uextend(types::I32, tw);
-        let abridged = self.fpu_collapse_tag_word(tw32);
-        self.fpu_store_tag(abridged);
-        Ok(())
     }
 
     /// FNCLEX - clear the exception flags (bits 7-0) and busy bit (15) of the status word; condition codes and `TOP` survive.

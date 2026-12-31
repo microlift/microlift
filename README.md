@@ -101,7 +101,7 @@ Optimizations are held to the same standard. A target specialization may not cha
 ## Known limitations
 
 * MXCSR is mostly not honored by default. Its rounding mode applies to float/integer conversions and `ROUND*` with imm bit 2, but not to arithmetic or `CVTSD2SS`/`CVTPD2PS`; FZ/DAZ and sticky flags are stored faithfully but do not affect lifted arithmetic. On AArch64 and x86-64, `LifterConfig::fp_environment` runs guest code with MXCSR in the host's own control and status registers instead; see [docs/floating-point.md](docs/floating-point.md). Unmasked exceptions never trap.
-* [x87](docs/floating-point.md#x87-software-arithmetic) uses integer IR for 80-bit arithmetic with guest precision and rounding control. Transcendental results are approximate. Unmasked exception delivery and some instructions, including `FPREM1`, `FSCALE` and `FXTRACT`, remain unimplemented.
+* [x87](docs/floating-point.md#x87-software-arithmetic) uses integer IR for 80-bit arithmetic with guest precision and rounding control. Transcendental results are approximate. Unmasked exceptions are not delivered.
 * NaN emulation overhead. Hosts whose NaN rules differ from x86 (such as AArch64) pay extra comparisons in vectorized floating point, unless FEAT_AFP is in use.
 * AES-NI is not constant time. Do not rely on guest AES-NI for timing-attack resistance.
 * `PAUSE` is dropped unless a `Specialization` is used with a target with the spin-loop hint, so spin loops can burn CPU and on AArch64 thrash TSO fences.

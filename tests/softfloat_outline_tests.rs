@@ -27,6 +27,8 @@ const FDIVP: [u8; 2] = [0xDE, 0xF9];
 const FPATAN: [u8; 2] = [0xD9, 0xF3];
 const FYL2XP1: [u8; 2] = [0xD9, 0xF9];
 const FPREM: [u8; 2] = [0xD9, 0xF8];
+const FPREM1: [u8; 2] = [0xD9, 0xF5];
+const FSCALE: [u8; 2] = [0xD9, 0xFD];
 
 /// Run one `f80_program` over two inputs and return the 80-bit result.
 fn run_f80(op: &[u8], a: [u64; 2], b: [u64; 2], outline: bool) -> [u64; 2] {
@@ -58,13 +60,15 @@ const F80_SIX: [u64; 2] = [0xC000_0000_0000_0000, 0x4001];
 #[test]
 fn outlined_kernels_match_inline_emission() {
     // Both emission strategies must agree bit for bit.
-    let cases: [(&[u8], [u64; 2], [u64; 2]); 6] = [
+    let cases: [(&[u8], [u64; 2], [u64; 2]); 8] = [
         (&FADDP, F80_ONE, F80_TWO),   // 1 + 2
         (&FMULP, F80_TWO, F80_THREE), // 2 * 3
         (&FDIVP, F80_SIX, F80_THREE), // 6 / 3  (dst=st1=6, src=st0=3)
         (&FPATAN, F80_ONE, F80_THREE),
         (&FYL2XP1, F80_THREE, F80_ONE),
         (&FPREM, F80_TWO, F80_THREE), // 3 mod 2
+        (&FPREM1, F80_TWO, F80_THREE),
+        (&FSCALE, F80_TWO, F80_THREE), // 3 * 2^2
     ];
 
     for (op, a, b) in cases {
@@ -417,7 +421,11 @@ fn controlled_arithmetic_and_conversions_lower_on_all_cross_targets() {
         0xd9, 0xf0, 0xd9, 0xf1, // f2xm1; fyl2x
         0xd9, 0xf2, 0xdd, 0xd8, // fptan; fstp st(0)
         0xd9, 0xf3, 0xd9, 0xf9, // fpatan; fyl2xp1
-        0xd9, 0xf8, // fprem
+        0xd9, 0xf8, 0xd9, 0xf5, // fprem; fprem1
+        0xd9, 0xfd, 0xd9, 0xf4, // fscale; fxtract
+        0xdf, 0x37, 0xdf, 0x27, // fbstp [rdi]; fbld [rdi]
+        0xdd, 0x37, 0xdd, 0x27, // fnsave [rdi]; frstor [rdi]
+        0x0f, 0xae, 0x0f, // fxrstor [rdi]
         0xdd, 0x12, 0xdf, 0x1a, // fst qword [rdx]; fistp word [rdx]
         0xc3,
     ];

@@ -4,7 +4,7 @@ use super::*;
 
 pub(crate) const INVALID: i64 = 1;
 pub(crate) const DENORMAL: i64 = 1 << 1;
-pub(super) const DIV_ZERO: i64 = 1 << 2;
+pub(crate) const DIV_ZERO: i64 = 1 << 2;
 pub(crate) const OVERFLOW: i64 = 1 << 3;
 pub(crate) const UNDERFLOW: i64 = 1 << 4;
 pub(crate) const INEXACT: i64 = 1 << 5;

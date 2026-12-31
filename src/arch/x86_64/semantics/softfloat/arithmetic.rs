@@ -409,15 +409,28 @@ fn divide(b: &mut FunctionBuilder, x: Operand, y: Operand) -> Wide {
     }
 }
 
-/// Largest exponent difference FPREM reduces completely in one step.
+/// Largest exponent difference a remainder step reduces completely.
 const PREM_COMPLETE: i64 = 64;
 /// A partial step retires 32 to 63 quotient bits. The manual leaves the
 /// count open. Its low five bits come from the exponent difference.
 const PREM_PARTIAL_MIN: i64 = 32;
 
-/// x - y * trunc(x / y), which is always exact. Quotient bits 2, 1 and 0
+/// How a remainder rounds its quotient to an integer.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Quotient {
+    /// FPREM.
+    Truncated,
+    /// FPREM1, the IEEE remainder.
+    NearestEven,
+}
+
+/// x - y * quotient, which is always exact. Quotient bits 2, 1 and 0
 /// go to C0, C3 and C1. C2 reports a partial remainder.
-pub(super) fn prem(b: &mut FunctionBuilder, args: &[Value]) -> (Value, Value, Value) {
+pub(super) fn prem(
+    b: &mut FunctionBuilder,
+    args: &[Value],
+    rounding: Quotient,
+) -> (Value, Value, Value) {
     let [xm, xse, ym, yse, cw] = *args else {
         unreachable!()
     };
@@ -464,8 +477,22 @@ pub(super) fn prem(b: &mut FunctionBuilder, args: &[Value]) -> (Value, Value, Va
     let (q, r) = quotient_digit(b, next, d, high);
     let r = lo64(b, r);
     let r = b.ins().select(smaller, m, r);
-
     let q = b.ins().ireduce(types::I32, q);
+    let q = b.ins().select(smaller, none, q);
+    let (r, q, sign) = match rounding {
+        Quotient::Truncated => (r, q, x.sign),
+        Quotient::NearestEven => {
+            // A partial step truncates, and no multiple of infinity is near.
+            let infinite = is_inf(b, y.m, y.se);
+            let truncate = b.ins().bor(partial, infinite);
+            let (nearest, up) = nearest_multiple(b, r, d, q, diff);
+            let up = b.ins().band_not(up, truncate);
+            let r = b.ins().select(up, nearest, r);
+            let up = b.ins().uextend(types::I32, up);
+            (r, b.ins().iadd(q, up), b.ins().bxor(x.sign, up))
+        }
+    };
+
     let mut cc = none;
     for (bit, code) in [(2, C0), (1, C3), (0, C1)] {
         let set = b.ins().band_imm_u(q, 1 << bit);
@@ -473,7 +500,6 @@ pub(super) fn prem(b: &mut FunctionBuilder, args: &[Value]) -> (Value, Value, Va
         let set = flag(b, set, code);
         cc = b.ins().bor(cc, set);
     }
-    let cc = b.ins().select(smaller, none, cc);
     let c2 = b.ins().iconst(types::I32, C2);
     let cc = b.ins().select(partial, c2, cc);
     let flags = b.ins().bor(cc, de);
@@ -490,12 +516,103 @@ pub(super) fn prem(b: &mut FunctionBuilder, args: &[Value]) -> (Value, Value, Va
     // Precision control does not apply to the remainder.
     let cw = b.ins().bor_imm_u(cw, PC_MASK);
     Wide {
-        sign: x.sign,
+        sign,
         exp,
         mant,
         tail,
     }
     .pack(b, cw, exit, flags);
+    finish(b, exit)
+}
+
+/// Distance from the truncated remainder r to the next multiple of d, and
+/// whether that multiple is nearer, or as near and even. With the dividend
+/// one exponent below the divisor, r is in units of half those of d.
+fn nearest_multiple(
+    b: &mut FunctionBuilder,
+    r: Value,
+    d: Value,
+    q: Value,
+    diff: Value,
+) -> (Value, Value) {
+    let aligned = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, diff, 0);
+    let rest = b.ins().isub(d, r);
+    let closer = b.ins().icmp(IntCC::UnsignedGreaterThan, r, rest);
+    let tie = b.ins().icmp(IntCC::Equal, r, rest);
+    let odd = b.ins().band_imm_u(q, 1);
+    let odd = b.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
+    let to_even = b.ins().band(tie, odd);
+    let closer = b.ins().bor(closer, to_even);
+
+    // Both are normalized, so twice d less r fits whenever r exceeds d.
+    let half = b.ins().icmp_imm_s(IntCC::Equal, diff, -1);
+    let above = b.ins().icmp(IntCC::UnsignedGreaterThan, r, d);
+    let above = b.ins().band(half, above);
+    let doubled_rest = b.ins().iadd(rest, d);
+    (
+        b.ins().select(aligned, rest, doubled_rest),
+        b.ins().select(aligned, closer, above),
+    )
+}
+
+/// Scale counts at and beyond this magnitude overflow or underflow every
+/// operand, so larger ones need not be told apart.
+const SCALE_LIMIT_LOG2: i64 = 16;
+
+/// x * 2^trunc(y). Only leaving the exponent range can round.
+pub(super) fn scale(b: &mut FunctionBuilder, args: &[Value]) -> (Value, Value, Value) {
+    let [xm, xse, ym, yse, cw] = *args else {
+        unreachable!()
+    };
+    let x = Operand::new(b, xm, xse);
+    let y = Operand::new(b, ym, yse);
+    let exit = result_block(b);
+    return_if_nan(b, x, y, exit);
+    let xi = is_inf(b, x.m, x.se);
+    let xz = is_zero(b, x.m, x.se);
+    let yi = is_inf(b, y.m, y.se);
+    let shrink = b.ins().icmp_imm_s(IntCC::NotEqual, y.sign, 0);
+    // Zero times infinity, in either order.
+    let opposed = b.ins().select(shrink, xi, xz);
+    let invalid = b.ins().band(yi, opposed);
+    let indefinite = qnan(b);
+    let ie = b.ins().iconst(types::I32, INVALID);
+    return_if(b, exit, invalid, indefinite, ie);
+    let de = denormal_flag(b, x, y);
+    let unscaled = b.ins().bor(xi, xz);
+    return_if(b, exit, unscaled, (x.m, x.se), de);
+    let zero = signed_zero(b, x.sign);
+    let infinity = inf(b, x.sign);
+    let limit = (
+        b.ins().select(shrink, zero.0, infinity.0),
+        b.ins().select(shrink, zero.1, infinity.1),
+    );
+    return_if(b, exit, yi, limit, de);
+
+    let none = b.ins().iconst(types::I64, 0);
+    let magnitude = b.ins().iadd_imm_s(y.e, -BIAS);
+    let cap = b.ins().iconst(types::I32, SCALE_LIMIT_LOG2);
+    let integer = b.ins().smin(magnitude, cap);
+    let top = b.ins().iconst(types::I32, 63);
+    let shift = b.ins().isub(top, integer);
+    let count = b.ins().ushr(y.m, shift);
+    let fraction = b.ins().icmp_imm_s(IntCC::SignedLessThan, magnitude, 0);
+    let count = b.ins().select(fraction, none, count);
+    let count = b.ins().ireduce(types::I32, count);
+    let minus = b.ins().ineg(count);
+    let count = b.ins().select(shrink, minus, count);
+
+    let (mant, e) = x.normalize(b);
+    let exp = b.ins().iadd(e, count);
+    // Precision control does not apply.
+    let cw = b.ins().bor_imm_u(cw, PC_MASK);
+    Wide {
+        sign: x.sign,
+        exp,
+        mant,
+        tail: none,
+    }
+    .pack(b, cw, exit, de);
     finish(b, exit)
 }
 

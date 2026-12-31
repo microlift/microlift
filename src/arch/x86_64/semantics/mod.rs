@@ -820,6 +820,9 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fist => |this, i| this.handle_fist(i, false, false),
         Mnemonic::Fistp => |this, i| this.handle_fist(i, true, false),
         Mnemonic::Fisttp => |this, i| this.handle_fist(i, true, true),
+        Mnemonic::Fbld => |this, i| this.handle_fbld(i),
+        Mnemonic::Fbstp => |this, i| this.handle_fbstp(i),
+        Mnemonic::Fstpnce => |this, i| this.handle_fstpnce(i),
         Mnemonic::Fxch => |this, i| this.handle_fxch(i),
 
         // x87 FPU - arithmetic
@@ -840,7 +843,9 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fsqrt => |this, i| this.handle_fsqrt(i),
         Mnemonic::Fcos | Mnemonic::Fsin => |this, i| this.handle_ftrig(i),
         Mnemonic::Fyl2x | Mnemonic::Fyl2xp1 | Mnemonic::Fpatan => |this, i| this.handle_fbinary_transcendental(i),
-        Mnemonic::Fprem => |this, i| this.handle_fprem(i),
+        Mnemonic::Fprem | Mnemonic::Fprem1 => |this, i| this.handle_fprem(i),
+        Mnemonic::Fscale => |this, i| this.handle_fscale(i),
+        Mnemonic::Fxtract => |this, i| this.handle_fxtract(i),
         Mnemonic::F2xm1 => |this, i| this.handle_f2xm1(i),
         Mnemonic::Fsincos => |this, i| this.handle_fsincos(i),
         Mnemonic::Fptan => |this, i| this.handle_fptan(i),
@@ -873,12 +878,17 @@ fn semantics<'a>(instruction: &Instruction) -> Option<Semantics<'a>> {
         Mnemonic::Fincstp => |this, i| this.handle_fincstp(i),
         Mnemonic::Fdecstp => |this, i| this.handle_fdecstp(i),
         Mnemonic::Ffree => |this, i| this.handle_ffree(i),
+        Mnemonic::Ffreep => |this, i| this.handle_ffreep(i),
         Mnemonic::Emms => |this, i| this.handle_emms(i),
         // `FNOP`/`WAIT` do nothing (`9B` is the prefix iced splits off `FSTENV`/`FCLEX`/`FINIT`).
-        Mnemonic::Fnop | Mnemonic::Wait => |this, i| this.handle_fpu_nop(i),
+        Mnemonic::Fnop | Mnemonic::Wait | Mnemonic::Fneni | Mnemonic::Fndisi
+        | Mnemonic::Fnsetpm => |this, i| this.handle_fpu_nop(i),
         Mnemonic::Fnstenv => |this, i| this.handle_fnstenv(i),
         Mnemonic::Fldenv => |this, i| this.handle_fldenv(i),
+        Mnemonic::Fnsave => |this, i| this.handle_fnsave(i),
+        Mnemonic::Frstor => |this, i| this.handle_frstor(i),
         Mnemonic::Fxsave | Mnemonic::Fxsave64 => |this, i| this.handle_fxsave(i),
+        Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => |this, i| this.handle_fxrstor(i),
         Mnemonic::Fnclex => |this, i| this.handle_fnclex(i),
         Mnemonic::Fninit => |this, i| this.handle_fninit(i),
 

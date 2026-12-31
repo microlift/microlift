@@ -225,7 +225,12 @@ impl<'a> Lifter<'a> {
         (mant, se)
     }
 
-    fn fpu_round_magnitude(&mut self, mant: Value, se: Value, truncate: bool) -> round::Rounded {
+    pub(super) fn fpu_round_magnitude(
+        &mut self,
+        mant: Value,
+        se: Value,
+        truncate: bool,
+    ) -> round::Rounded {
         let rc = if truncate {
             self.builder.ins().iconst(types::I32, round::TRUNCATE)
         } else {
@@ -277,6 +282,64 @@ impl<'a> Lifter<'a> {
         let ie = b.ins().iconst(types::I32, round::INVALID);
         let flags = b.ins().select(invalid, ie, r.flags);
         round::Rounded { value, flags }
+    }
+
+    /// FXTRACT - replace `ST(0)` with its unbiased exponent, then push its significand, scaled to `[1, 2)`.
+    pub(in crate::arch::x86_64::semantics) fn handle_fxtract(
+        &mut self,
+        _: &Instruction,
+    ) -> crate::Result<()> {
+        let (m, se) = self.fpu_read_st(0);
+        let b = &mut self.builder;
+        let sign = b.ins().band_imm_u(se, 0x8000);
+        let field = b.ins().band_imm_u(se, 0x7fff);
+        // Exponent zero has the scale of one, with leading zeros below it.
+        let one = b.ins().iconst(types::I32, 1);
+        let scale = b.ins().umax(field, one);
+        let leading = b.ins().clz(m);
+        let fraction = b.ins().ishl(m, leading);
+        let fraction_se = b.ins().bor_imm_u(sign, FloatFormat::X87_BIAS);
+        let leading = b.ins().ireduce(types::I32, leading);
+        let exponent = b.ins().isub(scale, leading);
+        let exponent = b.ins().iadd_imm_s(exponent, -FloatFormat::X87_BIAS);
+        let exponent = b.ins().sextend(types::I64, exponent);
+        let (exp_m, exp_se) = self.i64_to_f80(exponent);
+
+        // Zero has the exponent -inf and infinity +inf. Both are their own
+        // significand. A NaN fills both registers.
+        let b = &mut self.builder;
+        let special = b.ins().icmp_imm_s(IntCC::Equal, field, 0x7fff);
+        let zero = b.ins().icmp_imm_s(IntCC::Equal, m, 0);
+        let nan = softfloat::is_nan(b, m, se);
+        let quiet = b.ins().bor_imm_u(m, softfloat::QUIET_BIT);
+        let own = b.ins().select(nan, quiet, m);
+        let itself = b.ins().bor(special, zero);
+        let fraction = b.ins().select(itself, own, fraction);
+        let fraction_se = b.ins().select(itself, se, fraction_se);
+        let infinity = b.ins().iconst(types::I64, F80_INT_BIT);
+        let limit = b.ins().select(nan, quiet, infinity);
+        let plus = b.ins().iconst(types::I32, 0x7fff);
+        let minus = b.ins().iconst(types::I32, 0xffff);
+        let limit_se = b.ins().select(zero, minus, plus);
+        let limit_se = b.ins().select(nan, se, limit_se);
+        let exp_m = b.ins().select(itself, limit, exp_m);
+        let exp_se = b.ins().select(itself, limit_se, exp_se);
+
+        let snan = softfloat::signaling(b, m, se);
+        let sub = softfloat::denormal(b, m, se);
+        let ie = round::flag(b, snan, round::INVALID);
+        let de = round::flag(b, sub, round::DENORMAL);
+        let ze = round::flag(b, zero, round::DIV_ZERO);
+        let flags = b.ins().bor(ie, de);
+        let flags = b.ins().bor(flags, ze);
+        let bad = softfloat::unsupported(b, m, se);
+        let invalid = b.ins().iconst(types::I32, round::INVALID);
+        let flags = b.ins().select(bad, invalid, flags);
+        let exponent = self.fpu_indefinite_if(bad, (exp_m, exp_se));
+        let fraction = self.fpu_indefinite_if(bad, (fraction, fraction_se));
+        let out_of_range = self.builder.ins().iconst(types::I8, 0);
+        self.fpu_replace_and_push(out_of_range, (m, se), exponent, fraction, flags);
+        Ok(())
     }
 
     pub(in crate::arch::x86_64::semantics) fn handle_frndint(

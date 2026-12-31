@@ -25,14 +25,18 @@ The public `emit_f80_*` arithmetic builders use the reset control word and retur
 
 Floating-point stores round directly to binary32 or binary64. Integer stores check the rounded value against the signed destination range and return that width's integer indefinite on invalid conversion. `FISTTP` always truncates. `FRNDINT` keeps the sign of zero. The seven [constant loads](https://intel.github.io/SDM/instruction/FLD1-FLDL2T-FLDL2E-FLDPI-FLDLG2-FLDLN2-FLDZ.html) follow rounding control without raising the precision exception.
 
-`FPREM` is exact and ignores precision control. It finishes when the exponents differ by less than 64, and reports quotient bits 2, 1 and 0 in C0, C3 and C1. Otherwise it sets C2 alone and retires 32 plus the difference modulo 32 quotient bits. The architecture allows any count from 32 to 63.
+`FPREM` and `FPREM1` are exact and ignore precision control. They differ in rounding the quotient toward zero or to nearest even. A step finishes when the exponents differ by less than 64, and reports quotient bits 2, 1 and 0 in C0, C3 and C1. Otherwise it sets C2 alone and retires 32 plus the difference modulo 32 quotient bits, truncated in both. The architecture allows any count from 32 to 63.
+
+`FSCALE` rounds only when the result leaves the exponent range. `FBLD` does not check its digits: a nibble above nine counts as its value, where the architecture leaves the result undefined.
+
+`FNSAVE` and `FXSAVE` store the registers in stack order, and `FRSTOR` and `FXRSTOR` reload them against the restored `TOP`. `FXRSTOR` drops reserved `MXCSR` bits, as `LDMXCSR` does, instead of raising `#GP`.
 
 ### x87 accuracy boundaries
 
 * Basic operations record sticky exception bits and report magnitude increments through C1. The implementation produces masked results. Unmasking exceptions does not suppress writeback or deliver deferred `#MF` on `WAIT`.
 * `FSIN`, `FCOS`, `FSINCOS`, `FPTAN`, `FPATAN`, `FYL2X`, `FYL2XP1` and `F2XM1` use fixed-point approximations. They apply guest rounding to the final extended-precision result. Intermediate approximations can still affect low bits and exception status. Trigonometric range reduction uses more bits of pi than x87 hardware. Tangent divides a rounded sine by a rounded cosine, with a separate correction for tiny arguments.
 * `FYL2XP1` is architecturally undefined unless `|x| <= 1 - sqrt(1/2)`. Outside that range it computes `y * log2(x + 1)` and treats `x + 1` as `FYL2X` treats its operand.
-* The instruction set is incomplete. Examples include `FPREM1`, `FSCALE`, `FXTRACT` and packed BCD. Saved environments omit the last opcode and instruction and data pointers.
+* Saved environments omit the last opcode and instruction and data pointers.
 
 ### Checking x87 changes
 

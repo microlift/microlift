@@ -629,3 +629,254 @@ fn binary_transcendentals_fault_on_an_empty_operand() {
         assert_eq!((jit.ctx.fpu_sw, jit.ctx.fpu_top), (IE | SF, 1));
     }
 }
+
+const FPREM1: [u8; 3] = [0xd9, 0xf5, 0xc3];
+const FSCALE: [u8; 3] = [0xd9, 0xfd, 0xc3];
+const FXTRACT: [u8; 3] = [0xd9, 0xf4, 0xc3];
+const INFINITY: Ext = [INT, 0x7fff];
+const SIGN: u64 = 0x8000;
+
+fn negated([m, se]: Ext) -> Ext {
+    [m, se ^ SIGN]
+}
+
+#[test]
+fn nearest_remainder_breaks_ties_to_an_even_quotient() {
+    let mut prem = compile(&FPREM1);
+    for (a, want, q) in [
+        (1, small_integer(1), 0),
+        (2, small_integer(2), 0), // 2/4 ties down to 0
+        (3, negated(small_integer(1)), 1),
+        (5, small_integer(1), 1),
+        (6, negated(small_integer(2)), 2), // 6/4 ties up to 2
+        (10, small_integer(2), 2),         // 10/4 ties down to 2
+        (31, negated(small_integer(1)), 8),
+    ] {
+        let got = execute(&mut prem, EXTENDED, small_integer(a), small_integer(4));
+        assert_eq!(got, (want, quotient_codes(q)), "{a}");
+        let got = execute(
+            &mut prem,
+            EXTENDED,
+            negated(small_integer(a)),
+            small_integer(4),
+        );
+        assert_eq!(got, (negated(want), quotient_codes(q)), "-{a}");
+    }
+}
+
+#[test]
+fn nearest_remainder_is_exact_and_at_most_half_the_divisor() {
+    let mut prem = compile(&FPREM1);
+    let mut seed = 0x2f6b_1d09_c5a8_7e43;
+    for cw in [EXTENDED, 0x7f | RC_UP, EXTENDED | RC_DOWN] {
+        for _ in 0..4096 {
+            let b = finite(&mut seed);
+            if b[0] & INT == 0 {
+                continue;
+            }
+            // Start below the divisor, where the quotient can still round to one.
+            let exponent = ((b[1] & 0x7fff) + next(&mut seed) % 66).saturating_sub(2);
+            let a = [
+                next(&mut seed) | INT,
+                exponent.clamp(1, 0x7ffe) | next(&mut seed) & SIGN,
+            ];
+            let want = ap(a).ieee_rem(ap(b)).value.to_bits();
+            let (got, status) = execute(&mut prem, cw, a, b);
+            assert_eq!(got, [want as u64, (want >> 64) as u64], "{a:x?} {b:x?}");
+            assert_eq!(status & !(C0 | C1 | C3), 0, "{a:x?} {b:x?}");
+        }
+    }
+}
+
+#[test]
+fn nearest_remainder_leaves_operands_far_below_the_divisor_alone() {
+    let mut prem = compile(&FPREM1);
+    let largest = [u64::MAX, 0x7ffe];
+    assert_eq!(
+        execute(&mut prem, EXTENDED, largest, INFINITY),
+        (largest, 0)
+    );
+    let quarter = [u64::MAX, 0x3ffd];
+    assert_eq!(execute(&mut prem, EXTENDED, quarter, ONE), (quarter, 0));
+    // A partial step truncates its quotient.
+    let three_halves = [INT | INT >> 1, 0x3fff];
+    let got = execute(&mut prem, EXTENDED, [INT, 0x3fff + 65], three_halves);
+    assert_eq!(got, ([INT, 0x3fff + 31], C2));
+}
+
+#[test]
+fn scaling_truncates_the_count_and_ignores_precision_control() {
+    let mut scale = compile(&FSCALE);
+    let x = [u64::MAX, 0x3fff];
+    let two_and_three_quarters = [0xb000_0000_0000_0000, 0x4000];
+    for (count, change) in [
+        (two_and_three_quarters, 2),
+        (negated(two_and_three_quarters), -2),
+        ([u64::MAX, 0x3ffe], 0),
+        ([0, 0], 0),
+    ] {
+        let got = execute(&mut scale, 0x7f, x, count);
+        assert_eq!(got, ([x[0], x[1].wrapping_add_signed(change)], 0));
+    }
+}
+
+#[test]
+fn scaling_rounds_once_when_it_leaves_the_exponent_range() {
+    let mut scale = compile(&FSCALE);
+    let up = small_integer(0x7fff);
+    let down = negated(up);
+    let largest = [u64::MAX, 0x7ffe];
+    for (rc, want) in [
+        (0, (INFINITY, OE | PE | C1)),
+        (RC_DOWN, (largest, OE | PE)),
+        (RC_ZERO, (largest, OE | PE)),
+    ] {
+        let got = execute(&mut scale, EXTENDED | rc, ONE, up);
+        assert_eq!(got, want);
+    }
+    for (rc, want) in [(0, ([0, 0], UE | PE)), (RC_UP, ([1, 0], UE | PE | C1))] {
+        assert_eq!(execute(&mut scale, EXTENDED | rc, ONE, down), want);
+    }
+    // An exact subnormal does not underflow, and scales back up exactly.
+    let to_least = negated(small_integer(16445));
+    assert_eq!(execute(&mut scale, EXTENDED, ONE, to_least), ([1, 0], 0));
+    let back = small_integer(16445);
+    assert_eq!(execute(&mut scale, EXTENDED, [1, 0], back), (ONE, DE));
+    // The count is not limited to the width of an integer register.
+    let huge = [INT, 0x7ffe];
+    let got = execute(&mut scale, EXTENDED, [1, 0], huge);
+    assert_eq!(got, (INFINITY, DE | OE | PE | C1));
+}
+
+#[test]
+fn scaling_by_infinity_is_invalid_only_against_its_opposite() {
+    let mut scale = compile(&FSCALE);
+    let minus_zero = [0, SIGN];
+    for (x, count, want) in [
+        ([0, 0], INFINITY, (INDEFINITE, IE)),
+        (INFINITY, negated(INFINITY), (INDEFINITE, IE)),
+        (INFINITY, INFINITY, (INFINITY, 0)),
+        (minus_zero, negated(INFINITY), (minus_zero, 0)),
+        (negated(ONE), INFINITY, (negated(INFINITY), 0)),
+        (negated(ONE), negated(INFINITY), (minus_zero, 0)),
+    ] {
+        let got = execute(&mut scale, EXTENDED, x, count);
+        assert_eq!(got, want, "{x:x?} {count:x?}");
+    }
+}
+
+#[test]
+fn extraction_splits_a_value_into_exponent_and_significand() {
+    let mut extract = compile(&FXTRACT);
+    let nan = [INT | 1 << 62 | 5, 0x7fff];
+    let minus_zero = [0, SIGN];
+    for (x, exponent, significand, status) in [
+        ([u64::MAX, 0xc005], small_integer(6), [u64::MAX, 0xbfff], 0),
+        (ONE, [0, 0], ONE, 0),
+        ([1, 0], negated(small_integer(16445)), ONE, DE),
+        (minus_zero, negated(INFINITY), minus_zero, ZE),
+        (negated(INFINITY), INFINITY, negated(INFINITY), 0),
+        (nan, nan, nan, 0),
+        ([INT | 5, 0x7fff], nan, nan, IE),
+        ([1 << 62, 0x3fff], INDEFINITE, INDEFINITE, IE),
+    ] {
+        let got = execute(&mut extract, EXTENDED, x, ONE);
+        assert_eq!(got, (exponent, status), "{x:x?}");
+        assert_eq!(extract.ctx.fpr[7], significand, "{x:x?}");
+        assert_eq!((extract.ctx.fpu_top, extract.ctx.fpu_tag), (7, 0x83));
+    }
+}
+
+#[test]
+fn extraction_fills_both_registers_with_the_indefinite_on_a_stack_fault() {
+    let mut extract = compile(&FXTRACT);
+    for (tag, fault) in [(0, IE | SF), (0x81, IE | SF | C1)] {
+        extract.ctx.fpu_tag = tag;
+        extract.ctx.fpu_top = 0;
+        extract.ctx.fpu_sw = 0;
+        extract.ctx.fpr[0] = ONE;
+        extract.ctx.rsp = extract.initial_rsp;
+        extract.ctx.rip = DEFAULT_LIFT_BASE;
+        extract.enter();
+        assert_eq!(extract.ctx.fpu_sw, fault);
+        assert_eq!(extract.ctx.fpr[0], INDEFINITE);
+        assert_eq!(extract.ctx.fpr[7], INDEFINITE);
+    }
+}
+
+/// Eighteen decimal digits as packed BCD.
+fn packed(digits: u64, negative: bool) -> [u8; 10] {
+    let mut out = [0; 10];
+    let mut rest = digits;
+    for byte in &mut out[..9] {
+        *byte = (rest % 10 | (rest / 10 % 10) << 4) as u8;
+        rest /= 100;
+    }
+    out[9] = u8::from(negative) << 7;
+    out
+}
+
+#[test]
+fn packed_decimal_loads_exactly_and_keeps_the_sign_of_zero() {
+    let mut load = compile(&[0xdf, 0x27, 0xc3]); // fbld [rdi]
+    let mut seed = 0x5be0_cd19_137e_2179;
+    let random = std::iter::repeat_with(|| next(&mut seed) % 10_u64.pow(18)).take(512);
+    for n in [0, 1, 99, 10_u64.pow(18) - 1].into_iter().chain(random) {
+        for negative in [false, true] {
+            let image = packed(n, negative);
+            load.ctx.rdi = image.as_ptr() as u64;
+            let (_, status) = execute(&mut load, EXTENDED, ONE, ONE);
+            let magnitude = if n == 0 { [0, 0] } else { small_integer(n) };
+            let sign = u64::from(negative) << 15;
+            assert_eq!(load.ctx.fpr[7], [magnitude[0], magnitude[1] | sign], "{n}");
+            assert_eq!((status, load.ctx.fpu_top), (0, 7));
+        }
+    }
+}
+
+#[test]
+fn packed_decimal_stores_round_to_an_integer_and_pop() {
+    let mut store = compile(&[0xdf, 0x37, 0xc3]); // fbstp [rdi]
+    let limit = 10_u64.pow(18);
+    let mut buffer = [0_u8; 12];
+    let mut seed = 0x1f83_d9ab_fb41_bd6b;
+    let mut check = |cw: u16, x: Ext, want: [u8; 10], flags: u16| {
+        buffer.fill(0xaa);
+        store.ctx.rdi = buffer.as_mut_ptr() as u64;
+        let (_, status) = execute(&mut store, cw, x, ONE);
+        assert_eq!(buffer[..10], want, "{x:x?}");
+        assert_eq!(buffer[10..], [0xaa; 2], "only ten bytes are written");
+        assert_eq!(status, flags, "{x:x?}");
+        assert_eq!((store.ctx.fpu_top, store.ctx.fpu_tag), (1, 2));
+    };
+    for _ in 0..512 {
+        let n = next(&mut seed) % (limit - 1) + 1;
+        check(EXTENDED, small_integer(n), packed(n, false), 0);
+        check(EXTENDED, negated(small_integer(n)), packed(n, true), 0);
+    }
+    let two_and_half = [0xa000_0000_0000_0000, 0x4000];
+    check(EXTENDED, two_and_half, packed(2, false), PE);
+    check(EXTENDED | RC_UP, two_and_half, packed(3, false), PE | C1);
+    check(
+        EXTENDED | RC_DOWN,
+        negated(two_and_half),
+        packed(3, true),
+        PE | C1,
+    );
+    check(EXTENDED, [0, SIGN], packed(0, true), 0);
+
+    let indefinite = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
+    // The largest value rounds out of range only when it rounds up.
+    let nearly = small_integer(limit);
+    let nearly = [nearly[0] - 1, nearly[1]];
+    check(EXTENDED | RC_DOWN, nearly, packed(limit - 1, false), PE);
+    check(EXTENDED | RC_UP, nearly, indefinite, IE);
+    for x in [
+        small_integer(limit),
+        INFINITY,
+        INDEFINITE,
+        [1 << 62, 0x3fff],
+    ] {
+        check(EXTENDED, x, indefinite, IE);
+    }
+}

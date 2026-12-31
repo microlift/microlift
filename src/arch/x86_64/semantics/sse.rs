@@ -3676,12 +3676,17 @@ impl<'a> Lifter<'a> {
             .builder
             .ins()
             .load(types::I32, self.guest_flags, ptr, 0);
+        self.set_mxcsr(val);
+        Ok(())
+    }
+
+    /// Replace `MXCSR`, dropping its reserved bits.
+    pub(super) fn set_mxcsr(&mut self, val: Value) {
         let val = self.builder.ins().band_imm_u(val, MXCSR_MASK as i64);
         let ctx = self.builder.use_var(self.state.context_ptr);
         let off = std::mem::offset_of!(RegisterContext, mxcsr) as i32;
         self.ctx_store(val, ctx, off);
         self.reload_fp_environment();
-        Ok(())
     }
 
     /// The single `m32` operand shared by `LDMXCSR`/`STMXCSR`.

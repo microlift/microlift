@@ -9,6 +9,7 @@ mod arithmetic;
 mod atan;
 pub(crate) mod round;
 use crate::arch::x86_64::context::X87_CW_RESET;
+use arithmetic::Quotient;
 pub(crate) use arithmetic::{denormal, signaling, unsupported};
 
 use cranelift::prelude::*;
@@ -1419,9 +1420,13 @@ pub enum F80Kernel {
     Atan2,
     /// The truncating partial remainder of `FPREM`, dividend first. Its status carries every condition code.
     Prem,
+    /// The rounding partial remainder of `FPREM1`, otherwise as [`Prem`](Self::Prem).
+    Prem1,
+    /// `x * 2^trunc(y)`, `x` first.
+    Scale,
 }
 
-pub const F80_KERNELS: [F80Kernel; 12] = [
+pub const F80_KERNELS: [F80Kernel; 14] = [
     F80Kernel::Add,
     F80Kernel::Sub,
     F80Kernel::Mul,
@@ -1434,6 +1439,8 @@ pub const F80_KERNELS: [F80Kernel; 12] = [
     F80Kernel::Yl2xp1,
     F80Kernel::Atan2,
     F80Kernel::Prem,
+    F80Kernel::Prem1,
+    F80Kernel::Scale,
 ];
 
 /// Emit the angle of the point `(x, y)` (`FPATAN`, with `x` in `ST(0)` and `y` in `ST(1)`) for raw 80-bit values,
@@ -1466,6 +1473,8 @@ impl F80Kernel {
             F80Kernel::Yl2xp1 => "__microlift_f80_yl2xp1_cw",
             F80Kernel::Atan2 => "__microlift_f80_atan2_cw",
             F80Kernel::Prem => "__microlift_f80_prem_cw",
+            F80Kernel::Prem1 => "__microlift_f80_prem1_cw",
+            F80Kernel::Scale => "__microlift_f80_scale_cw",
         }
     }
 
@@ -1529,7 +1538,9 @@ impl F80Kernel {
             Self::Yl2x => yl2x(b, p[0], p[1], p[2], p[3], p[4]),
             Self::Yl2xp1 => yl2xp1(b, p[0], p[1], p[2], p[3], p[4]),
             Self::Atan2 => atan::atan2(b, p),
-            Self::Prem => arithmetic::prem(b, p),
+            Self::Prem => arithmetic::prem(b, p, Quotient::Truncated),
+            Self::Prem1 => arithmetic::prem(b, p, Quotient::NearestEven),
+            Self::Scale => arithmetic::scale(b, p),
             _ => arithmetic::binary(b, self, p),
         };
         let flags = b.ins().ishl_imm_u(flags, 16);
