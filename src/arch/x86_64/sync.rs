@@ -69,6 +69,7 @@ impl<'a> Lifter<'a> {
     /// Reloads exactly the registers in `mask` (the read half of a
     /// [`BridgeEffects`](crate::core::bridge::BridgeEffects) mask); `image_base` is never reloaded.
     pub fn load_regs_masked(&mut self, mask: RegMask) -> crate::Result<()> {
+        self.state.x87 = Default::default();
         if self.config.analysis_mode || mask.is_empty() {
             return Ok(());
         }
@@ -286,6 +287,7 @@ impl<'a> Lifter<'a> {
 
     /// Loads the region's entry state; pinned registers arrive as parameters and are skipped.
     pub fn load_state_from_context(&mut self) -> crate::Result<()> {
+        self.state.x87 = Default::default();
         let ctx_ptr = self.builder.use_var(self.state.context_ptr);
 
         // RIP is materialised from current_ip on sync.

@@ -358,40 +358,66 @@ impl std::ops::DerefMut for RegisterContext {
     }
 }
 
-/// Converts an 80-bit x87 value to `f64` bits; exact for zero and in-range normals
-/// (round-trips with [`f64_bits_to_f80`]), else truncates and flushes denormals.
+const EXT_INT: u64 = 1 << 63;
+const EXT_BIAS_DELTA: i32 = 16383 - 1023;
+const EXTRA_BITS: u32 = 63 - 52;
+const DOUBLE_QUIET: u64 = 1 << 51;
+const DOUBLE_INF: u64 = f64::INFINITY.to_bits();
+
+/// Convert an x87 register to binary64 with the reset rounding mode.
+/// Like FST, quiet signaling NaNs and map unsupported values to indefinite.
 #[inline]
 pub fn f80_to_f64_bits(mantissa: u64, sign_exp: u16) -> u64 {
-    let sign = ((sign_exp >> 15) & 1) as u64;
-    if mantissa == 0 {
-        // +=0 (also the encoding produced for flushed/true zeros).
-        return sign << 63;
+    let sign = u64::from(sign_exp >> 15) << 63;
+    let exp = i32::from(sign_exp & 0x7fff);
+    if exp != 0 && mantissa & EXT_INT == 0 {
+        return EXT_INT | DOUBLE_INF | DOUBLE_QUIET;
     }
-    let exp80 = (sign_exp & 0x7FFF) as u64;
-    // f80 bias 16383, f64 bias 1023 -> exp64 = exp80 - 15360.
-    let exp64 = exp80.wrapping_sub(15360) & 0x7FF;
-    // Drop the explicit integer bit; the f64 fraction is the next 52 bits.
-    let frac = (mantissa >> 11) & 0x000F_FFFF_FFFF_FFFF;
-    (sign << 63) | (exp64 << 52) | frac
+    if exp == 0x7fff {
+        let payload = if mantissa == EXT_INT {
+            0
+        } else {
+            ((mantissa & !EXT_INT) >> EXTRA_BITS) | DOUBLE_QUIET
+        };
+        return sign | DOUBLE_INF | payload;
+    }
+    let biased = exp - EXT_BIAS_DELTA;
+    if biased >= 0x7ff {
+        return sign | DOUBLE_INF;
+    }
+    let shift = EXTRA_BITS + (1 - biased).max(0) as u32;
+    if shift > 64 {
+        return sign;
+    }
+    let sig = mantissa.checked_shr(shift).unwrap_or(0);
+    let discarded = mantissa << (64 - shift);
+    let inc = u64::from((discarded | (sig & 1)) > EXT_INT);
+    let base = (biased - 1).max(0) as u64;
+    sign | ((base << 52) + sig + inc)
 }
 
-/// Converts `f64` bits to `(mantissa, sign_exp)`, the layout [`f80_to_f64_bits`] consumes.
+/// Convert binary64 bits to the x87 register encoding used by FLD.
 #[inline]
 pub fn f64_bits_to_f80(bits: u64) -> (u64, u16) {
-    let sign = (bits >> 63) & 1;
-    let exp64 = (bits >> 52) & 0x7FF;
-    let frac = bits & 0x000F_FFFF_FFFF_FFFF;
-    if exp64 == 0 && frac == 0 {
-        return (0, (sign as u16) << 15);
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = ((bits & DOUBLE_INF) >> 52) as i32;
+    let frac = bits & ((1 << 52) - 1);
+    match exp {
+        0 if frac == 0 => (0, sign),
+        0 => {
+            let shift = frac.leading_zeros();
+            let exp = EXT_BIAS_DELTA + 1 + EXTRA_BITS as i32 - shift as i32;
+            (frac << shift, sign | exp as u16)
+        }
+        0x7ff => {
+            let quiet = if frac == 0 { 0 } else { DOUBLE_QUIET };
+            (EXT_INT | ((frac | quiet) << EXTRA_BITS), sign | 0x7fff)
+        }
+        _ => (
+            EXT_INT | (frac << EXTRA_BITS),
+            sign | (exp + EXT_BIAS_DELTA) as u16,
+        ),
     }
-    // Explicit integer bit set + fraction shifted up by 11.
-    let mantissa = (1u64 << 63) | (frac << 11);
-    let exp80 = if exp64 == 0x7FF {
-        0x7FFF // Inf / NaN
-    } else {
-        exp64 + 15360
-    };
-    (mantissa, ((sign as u16) << 15) | exp80 as u16)
 }
 
 #[cfg(test)]

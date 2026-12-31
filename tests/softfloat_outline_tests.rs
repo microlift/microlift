@@ -24,6 +24,9 @@ fn f80_program(op: &[u8]) -> Vec<u8> {
 const FADDP: [u8; 2] = [0xDE, 0xC1];
 const FMULP: [u8; 2] = [0xDE, 0xC9];
 const FDIVP: [u8; 2] = [0xDE, 0xF9];
+const FPATAN: [u8; 2] = [0xD9, 0xF3];
+const FYL2XP1: [u8; 2] = [0xD9, 0xF9];
+const FPREM: [u8; 2] = [0xD9, 0xF8];
 
 /// Run one `f80_program` over two inputs and return the 80-bit result.
 fn run_f80(op: &[u8], a: [u64; 2], b: [u64; 2], outline: bool) -> [u64; 2] {
@@ -54,11 +57,14 @@ const F80_SIX: [u64; 2] = [0xC000_0000_0000_0000, 0x4001];
 
 #[test]
 fn outlined_kernels_match_inline_emission() {
-    // Exact operands: both emission strategies must agree bit for bit.
-    let cases: [(&[u8], [u64; 2], [u64; 2]); 3] = [
+    // Both emission strategies must agree bit for bit.
+    let cases: [(&[u8], [u64; 2], [u64; 2]); 6] = [
         (&FADDP, F80_ONE, F80_TWO),   // 1 + 2
         (&FMULP, F80_TWO, F80_THREE), // 2 * 3
         (&FDIVP, F80_SIX, F80_THREE), // 6 / 3  (dst=st1=6, src=st0=3)
+        (&FPATAN, F80_ONE, F80_THREE),
+        (&FYL2XP1, F80_THREE, F80_ONE),
+        (&FPREM, F80_TWO, F80_THREE), // 3 mod 2
     ];
 
     for (op, a, b) in cases {
@@ -399,4 +405,39 @@ fn additional_pinned_and_unpinned_regions_share_the_same_helper_abi() {
         ..Default::default()
     };
     assert_eq!(helper_abi(pinned), helper_abi(LifterConfig::default()));
+}
+
+#[test]
+fn controlled_arithmetic_and_conversions_lower_on_all_cross_targets() {
+    let bytes = [
+        0xdb, 0x2f, 0xdb, 0x2e, // fldt [rdi]; fldt [rsi]
+        0xd8, 0xc1, 0xd8, 0xe1, // fadd; fsub
+        0xd8, 0xc9, 0xd8, 0xf1, // fmul; fdiv
+        0xd9, 0xfa, 0xd9, 0xfc, // fsqrt; frndint
+        0xd9, 0xf0, 0xd9, 0xf1, // f2xm1; fyl2x
+        0xd9, 0xf2, 0xdd, 0xd8, // fptan; fstp st(0)
+        0xd9, 0xf3, 0xd9, 0xf9, // fpatan; fyl2xp1
+        0xd9, 0xf8, // fprem
+        0xdd, 0x12, 0xdf, 0x1a, // fst qword [rdx]; fistp word [rdx]
+        0xc3,
+    ];
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "riscv64gc-unknown-linux-gnu",
+    ] {
+        for outline_helpers in [true, false] {
+            let config = LifterConfig {
+                outline_helpers,
+                ..Default::default()
+            };
+            let mut code = lift_to_code::<X86_64>(&bytes, DEFAULT_LIFT_BASE, config).unwrap();
+            code.func.signature.call_conv =
+                microlift::cranelift_codegen::isa::CallConv::triple_default(
+                    &triple.parse().unwrap(),
+                );
+            ArtifactBackend::compile_lifted_to_object(code, Some(triple), None, &[])
+                .unwrap_or_else(|e| panic!("compile for {triple}: {e}"));
+        }
+    }
 }

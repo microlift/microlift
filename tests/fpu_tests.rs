@@ -1,5 +1,5 @@
 //! x87 tests: lift a snippet and check `fpr`/`fpu_top` or memory after JIT execution.
-//! The stack is modelled in `f64`, so registers are compared as raw `f64` bits.
+//! Use raw ext80 pairs where rounding to f64 would hide a difference.
 
 use microlift::testkit::prelude::*;
 
@@ -18,6 +18,7 @@ fn set_phys(ctx: &mut RegisterContext, phys: usize, v: f64) {
     use microlift::context::f64_bits_to_f80;
     let (mant, se) = f64_bits_to_f80(v.to_bits());
     ctx.fpr[phys] = [mant, se as u64];
+    ctx.fpu_tag |= 1 << phys;
 }
 
 fn check_fxsave_image(bytes: &[u8], seed: u8) {
@@ -609,15 +610,17 @@ fn test_fcos_out_of_range_sets_c2() {
 
 #[test]
 fn test_fcos_nan_and_infinity() {
-    // Checked on the raw 80-bit encoding; `st()` cannot see NaN/infinity exponents.
     for &v in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let ctx = fcos(v);
         let phys = ctx.fpu_top as usize;
         let [mant, se] = ctx.fpr[phys];
         assert_eq!(
             (mant, se as u16),
-            (0xC000_0000_0000_0000, 0xFFFF),
-            "cos({v}) must be the QNaN indefinite"
+            (
+                0xC000_0000_0000_0000,
+                if v.is_nan() { 0x7FFF } else { 0xFFFF }
+            ),
+            "cos({v}) preserves a NaN sign and returns indefinite for infinity"
         );
         assert_eq!(
             ctx.fpu_sw & (1 << 10),
@@ -752,8 +755,11 @@ fn test_fsin_nan_and_infinity() {
         let [mant, se] = ctx.fpr[ctx.fpu_top as usize];
         assert_eq!(
             (mant, se as u16),
-            (0xC000_0000_0000_0000, 0xFFFF),
-            "sin({v}) must be the QNaN indefinite"
+            (
+                0xC000_0000_0000_0000,
+                if v.is_nan() { 0x7FFF } else { 0xFFFF }
+            ),
+            "sin({v}) preserves a NaN sign and returns indefinite for infinity"
         );
     }
 }
@@ -983,5 +989,129 @@ fn f2xm1_special_operands() {
     ];
     for (x, want) in cases {
         assert_eq!(x87_raw_op(&[x], F2XM1), want, "f2xm1({x:x?})");
+    }
+}
+
+const FPATAN: [u8; 2] = [0xD9, 0xF3];
+const FYL2XP1: [u8; 2] = [0xD9, 0xF9];
+
+#[test]
+fn fpatan_is_faithful_to_80_bits() {
+    // ((x), (y), (atan2(y, x) correctly rounded)), from a 400-bit reference.
+    #[rustfmt::skip]
+    const CASES: &[(F80, F80, F80)] = &[
+        ((0x8000000000000000, 0x3fff), (0x8000000000000000, 0x3fff), (0xc90fdaa22168c235, 0x3ffe)),
+        ((0x8000000000000000, 0xbfff), (0x8000000000000000, 0x3fff), (0x96cbe3f9990e91a8, 0x4000)),
+        ((0x8000000000000000, 0xbfff), (0x8000000000000000, 0xbfff), (0x96cbe3f9990e91a8, 0xc000)),
+        ((0x8000000000000000, 0x4000), (0x8000000000000000, 0x3fff), (0xed63382b0dda7b45, 0x3ffd)),
+        ((0x8000000000000000, 0x3fff), (0x8000000000000000, 0xc000), (0x8db70c975df22363, 0xbfff)),
+        ((0x8000000000000000, 0xc000), (0x8000000000000000, 0x3fff), (0xab63739cbfad72cc, 0x4000)),
+        ((0xc90fdaa22168c235, 0x4000), (0x9e3779b97f4a7c15, 0x3ffe), (0xc6e860bef5031aa5, 0x3ffc)),
+        ((0x8000000000000000, 0x3fff), (0xdeadbeefcafef00d, 0x3fc0), (0xdeadbeefcafef00d, 0x3fc0)),
+        ((0xdeadbeefcafef00d, 0xbfc0), (0x8000000000000000, 0x3fff), (0xc90fdaa22168c237, 0x3fff)),
+        ((0xdeadbeefcafef00d, 0xbfff), (0x8000000000000000, 0xbfc0), (0xc90fdaa22168c234, 0xc000)),
+        ((0x8000000000000000, 0x3fff), (0x8000000000000001, 0x3ffc), (0xfeadd4d5617b6e35, 0x3ffb)),
+        ((0xffffffffffffffff, 0x3fff), (0xfffffffffffffffe, 0x3fff), (0xc90fdaa22168c234, 0x3ffe)),
+        ((0x8000000000000000, 0x7ffe), (0xa000000000000000, 0x4001), (0xa000000000000000, 0x0002)),
+        ((0x8000000000000000, 0x0001), (0x8000000000000000, 0xfffe), (0xc90fdaa22168c235, 0xbfff)),
+    ];
+    for &(x, y, want) in CASES {
+        let got = x87_raw_op(&[y, x], FPATAN);
+        assert_faithful(got, want, &format!("fpatan(x={x:x?}, y={y:x?})"));
+    }
+}
+
+#[test]
+fn fpatan_covers_every_axis_and_diagonal() {
+    const INT_BIT: u64 = 0x8000_0000_0000_0000;
+    const SIGN: u16 = 0x8000;
+    const ZERO: F80 = (0, 0);
+    const ONE: F80 = (INT_BIT, 0x3FFF);
+    const INF: F80 = (INT_BIT, 0x7FFF);
+    const PI: F80 = (0xC90F_DAA2_2168_C235, 0x4000);
+    const HALF_PI: F80 = (PI.0, 0x3FFF);
+    const QUARTER_PI: F80 = (PI.0, 0x3FFE);
+    const THREE_QUARTER_PI: F80 = (0x96CB_E3F9_990E_91A8, 0x4000);
+    let negate = |(m, se): F80| (m, se | SIGN);
+    // (x, y, want), for a positive y. The result is odd in y.
+    let cases = [
+        (ZERO, ZERO, ZERO),
+        (negate(ZERO), ZERO, PI),
+        (ONE, ZERO, ZERO),
+        (negate(ONE), ZERO, PI),
+        (INF, ZERO, ZERO),
+        (negate(INF), ZERO, PI),
+        (ZERO, ONE, HALF_PI),
+        (negate(ZERO), ONE, HALF_PI),
+        (INF, ONE, ZERO),
+        (negate(INF), ONE, PI),
+        (ZERO, INF, HALF_PI),
+        (ONE, INF, HALF_PI),
+        (negate(ONE), INF, HALF_PI),
+        (INF, INF, QUARTER_PI),
+        (negate(INF), INF, THREE_QUARTER_PI),
+    ];
+    for (x, y, want) in cases {
+        for (y, want) in [(y, want), (negate(y), negate(want))] {
+            assert_eq!(
+                x87_raw_op(&[y, x], FPATAN),
+                want,
+                "fpatan(x={x:x?}, y={y:x?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn fyl2xp1_is_faithful_to_80_bits() {
+    // ((x), (y), (y * log2(x + 1) correctly rounded)), from a 400-bit reference.
+    #[rustfmt::skip]
+    const CASES: &[(F80, F80, F80)] = &[
+        ((0x95f619980c4336f7, 0xbffd), (0x8000000000000000, 0x3fff), (0xffffffffffffffff, 0xbffd)),
+        ((0x95f619980c4336f7, 0x3ffd), (0x8000000000000000, 0x3fff), (0xbdbfb1693cc7e3e5, 0x3ffd)),
+        ((0xcccccccccccccccd, 0x3ffb), (0xdeadbeefcafef00d, 0xc005), (0xf4f3ed6b98addcdf, 0xc002)),
+        ((0xcccccccccccccccd, 0xbffb), (0x8000000000000000, 0x3fff), (0x9ba6b2ecf30472e8, 0xbffc)),
+        ((0x8000000000000000, 0x3fbf), (0x8000000000000000, 0x3fff), (0xb8aa3b295c17f0bb, 0x3fbf)),
+        ((0x8000000000000000, 0xbf00), (0x9e3779b97f4a7c15, 0x4010), (0xe44229c9030e1667, 0xbf11)),
+        ((0xffffffffffffffff, 0x3f9b), (0x8000000000000000, 0x3fff), (0xb8aa3b295c17f0bb, 0x3f9c)),
+        ((0x8000000000000000, 0x0001), (0x8000000000000000, 0x4100), (0xb8aa3b295c17f0bc, 0x0102)),
+        ((0xc90fdaa22168c235, 0xbff0), (0xc90fdaa22168c235, 0xbfff), (0xe3d3a4920e1c93d0, 0x3ff1)),
+    ];
+    for &(x, y, want) in CASES {
+        let got = x87_raw_op(&[y, x], FYL2XP1);
+        assert_faithful(got, want, &format!("fyl2xp1(x={x:x?}, y={y:x?})"));
+    }
+}
+
+#[test]
+fn fyl2xp1_special_operands() {
+    const INT_BIT: u64 = 0x8000_0000_0000_0000;
+    const ZERO: F80 = (0, 0);
+    const MINUS_ZERO: F80 = (0, 0x8000);
+    const QUARTER: F80 = (INT_BIT, 0x3FFD);
+    const MINUS_QUARTER: F80 = (INT_BIT, 0xBFFD);
+    const ONE: F80 = (INT_BIT, 0x3FFF);
+    const MINUS_ONE: F80 = (INT_BIT, 0xBFFF);
+    const INF: F80 = (INT_BIT, 0x7FFF);
+    const MINUS_INF: F80 = (INT_BIT, 0xFFFF);
+    // (x, y, want)
+    let cases = [
+        (ZERO, ONE, ZERO),
+        (ZERO, MINUS_ONE, MINUS_ZERO),
+        (MINUS_ZERO, ONE, MINUS_ZERO),
+        (MINUS_ZERO, MINUS_ONE, ZERO),
+        (QUARTER, MINUS_ZERO, MINUS_ZERO),
+        (MINUS_QUARTER, ZERO, MINUS_ZERO),
+        (QUARTER, INF, INF),
+        (MINUS_QUARTER, INF, MINUS_INF),
+        (ZERO, INF, X87_INDEFINITE),
+        (MINUS_ZERO, MINUS_INF, X87_INDEFINITE),
+    ];
+    for (x, y, want) in cases {
+        assert_eq!(
+            x87_raw_op(&[y, x], FYL2XP1),
+            want,
+            "fyl2xp1(x={x:x?}, y={y:x?})"
+        );
     }
 }

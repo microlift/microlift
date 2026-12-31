@@ -364,3 +364,11 @@ required-features = ["testkit"]
 [[example]]
 name = "aarch64_links"
 required-features = ["testkit"]
+
+[[example]]
+name = "x87_probe"
+required-features = ["testkit"]
+
+[[test]]
+name = "x87_precision_tests"
+required-features = ["testkit"]

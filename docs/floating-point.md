@@ -13,6 +13,35 @@ For an [AArch64 guest](aarch64.md#register-and-fp-options), use native mode with
 
 Exceptions are recorded, never trapped, even when unmasked. x87 has its own control and status words and is unaffected.
 
+## x87 software arithmetic
+
+The x87 stack holds eight 80-bit registers. Each register has a 64-bit significand with an explicit integer bit and a 16-bit sign and exponent. When seeding a `RegisterContext`, put `ST(i)` in physical slot `(fpu_top + i) & 7` and set that slot's bit in `fpu_tag`. An unset bit means empty even when the register still holds data. `FXSAVE` can observe that data.
+
+Microlift forwards stack values within a block, following the virtual stack approach in FEX's `x87StackOptimizationPass.cpp`. Physical writes stay visible in the context for exits, callbacks and fault recovery. A new block or a context reload discards the cached values.
+
+`FADD`, `FSUB`, `FMUL`, `FDIV`, their reverse, integer and popping forms, and `FSQRT` use integer IR. The precision control field selects 24, 53 or 64 significand bits with the extended exponent range. The rounding control field selects nearest even, down, up or toward zero. Precision reduction and gradual underflow share a single rounding step. Division uses two base-2^32 quotient digits. Square root refines an integer estimate with Newton steps. Both correct the estimate against the full remainder before rounding.
+
+The public `emit_f80_*` arithmetic builders use the reset control word and return the value alone. The lifted instruction supplies the live control word to the same implementation. Outlined arithmetic helpers use the `_cw` suffix and pack status above the 16-bit sign and exponent in the second return register. Rebuild previously compiled guest images to pick up these changes.
+
+Floating-point stores round directly to binary32 or binary64. Integer stores check the rounded value against the signed destination range and return that width's integer indefinite on invalid conversion. `FISTTP` always truncates. `FRNDINT` keeps the sign of zero. The seven [constant loads](https://intel.github.io/SDM/instruction/FLD1-FLDL2T-FLDL2E-FLDPI-FLDLG2-FLDLN2-FLDZ.html) follow rounding control without raising the precision exception.
+
+`FPREM` is exact and ignores precision control. It finishes when the exponents differ by less than 64, and reports quotient bits 2, 1 and 0 in C0, C3 and C1. Otherwise it sets C2 alone and retires 32 plus the difference modulo 32 quotient bits. The architecture allows any count from 32 to 63.
+
+### x87 accuracy boundaries
+
+* Basic operations record sticky exception bits and report magnitude increments through C1. The implementation produces masked results. Unmasking exceptions does not suppress writeback or deliver deferred `#MF` on `WAIT`.
+* `FSIN`, `FCOS`, `FSINCOS`, `FPTAN`, `FPATAN`, `FYL2X`, `FYL2XP1` and `F2XM1` use fixed-point approximations. They apply guest rounding to the final extended-precision result. Intermediate approximations can still affect low bits and exception status. Trigonometric range reduction uses more bits of pi than x87 hardware. Tangent divides a rounded sine by a rounded cosine, with a separate correction for tiny arguments.
+* `FYL2XP1` is architecturally undefined unless `|x| <= 1 - sqrt(1/2)`. Outside that range it computes `y * log2(x + 1)` and treats `x + 1` as `FYL2X` treats its operand.
+* The instruction set is incomplete. Examples include `FPREM1`, `FSCALE`, `FXTRACT` and packed BCD. Saved environments omit the last opcode and instruction and data pointers.
+
+### Checking x87 changes
+
+Run `cargo test --release --features testkit --test x87_precision_tests` for differential arithmetic and status tests. The testkit's Unicorn comparison does not cover the x87 register stack. The tests compare raw register pairs against APFloat and use integer square roots and remainders for `FSQRT`. For an independent check at reduced precision, FEX's bundled SoftFloat uses `roundingPrecision` values 32, 64 and 80 for 24, 53 and 64 significand bits respectively.
+
+Run `cargo run --release --features testkit --example x87_probe` for JIT time, median warm time per repeated sequence and raw results. The exchange sequence contains two exchanges. The load/add/pop sequence is an 80-bit load followed by a popping add.
+
+For a mixed workload, FEX revision `77f89219b` has a 32-bit sequence in `unittests/InstructionCountCI/FlagM/x87-HalfLife.json`. To run it in Microlift, take the instructions in `Block1` from the first `fld` through `fucomi`, widen the address registers to 64 bits and reserve 48 bytes of stack space around the sequence. Pass pointers to three arrays of three floats in RCX, RDX and RAX. Restore RSP before returning. Reset TOP, tags and status before each run and compare all three live 80-bit results and the status word across builds.
+
 ## Setting it up
 
 The lift and the ISA must agree. Compiling refuses a mismatch.

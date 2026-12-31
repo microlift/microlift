@@ -1,15 +1,19 @@
 //! x87 FPU instruction semantics.
 //!
-//! The stack lives in the [`RegisterContext`] (computed pointers off a runtime `TOP`), not SSA, so no entry/exit sync is needed.
-//! Registers are raw 80-bit `(mant: i64, se: i32)` pairs; arithmetic goes through the bit-exact
-//! [`crate::arch::x86_64::semantics::softfloat`] kernels, `f64` only for `m32`/`m64` narrowing.
+//! Stack writes reach the context immediately for fault recovery and exits.
+//! Within a block, a virtual stack forwards full 80-bit values across
+//! pushes, pops and exchanges without reloading the physical registers.
+
+mod convert;
 
 use crate::MicroliftError;
 use crate::arch::x86_64::context::{RegisterContext, X87_CW_RESET};
 use crate::arch::x86_64::semantics::softfloat::{self, F80Kernel};
 use crate::lifter::{Lifter, X86Flag};
+use convert::FloatFormat;
 use cranelift::prelude::*;
-use iced_x86::{Instruction, MemorySize, OpKind};
+use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind};
+use softfloat::{INT_BIT as F80_INT_BIT, round};
 
 /// Binary x87 arithmetic ops, so one handler covers `FADD`/`FSUB`/`FSUBR`/`FMUL`/`FDIV`/`FDIVR` and their popping forms.
 #[derive(Clone, Copy)]
@@ -27,57 +31,40 @@ pub(super) enum FpuOp {
 /// A raw 80-bit x87 value in IR: `(mantissa: i64, sign_exp: i32)`.
 type F80 = (Value, Value);
 
+#[derive(Default, Clone, Copy)]
+enum Slot {
+    #[default]
+    Unknown,
+    Full(F80),
+    Empty,
+}
+
+#[derive(Default)]
+pub(crate) struct StackCache {
+    block: Option<Block>,
+    slots: [Slot; 8],
+}
+
+const STACK_FAULT: i64 = round::INVALID | (1 << 6);
+
 // Status-word condition-code bit positions.
-const SW_C0: i64 = 1 << 8;
-const SW_C1: i64 = 1 << 9;
-const SW_C2: i64 = 1 << 10;
-const SW_C3: i64 = 1 << 14;
+const SW_C0: i64 = round::C0;
+const SW_C1: i64 = round::C1;
+const SW_C2: i64 = round::C2;
+const SW_C3: i64 = round::C3;
 const SW_CC_MASK: i64 = SW_C0 | SW_C1 | SW_C2 | SW_C3;
 
-/// Significand with only the explicit integer bit set: the mantissa of `1.0` (biased exponent `0x3FFF`).
-const F80_INT_BIT: i64 = 0x8000_0000_0000_0000u64 as i64;
-
-/// An IEEE interchange format, for conversions to and from the x87's own.
-#[derive(Copy, Clone)]
-struct FloatFormat {
-    fraction_bits: i64,
-    /// The all-ones exponent field of infinities and NaNs.
-    special_exponent: i64,
-}
-
-impl FloatFormat {
-    const SINGLE: Self = Self {
-        fraction_bits: 23,
-        special_exponent: 0xFF,
-    };
-    const DOUBLE: Self = Self {
-        fraction_bits: 52,
-        special_exponent: 0x7FF,
-    };
-    const X87_BIAS: i64 = 16383;
-    /// Fraction bits of an x87 significand, whose integer bit is explicit.
-    const X87_FRACTION_BITS: i64 = 63;
-
-    /// The x87 exponent field of a normal number less this format's.
-    const fn rebias(self) -> i64 {
-        Self::X87_BIAS - self.special_exponent / 2
-    }
-
-    /// Low significand bits an x87 value has over this format.
-    const fn dropped_bits(self) -> i64 {
-        Self::X87_FRACTION_BITS - self.fraction_bits
-    }
-
-    const fn fraction_mask(self) -> i64 {
-        (1 << self.fraction_bits) - 1
-    }
-
-    const fn sign_shift(self) -> i64 {
-        self.fraction_bits + self.special_exponent.count_ones() as i64
-    }
-}
-
 impl<'a> Lifter<'a> {
+    fn fpu_slots(&mut self) -> &mut [Slot; 8] {
+        let block = self.builder.current_block();
+        let cache = &mut self.state.x87;
+        if cache.block != block {
+            cache.block = block;
+            cache.slots.fill(Slot::Unknown);
+        }
+        &mut cache.slots
+    }
+
     fn fpu_ctx_ptr(&mut self) -> Value {
         self.builder.use_var(self.state.context_ptr)
     }
@@ -97,11 +84,10 @@ impl<'a> Lifter<'a> {
         self.ctx_store(t16, ctx, off);
     }
 
-    fn fpu_st_ptr(&mut self, i: u32) -> Value {
+    fn fpu_phys_index(&mut self, i: u32) -> Value {
         let top = self.fpu_load_top();
         let raw = self.builder.ins().iadd_imm_s(top, i as i64);
-        let phys = self.builder.ins().band_imm_u(raw, 7);
-        self.fpu_phys_ptr(phys)
+        self.builder.ins().band_imm_u(raw, 7)
     }
 
     /// Pointer to physical slot `phys` (`I32`, 0-7), for computed slots.
@@ -114,8 +100,49 @@ impl<'a> Lifter<'a> {
         self.builder.ins().iadd(base, byte_off)
     }
 
-    fn fpu_read_st_raw(&mut self, i: u32) -> (Value, Value) {
-        let p = self.fpu_st_ptr(i);
+    fn fpu_occupied(&mut self, phys: Value) -> Value {
+        let tag = self.fpu_load_tag();
+        let bits = self.builder.ins().ushr(tag, phys);
+        let bit = self.builder.ins().band_imm_u(bits, 1);
+        self.builder.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
+    }
+
+    fn fpu_indefinite_if(&mut self, fault: Value, (m, se): F80) -> F80 {
+        let (qm, qse) = softfloat::qnan(&mut self.builder);
+        (
+            self.builder.ins().select(fault, qm, m),
+            self.builder.ins().select(fault, qse, se),
+        )
+    }
+
+    /// Return the empty predicate separately so stores can defer the
+    /// stack fault until after the guest memory access succeeds.
+    fn fpu_source(&mut self, i: u32) -> (F80, Option<Value>) {
+        if let Slot::Full(value) = self.fpu_slots()[i as usize] {
+            return (value, None);
+        }
+        let phys = self.fpu_phys_index(i);
+        let value = self.fpu_read_phys(phys);
+        let occupied = self.fpu_occupied(phys);
+        let empty = self.builder.ins().bxor_imm_u(occupied, 1);
+        (self.fpu_indefinite_if(empty, value), Some(empty))
+    }
+
+    fn fpu_record_empty(&mut self, empty: Option<Value>) {
+        if let Some(empty) = empty {
+            let flags = round::flag(&mut self.builder, empty, STACK_FAULT);
+            self.fpu_merge_status(0, flags);
+        }
+    }
+
+    fn fpu_read_st(&mut self, i: u32) -> F80 {
+        let (value, empty) = self.fpu_source(i);
+        self.fpu_record_empty(empty);
+        value
+    }
+
+    fn fpu_read_phys(&mut self, phys: Value) -> F80 {
+        let p = self.fpu_phys_ptr(phys);
         let x87 = self.x87_flags();
         let mant = self.builder.ins().load(types::I64, x87, p, 0);
         let se16 = self.builder.ins().load(types::I16, x87, p, 8);
@@ -124,8 +151,12 @@ impl<'a> Lifter<'a> {
     }
 
     fn fpu_write_st_raw(&mut self, i: u32, mant: Value, se: Value) {
-        let p = self.fpu_st_ptr(i);
-        self.fpu_write_ptr_raw(p, mant, se);
+        let phys = self.fpu_phys_index(i);
+        if !matches!(self.fpu_slots()[i as usize], Slot::Full(_)) {
+            self.fpu_set_tag_phys(phys, true);
+        }
+        self.fpu_slots()[i as usize] = Slot::Full((mant, se));
+        self.fpu_write_phys_raw(phys, mant, se);
     }
 
     fn fpu_write_phys_raw(&mut self, phys: Value, mant: Value, se: Value) {
@@ -145,13 +176,26 @@ impl<'a> Lifter<'a> {
         let top = self.fpu_load_top();
         let dec = self.builder.ins().iadd_imm_s(top, -1);
         let new_top = self.builder.ins().band_imm_u(dec, 7);
+        let (mant, se) = if matches!(self.fpu_slots()[7], Slot::Empty) {
+            self.fpu_clear_c1();
+            (mant, se)
+        } else {
+            let overflow = self.fpu_occupied(new_top);
+            let flags = round::flag(&mut self.builder, overflow, STACK_FAULT | SW_C1);
+            self.fpu_record(flags);
+            self.fpu_indefinite_if(overflow, (mant, se))
+        };
+        self.fpu_slots().rotate_right(1);
+        self.fpu_slots()[0] = Slot::Full((mant, se));
         self.fpu_store_top(new_top);
-        self.fpu_write_st_raw(0, mant, se);
+        self.fpu_write_phys_raw(new_top, mant, se);
         self.fpu_set_tag_phys(new_top, true);
     }
 
     /// Pop: mark `ST(0)` empty in the tag word and increment `TOP`.
     fn fpu_pop(&mut self) {
+        self.fpu_slots()[0] = Slot::Empty;
+        self.fpu_slots().rotate_left(1);
         let top = self.fpu_load_top();
         self.fpu_set_tag_phys(top, false);
         let inc = self.builder.ins().iadd_imm_s(top, 1);
@@ -198,319 +242,38 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// Convert a raw 80-bit value to the bits of a `format` number, rounding to nearest-even (the control word's rounding
-    /// mode is not modelled). NaNs are quieted and keep their top payload bits; overflow gives infinity; underflow gives
-    /// correctly rounded denormals or zero. Integer arithmetic only: a host conversion would obey and update `MXCSR`.
-    fn f80_to_float(&mut self, mant: Value, se: Value, format: FloatFormat) -> Value {
-        let sign_i32 = self.builder.ins().ushr_imm_u(se, 15);
-        let sign_i32 = self.builder.ins().band_imm_u(sign_i32, 1);
-        let sign = self.builder.ins().uextend(types::I64, sign_i32);
-        let sign_bit = self.builder.ins().ishl_imm_u(sign, format.sign_shift());
-
-        let exp80 = self.builder.ins().band_imm_u(se, 0x7FFF);
-        let exp80_64 = self.builder.ins().uextend(types::I64, exp80);
-        let e = self.builder.ins().iadd_imm_s(exp80_64, -format.rebias());
-
-        let is_special = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, exp80_64, 0x7FFF);
-        let is_zero_mant = self.builder.ins().icmp_imm_s(IntCC::Equal, mant, 0);
-        let overflow = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, e, format.special_exponent);
-        let subnormal = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedLessThanOrEqual, e, 0);
-
-        // Halved, keeping a set low bit sticky, so that dropping all 64 bits is still a shift; it can round up to one.
-        let one = self.builder.ins().iconst(types::I64, 1);
-        let halved = {
-            let sticky = self.builder.ins().band(mant, one);
-            let halved = self.builder.ins().ushr_imm_u(mant, 1);
-            self.builder.ins().bor(halved, sticky)
-        };
-        // Normals drop the bits past the fraction, a subnormal result `1 - e` more, against the format's fixed scale.
-        let dropped = format.dropped_bits() - 1;
-        let shift_normal = self.builder.ins().iconst(types::I64, dropped);
-        let shift_sub = {
-            let scale = self.builder.ins().iconst(types::I64, dropped + 1);
-            self.builder.ins().isub(scale, e)
-        };
-        let shift = self
-            .builder
-            .ins()
-            .select(subnormal, shift_sub, shift_normal);
-        let too_small = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThan, shift, 63);
-        let c63 = self.builder.ins().iconst(types::I64, 63);
-        let sh = self.builder.ins().select(too_small, c63, shift);
-
-        let keep = self.builder.ins().ushr(halved, sh);
-        let mask = {
-            let m = self.builder.ins().ishl(one, sh);
-            self.builder.ins().iadd_imm_s(m, -1)
-        };
-        let rem = self.builder.ins().band(halved, mask);
-        let half = {
-            let shm1 = self.builder.ins().iadd_imm_s(sh, -1);
-            self.builder.ins().ishl(one, shm1)
-        };
-        let gt = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, rem, half);
-        let eq = self.builder.ins().icmp(IntCC::Equal, rem, half);
-        let odd = self.builder.ins().band(keep, one);
-        let odd = self.builder.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
-        let tie_up = self.builder.ins().band(eq, odd);
-        let round_up = self.builder.ins().bor(gt, tie_up);
-        let inc = self.builder.ins().uextend(types::I64, round_up);
-        let keep_r = self.builder.ins().iadd(keep, inc);
-        let zero64 = self.builder.ins().iconst(types::I64, 0);
-        let keep_final = self.builder.ins().select(too_small, zero64, keep_r);
-
-        // combined = (base_exp << 52) + significand; a rounding carry bumps the exponent, as IEEE requires (the largest rounds to infinity).
-        let e_minus_1 = self.builder.ins().iadd_imm_s(e, -1);
-        let base_exp = self.builder.ins().select(subnormal, zero64, e_minus_1);
-        let exp_field = self
-            .builder
-            .ins()
-            .ishl_imm_u(base_exp, format.fraction_bits);
-        let combined = self.builder.ins().iadd(exp_field, keep_final);
-
-        // Specials: the top significand bits are the payload.
-        let inf_bits = self
-            .builder
-            .ins()
-            .iconst(types::I64, format.special_exponent << format.fraction_bits);
-        let frac = self
-            .builder
-            .ins()
-            .ushr_imm_u(mant, format.dropped_bits());
-        let frac = self
-            .builder
-            .ins()
-            .band_imm_u(frac, format.fraction_mask());
-        let payload = self.builder.ins().ishl(mant, one);
-        let is_nan = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::NotEqual, payload, 0);
-        let quiet = self.builder.ins().uextend(types::I64, is_nan);
-        let quiet = self
-            .builder
-            .ins()
-            .ishl_imm_u(quiet, format.fraction_bits - 1);
-        let frac = self.builder.ins().bor(frac, quiet);
-        let special_bits = self.builder.ins().bor(inf_bits, frac);
-
-        let magnitude = self.builder.ins().select(overflow, inf_bits, combined);
-        let magnitude = self
-            .builder
-            .ins()
-            .select(is_special, special_bits, magnitude);
-        let magnitude = self.builder.ins().select(is_zero_mant, zero64, magnitude);
-
-        self.builder.ins().bor(sign_bit, magnitude)
-    }
-
-    /// Convert the bits of a `format` number, an `I64`, to a raw 80-bit value; exact, but for quieting NaNs.
-    fn float_to_f80(&mut self, bits: Value, format: FloatFormat) -> (Value, Value) {
-        let sign = self.builder.ins().ushr_imm_u(bits, format.sign_shift());
-        let sign = self.builder.ins().band_imm_u(sign, 1);
-        let exp64 = self.builder.ins().ushr_imm_u(bits, format.fraction_bits);
-        let exp64 = self
-            .builder
-            .ins()
-            .band_imm_u(exp64, format.special_exponent);
-        let frac = self.builder.ins().band_imm_u(bits, format.fraction_mask());
-
-        let frac_sh = self
-            .builder
-            .ins()
-            .ishl_imm_u(frac, format.dropped_bits());
-        let int_bit = self.builder.ins().iconst(types::I64, (1u64 << 63) as i64);
-        let mant_normal = self.builder.ins().bor(int_bit, frac_sh);
-
-        let is_exp_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, exp64, 0);
-        let is_frac_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, frac, 0);
-        let is_zero = self.builder.ins().band(is_exp_zero, is_frac_zero);
-        let is_subnormal = self.builder.ins().band_not(is_exp_zero, is_frac_zero);
-        let is_special = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, exp64, format.special_exponent);
-        let is_nan = self.builder.ins().band_not(is_special, is_frac_zero);
-        let quiet = self.builder.ins().uextend(types::I64, is_nan);
-        let quiet = self.builder.ins().ishl_imm_u(quiet, 62);
-        let mant_normal = self.builder.ins().bor(mant_normal, quiet);
-
-        // Subnormal: normalise the fraction's top bit to bit 63, which `clz` counts from.
-        let clz = self.builder.ins().clz(frac);
-        let mant_sub = self.builder.ins().ishl(frac, clz);
-        let exp80_sub = {
-            let base = self
-                .builder
-                .ins()
-                .iconst(types::I64, format.rebias() + format.dropped_bits() + 1);
-            self.builder.ins().isub(base, clz)
-        };
-
-        let exp80_normal = self.builder.ins().iadd_imm_s(exp64, format.rebias());
-        let special_exp = self.builder.ins().iconst(types::I64, 0x7FFF);
-        let zero_val = self.builder.ins().iconst(types::I64, 0);
-        let exp80 = self
-            .builder
-            .ins()
-            .select(is_special, special_exp, exp80_normal);
-        let exp80 = self.builder.ins().select(is_subnormal, exp80_sub, exp80);
-        let exp80 = self.builder.ins().select(is_zero, zero_val, exp80);
-        let mant = self
-            .builder
-            .ins()
-            .select(is_subnormal, mant_sub, mant_normal);
-        let mant = self.builder.ins().select(is_zero, zero_val, mant);
-
-        let sign15 = self.builder.ins().ishl_imm_u(sign, 15);
-        let se = self.builder.ins().bor(sign15, exp80);
-        let se = self.builder.ins().ireduce(types::I32, se);
-        (mant, se)
-    }
-
-    /// Convert a signed 64-bit integer to a raw 80-bit value; exact.
-    fn i64_to_f80(&mut self, v: Value) -> (Value, Value) {
-        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, v, 0);
-        let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-        // `i64::MIN` wraps to 2^63, the correct magnitude.
-        let negated = self.builder.ins().ineg(v);
-        let mag = self.builder.ins().select(neg, negated, v);
-
-        let lz = self.builder.ins().clz(mag);
-        let mant_norm = self.builder.ins().ishl(mag, lz);
-        // Unbiased exponent of the integer bit = 63 - lz; biased += 16383.
-        let bias = self.builder.ins().iconst(types::I64, 16383 + 63);
-        let exp = self.builder.ins().isub(bias, lz);
-
-        let sign_i64 = self.builder.ins().uextend(types::I64, neg);
-        let sign15 = self.builder.ins().ishl_imm_u(sign_i64, 15);
-        let se = self.builder.ins().bor(sign15, exp);
-        let se = self.builder.ins().ireduce(types::I32, se);
-
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        let mant = self.builder.ins().select(is_zero, zero, mant_norm);
-        let se = {
-            let se_zero = self.builder.ins().iconst(types::I32, 0);
-            self.builder.ins().select(is_zero, se_zero, se)
-        };
-        (mant, se)
-    }
-
-    /// Convert a raw 80-bit value to `i64`: `truncate` rounds toward zero (`FISTTP`), else nearest-even (`FIST`/`FISTP`).
-    /// Out-of-range saturates to the integer indefinite (`0x8000_0000_0000_0000`).
-    fn f80_to_i64(&mut self, mant: Value, se: Value, truncate: bool) -> Value {
-        let sign_sh = self.builder.ins().ushr_imm_u(se, 15);
-        let sign = self.builder.ins().band_imm_u(sign_sh, 1);
-        let exp80 = self.builder.ins().band_imm_u(se, 0x7FFF);
-        let e = self.builder.ins().iadd_imm_s(exp80, -16383);
-        let e = self.builder.ins().sextend(types::I64, e);
-
-        // shift = 63 - e : right-shift applied to `mant` to drop the fraction.
-        let c63 = self.builder.ins().iconst(types::I64, 63);
-        let shift = self.builder.ins().isub(c63, e);
-
-        let shift_clamped = {
-            // Cap at 63 so the shift is defined; shift >= 64 is selected away below.
-            let sixty3 = self.builder.ins().iconst(types::I64, 63);
-            let too_small = self
-                .builder
-                .ins()
-                .icmp(IntCC::SignedGreaterThan, shift, sixty3);
-            self.builder.ins().select(too_small, sixty3, shift)
-        };
-        let trunc_mag = self.builder.ins().ushr(mant, shift_clamped);
-
-        let mag = if truncate {
-            trunc_mag
-        } else {
-            // Nearest-even from the shifted-out bits.
-            let one = self.builder.ins().iconst(types::I64, 1);
-            let mask = {
-                let m = self.builder.ins().ishl(one, shift_clamped);
-                self.builder.ins().iadd_imm_s(m, -1)
-            };
-            let rem = self.builder.ins().band(mant, mask);
-            let half = {
-                let sh = self.builder.ins().iadd_imm_s(shift_clamped, -1);
-                self.builder.ins().ishl(one, sh)
-            };
-            let gt = self
-                .builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, rem, half);
-            let eq = self.builder.ins().icmp(IntCC::Equal, rem, half);
-            let odd = self.builder.ins().band_imm_u(trunc_mag, 1);
-            let odd = self.builder.ins().icmp_imm_s(IntCC::NotEqual, odd, 0);
-            let tie_up = self.builder.ins().band(eq, odd);
-            let round_up = self.builder.ins().bor(gt, tie_up);
-            let inc = self.builder.ins().uextend(types::I64, round_up);
-            // No shift (shift==0) -> already integral, don't round.
-            let no_frac = self
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, shift_clamped, 0);
-            let inc = {
-                let zero = self.builder.ins().iconst(types::I64, 0);
-                self.builder.ins().select(no_frac, zero, inc)
-            };
-            self.builder.ins().iadd(trunc_mag, inc)
-        };
-
-        let neg_mag = self.builder.ins().ineg(mag);
-        let is_neg = self.builder.ins().icmp_imm_s(IntCC::NotEqual, sign, 0);
-        let signed = self.builder.ins().select(is_neg, neg_mag, mag);
-
-        // Out-of-range: value < 1 (shift >= 64) -> 0; magnitude too large
-        // (shift < 0, i.e. exponent >= 63) -> integer indefinite.
-        let value_lt_one =
-            self.builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, shift, 64);
-        let too_large = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedLessThan, shift, 0);
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        let indef = self.builder.ins().iconst(types::I64, i64::MIN);
-        let r = self.builder.ins().select(value_lt_one, zero, signed);
-        self.builder.ins().select(too_large, indef, r)
-    }
-
-    /// Load a floating-point memory operand (`m32`/`m64`/`m80`) as a raw 80-bit pair; exact.
+    /// Widen a memory operand to the register format.
     fn fpu_load_mem_f80(
         &mut self,
         instruction: &Instruction,
         op_index: u32,
     ) -> crate::Result<(Value, Value)> {
+        if matches!(
+            instruction.memory_size(),
+            MemorySize::Int16 | MemorySize::Int32
+        ) {
+            return self.fpu_load_mem_int_f80(instruction, op_index);
+        }
         let ptr = self.get_mem_ptr(instruction, op_index)?;
         match instruction.memory_size() {
             MemorySize::Float32 => {
-                let bits = self
-                    .builder
-                    .ins()
-                    .uload32(self.guest_flags, ptr, 0);
-                Ok(self.float_to_f80(bits, FloatFormat::SINGLE))
+                let bits = self.builder.ins().uload32(self.guest_flags, ptr, 0);
+                Ok(self.float_to_f80(
+                    bits,
+                    FloatFormat::SINGLE,
+                    instruction.mnemonic() == Mnemonic::Fld,
+                ))
             }
             MemorySize::Float64 => {
                 let bits = self
                     .builder
                     .ins()
                     .load(types::I64, self.guest_flags, ptr, 0);
-                Ok(self.float_to_f80(bits, FloatFormat::DOUBLE))
+                Ok(self.float_to_f80(
+                    bits,
+                    FloatFormat::DOUBLE,
+                    instruction.mnemonic() == Mnemonic::Fld,
+                ))
             }
             MemorySize::Float80 => {
                 let mant = self
@@ -571,7 +334,7 @@ impl<'a> Lifter<'a> {
             OpKind::Memory => self.fpu_load_mem_f80(instruction, 0)?,
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, 0)?;
-                self.fpu_read_st_raw(i)
+                self.fpu_read_st(i)
             }
             other => {
                 return Err(MicroliftError::UnsupportedInstruction {
@@ -590,34 +353,61 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// Push an implicit constant (`FLDZ`, `FLD1`, `FLDPI`, ...), converted at lift time.
-    pub(super) fn handle_fld_const(&mut self, value: f64) -> crate::Result<()> {
-        let (mant_bits, se_bits) = crate::arch::x86_64::context::f64_bits_to_f80(value.to_bits());
-        let mant = self.builder.ins().iconst(types::I64, mant_bits as i64);
-        let se = self.builder.ins().iconst(types::I32, se_bits as i64);
+    /// The constants have two extra bits internally. Only RC affects them,
+    /// and rounding them raises neither PE nor C1.
+    pub(super) fn handle_fld_const(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let (floor, exp, nearest_up): (u64, i64, bool) = match instruction.mnemonic() {
+            Mnemonic::Fldz => (0, 0, false),
+            Mnemonic::Fld1 => (1 << 63, 0x3fff, false),
+            Mnemonic::Fldpi => (0xc90f_daa2_2168_c234, 0x4000, true),
+            Mnemonic::Fldl2t => (0xd49a_784b_cd1b_8afe, 0x4000, false),
+            Mnemonic::Fldl2e => (0xb8aa_3b29_5c17_f0bb, 0x3fff, true),
+            Mnemonic::Fldlg2 => (0x9a20_9a84_fbcf_f798, 0x3ffd, true),
+            Mnemonic::Fldln2 => (0xb172_17f7_d1cf_79ab, 0x3ffe, true),
+            _ => unreachable!(),
+        };
+        let mut mant = self.builder.ins().iconst(types::I64, floor as i64);
+        if !matches!(instruction.mnemonic(), Mnemonic::Fldz | Mnemonic::Fld1) {
+            let cw = self.fpu_control();
+            let rc = round::mode(&mut self.builder, cw);
+            let up = if nearest_up {
+                let odd = self.builder.ins().band_imm_u(rc, 1);
+                self.builder.ins().icmp_imm_s(IntCC::Equal, odd, 0)
+            } else {
+                self.builder.ins().icmp_imm_s(IntCC::Equal, rc, round::UP)
+            };
+            let inc = self.builder.ins().uextend(types::I64, up);
+            mant = self.builder.ins().iadd(mant, inc);
+        }
+        let se = self.builder.ins().iconst(types::I32, exp);
         self.fpu_push_raw(mant, se);
         Ok(())
     }
 
     /// FST / FSTP - store `ST(0)`: `FST(P) m32/m64`, `FSTP m80` (`fstpt`), `FST(P) ST(i)`; `pop` selects the popping form.
     pub(super) fn handle_fst(&mut self, instruction: &Instruction, pop: bool) -> crate::Result<()> {
-        let (mant, se) = self.fpu_read_st_raw(0);
+        let ((mant, se), empty) = self.fpu_source(0);
         match self.operand_kind(instruction, 0) {
             OpKind::Memory => {
                 let ptr = self.get_mem_ptr(instruction, 0)?;
                 match instruction.memory_size() {
                     MemorySize::Float32 => {
-                        let bits = self.f80_to_float(mant, se, FloatFormat::SINGLE);
-                        self.builder.ins().istore32(self.guest_flags, bits, ptr, 0);
+                        let r = self.f80_to_float(mant, se, FloatFormat::SINGLE);
+                        self.builder
+                            .ins()
+                            .istore32(self.guest_flags, r.value, ptr, 0);
+                        self.fpu_record(r.flags);
                     }
                     MemorySize::Float64 => {
-                        let bits = self.f80_to_float(mant, se, FloatFormat::DOUBLE);
-                        self.builder.ins().store(self.guest_flags, bits, ptr, 0);
+                        let r = self.f80_to_float(mant, se, FloatFormat::DOUBLE);
+                        self.builder.ins().store(self.guest_flags, r.value, ptr, 0);
+                        self.fpu_record(r.flags);
                     }
                     MemorySize::Float80 => {
                         let se16 = self.builder.ins().ireduce(types::I16, se);
                         self.builder.ins().store(self.guest_flags, mant, ptr, 0);
                         self.builder.ins().store(self.guest_flags, se16, ptr, 8);
+                        self.fpu_clear_c1();
                     }
                     other => {
                         return Err(MicroliftError::UnsupportedInstruction {
@@ -627,6 +417,7 @@ impl<'a> Lifter<'a> {
                 }
             }
             OpKind::Register => {
+                self.fpu_clear_c1();
                 let i = self.fpu_st_index(instruction, 0)?;
                 self.fpu_write_st_raw(i, mant, se);
             }
@@ -636,6 +427,7 @@ impl<'a> Lifter<'a> {
                 });
             }
         }
+        self.fpu_record_empty(empty);
         if pop {
             self.fpu_pop();
         }
@@ -649,28 +441,32 @@ impl<'a> Lifter<'a> {
         pop: bool,
         truncate: bool,
     ) -> crate::Result<()> {
-        let (mant, se) = self.fpu_read_st_raw(0);
-        let int64 = self.f80_to_i64(mant, se, truncate);
-
-        let ptr = self.get_mem_ptr(instruction, 0)?;
-        match instruction.memory_size() {
-            MemorySize::Int16 => {
-                let v = self.builder.ins().ireduce(types::I16, int64);
-                self.builder.ins().store(self.guest_flags, v, ptr, 0);
-            }
-            MemorySize::Int32 => {
-                let v = self.builder.ins().ireduce(types::I32, int64);
-                self.builder.ins().store(self.guest_flags, v, ptr, 0);
-            }
-            MemorySize::Int64 => {
-                self.builder.ins().store(self.guest_flags, int64, ptr, 0);
-            }
+        let ((mant, se), empty) = self.fpu_source(0);
+        let width = match instruction.memory_size() {
+            MemorySize::Int16 => 16,
+            MemorySize::Int32 => 32,
+            MemorySize::Int64 => 64,
             other => {
                 return Err(MicroliftError::UnsupportedInstruction {
-                    mnemonic: format!("fist-mem-{:?}", other),
+                    mnemonic: format!("fist-mem-{other:?}"),
                 });
             }
-        }
+        };
+        let r = self.f80_to_int(mant, se, truncate, width);
+        let ptr = self.get_mem_ptr(instruction, 0)?;
+        match width {
+            16 => self
+                .builder
+                .ins()
+                .istore16(self.guest_flags, r.value, ptr, 0),
+            32 => self
+                .builder
+                .ins()
+                .istore32(self.guest_flags, r.value, ptr, 0),
+            _ => self.builder.ins().store(self.guest_flags, r.value, ptr, 0),
+        };
+        self.fpu_record(r.flags);
+        self.fpu_record_empty(empty);
         if pop {
             self.fpu_pop();
         }
@@ -679,12 +475,13 @@ impl<'a> Lifter<'a> {
 
     /// FXCH - exchange `ST(0)` with `ST(i)` (default `ST(1)`); iced decodes two operands, so the partner is the *last* one.
     pub(super) fn handle_fxch(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        self.fpu_clear_c1();
         let i = match instruction.op_count() {
             0 => 1,
             n => self.fpu_st_index(instruction, n - 1)?,
         };
-        let (a_mant, a_se) = self.fpu_read_st_raw(0);
-        let (b_mant, b_se) = self.fpu_read_st_raw(i);
+        let (a_mant, a_se) = self.fpu_read_st(0);
+        let (b_mant, b_se) = self.fpu_read_st(i);
         self.fpu_write_st_raw(0, b_mant, b_se);
         self.fpu_write_st_raw(i, a_mant, a_se);
         Ok(())
@@ -698,8 +495,8 @@ impl<'a> Lifter<'a> {
         match instruction.op_count() {
             0 => {
                 // Implicit popping form, e.g. `faddp` == `faddp st(1), st(0)`.
-                let dst = self.fpu_read_st_raw(1);
-                let src = self.fpu_read_st_raw(0);
+                let dst = self.fpu_read_st(1);
+                let src = self.fpu_read_st(0);
                 Ok((1, dst, src))
             }
             1 => {
@@ -707,14 +504,14 @@ impl<'a> Lifter<'a> {
                 // (== `fadd st(0), st(i)`).
                 match self.operand_kind(instruction, 0) {
                     OpKind::Memory => {
-                        let dst = self.fpu_read_st_raw(0);
                         let src = self.fpu_load_mem_f80(instruction, 0)?;
+                        let dst = self.fpu_read_st(0);
                         Ok((0, dst, src))
                     }
                     OpKind::Register => {
                         let i = self.fpu_st_index(instruction, 0)?;
-                        let dst = self.fpu_read_st_raw(0);
-                        let src = self.fpu_read_st_raw(i);
+                        let dst = self.fpu_read_st(0);
+                        let src = self.fpu_read_st(i);
                         Ok((0, dst, src))
                     }
                     other => Err(MicroliftError::UnsupportedInstruction {
@@ -725,8 +522,8 @@ impl<'a> Lifter<'a> {
             _ => {
                 let dst_idx = self.fpu_st_index(instruction, 0)?;
                 let src_idx = self.fpu_st_index(instruction, 1)?;
-                let dst = self.fpu_read_st_raw(dst_idx);
-                let src = self.fpu_read_st_raw(src_idx);
+                let dst = self.fpu_read_st(dst_idx);
+                let src = self.fpu_read_st(src_idx);
                 Ok((dst_idx, dst, src))
             }
         }
@@ -735,26 +532,9 @@ impl<'a> Lifter<'a> {
     /// Emit one softfloat kernel over raw 80-bit operands as a call to the shared helper, or inline when outlining is off (see [`F80Kernel`]).
     fn f80_kernel(&mut self, kernel: F80Kernel, args: &[Value]) -> Vec<Value> {
         if !self.outline_helpers() {
-            let b = &mut self.builder;
-            let (m, se) = match kernel {
-                F80Kernel::Add => softfloat::emit_f80_add(b, args[0], args[1], args[2], args[3]),
-                F80Kernel::Sub => softfloat::emit_f80_sub(b, args[0], args[1], args[2], args[3]),
-                F80Kernel::Mul => softfloat::emit_f80_mul(b, args[0], args[1], args[2], args[3]),
-                F80Kernel::Div => softfloat::emit_f80_div(b, args[0], args[1], args[2], args[3]),
-                F80Kernel::Sqrt => softfloat::emit_f80_sqrt(b, args[0], args[1]),
-                F80Kernel::Trig => softfloat::emit_f80_trig(b, args[0], args[1], args[2]),
-                F80Kernel::Yl2x => softfloat::emit_f80_yl2x(b, args[0], args[1], args[2], args[3]),
-                F80Kernel::Exp2m1 => softfloat::emit_f80_2xm1(b, args[0], args[1]),
-                F80Kernel::Cmp => {
-                    let (unord, eq, lt) =
-                        softfloat::emit_f80_cmp(b, args[0], args[1], args[2], args[3]);
-                    return vec![unord, eq, lt];
-                }
-            };
-            return vec![m, se];
+            return kernel.emit(&mut self.builder, args);
         }
 
-        // The helper shares the lifted function's calling convention.
         let call_conv = self.builder.func.signature.call_conv;
         let func_ref = self.outlined_helper(kernel.symbol(), kernel.signature(call_conv), |b| {
             kernel.build_body(b)
@@ -763,10 +543,37 @@ impl<'a> Lifter<'a> {
         self.builder.inst_results(call).to_vec()
     }
 
-    /// [`f80_kernel`](Self::f80_kernel) for kernels returning one 80-bit value.
-    fn f80_value_kernel(&mut self, kernel: F80Kernel, args: &[Value]) -> F80 {
+    fn fpu_control(&mut self) -> Value {
+        let ctx = self.fpu_ctx_ptr();
+        let cw = self.ctx_load(
+            types::I16,
+            ctx,
+            std::mem::offset_of!(RegisterContext, fpu_cw) as i32,
+        );
+        self.builder.ins().uextend(types::I32, cw)
+    }
+
+    fn fpu_clear_c1(&mut self) {
+        let zero = self.builder.ins().iconst(types::I32, 0);
+        self.fpu_record(zero);
+    }
+
+    fn fpu_record(&mut self, flags: Value) {
+        self.fpu_merge_status(SW_C1, flags);
+    }
+
+    fn f80_result(&mut self, kernel: F80Kernel, args: &[Value]) -> (F80, Value) {
+        debug_assert_ne!(kernel, F80Kernel::Cmp);
         let r = self.f80_kernel(kernel, args);
-        (r[0], r[1])
+        let flags = self.builder.ins().ushr_imm_u(r[1], 16);
+        let se = self.builder.ins().band_imm_u(r[1], 0xffff);
+        ((r[0], se), flags)
+    }
+
+    fn f80_value_kernel(&mut self, kernel: F80Kernel, args: &[Value]) -> F80 {
+        let (result, flags) = self.f80_result(kernel, args);
+        self.fpu_record(flags);
+        result
     }
 
     /// FADD/FSUB/FSUBR/FMUL/FDIV/FDIVR and their `...P` popping variants, via the 80-bit kernels.
@@ -777,14 +584,14 @@ impl<'a> Lifter<'a> {
         pop: bool,
     ) -> crate::Result<()> {
         let (dst_idx, (dm, dse), (sm, sse)) = self.fpu_binop_operands_raw(instruction)?;
-        // Reverse forms swap operands and share one helper.
+        let cw = self.fpu_control();
         let (kernel, args) = match op {
-            FpuOp::Add => (F80Kernel::Add, [dm, dse, sm, sse]),
-            FpuOp::Sub => (F80Kernel::Sub, [dm, dse, sm, sse]),
-            FpuOp::Subr => (F80Kernel::Sub, [sm, sse, dm, dse]),
-            FpuOp::Mul => (F80Kernel::Mul, [dm, dse, sm, sse]),
-            FpuOp::Div => (F80Kernel::Div, [dm, dse, sm, sse]),
-            FpuOp::Divr => (F80Kernel::Div, [sm, sse, dm, dse]),
+            FpuOp::Add => (F80Kernel::Add, [dm, dse, sm, sse, cw]),
+            FpuOp::Sub => (F80Kernel::Sub, [dm, dse, sm, sse, cw]),
+            FpuOp::Subr => (F80Kernel::Sub, [sm, sse, dm, dse, cw]),
+            FpuOp::Mul => (F80Kernel::Mul, [dm, dse, sm, sse, cw]),
+            FpuOp::Div => (F80Kernel::Div, [dm, dse, sm, sse, cw]),
+            FpuOp::Divr => (F80Kernel::Div, [sm, sse, dm, dse, cw]),
         };
         let (rm, rse) = self.f80_value_kernel(kernel, &args);
         self.fpu_write_st_raw(dst_idx, rm, rse);
@@ -794,154 +601,235 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// FABS - clear the sign bit of `ST(0)` (exact).
-    pub(super) fn handle_fabs(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (mant, se) = self.fpu_read_st_raw(0);
-        let se = self.builder.ins().band_imm_u(se, 0x7FFF);
-        self.fpu_write_st_raw(0, mant, se);
-        Ok(())
-    }
-
-    /// FCHS - flip the sign bit of `ST(0)` (exact).
-    pub(super) fn handle_fchs(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (mant, se) = self.fpu_read_st_raw(0);
-        let se = self.builder.ins().bxor_imm_u(se, 0x8000);
+    pub(super) fn handle_fsign(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let ((mant, se), empty) = self.fpu_source(0);
+        let changed = match instruction.mnemonic() {
+            Mnemonic::Fabs => self.builder.ins().band_imm_u(se, 0x7fff),
+            Mnemonic::Fchs => self.builder.ins().bxor_imm_u(se, 0x8000),
+            _ => unreachable!(),
+        };
+        let se = if let Some(empty) = empty {
+            let flags = round::flag(&mut self.builder, empty, STACK_FAULT);
+            self.fpu_record(flags);
+            self.builder.ins().select(empty, se, changed)
+        } else {
+            self.fpu_clear_c1();
+            changed
+        };
         self.fpu_write_st_raw(0, mant, se);
         Ok(())
     }
 
     /// FSQRT - square root of `ST(0)` (bit-exact 80-bit).
     pub(super) fn handle_fsqrt(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (m, se) = self.fpu_read_st_raw(0);
-        let (rm, rse) = self.f80_value_kernel(F80Kernel::Sqrt, &[m, se]);
+        let (m, se) = self.fpu_read_st(0);
+        let cw = self.fpu_control();
+        let (rm, rse) = self.f80_value_kernel(F80Kernel::Sqrt, &[m, se, cw]);
         self.fpu_write_st_raw(0, rm, rse);
         Ok(())
     }
-    /// FYL2X - `ST(1) = ST(1) * log2(ST(0))`, then pop.
-    pub(super) fn handle_fyl2x(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (xm, xse) = self.fpu_read_st_raw(0);
-        let (ym, yse) = self.fpu_read_st_raw(1);
-        let (rm, rse) = self.f80_value_kernel(F80Kernel::Yl2x, &[xm, xse, ym, yse]);
+
+    /// FYL2X, FYL2XP1 and FPATAN - combine `ST(0)` and `ST(1)` into `ST(1)`, then pop.
+    pub(super) fn handle_fbinary_transcendental(
+        &mut self,
+        instruction: &Instruction,
+    ) -> crate::Result<()> {
+        let kernel = match instruction.mnemonic() {
+            Mnemonic::Fyl2x => F80Kernel::Yl2x,
+            Mnemonic::Fyl2xp1 => F80Kernel::Yl2xp1,
+            Mnemonic::Fpatan => F80Kernel::Atan2,
+            _ => unreachable!(),
+        };
+        let cw = self.fpu_control();
+        let (xm, xse) = self.fpu_read_st(0);
+        let (ym, yse) = self.fpu_read_st(1);
+        let (rm, rse) = self.f80_value_kernel(kernel, &[xm, xse, ym, yse, cw]);
         self.fpu_write_st_raw(1, rm, rse);
         self.fpu_pop();
         Ok(())
     }
 
+    /// FPREM - `ST(0) = ST(0) - ST(1) * trunc(ST(0) / ST(1))`, or a step towards it with C2 set.
+    pub(super) fn handle_fprem(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        let cw = self.fpu_control();
+        let (xm, xse) = self.fpu_read_st(0);
+        let (ym, yse) = self.fpu_read_st(1);
+        let ((rm, rse), status) = self.f80_result(F80Kernel::Prem, &[xm, xse, ym, yse, cw]);
+        self.fpu_store_cc(status);
+        self.fpu_write_st_raw(0, rm, rse);
+        Ok(())
+    }
+
     /// F2XM1 - `ST(0) = 2^ST(0) - 1`.
     pub(super) fn handle_f2xm1(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (m, se) = self.fpu_read_st_raw(0);
-        let (rm, rse) = self.f80_value_kernel(F80Kernel::Exp2m1, &[m, se]);
+        let (m, se) = self.fpu_read_st(0);
+        let cw = self.fpu_control();
+        let (rm, rse) = self.f80_value_kernel(F80Kernel::Exp2m1, &[m, se, cw]);
         self.fpu_write_st_raw(0, rm, rse);
         Ok(())
     }
 
     // `FSIN`/`FCOS`/`FSINCOS`/`FPTAN` share one out-of-range protocol and kernel.
 
-    /// The x87 trig range check: only `|ST(0)| < 2^63` is reduced. Outside that (finite arguments only; NaN/inf is invalid)
-    /// the instruction does nothing and reports `C2`.
-    fn fpu_trig_out_of_range(&mut self, se: Value) -> Value {
-        let exp = self.builder.ins().band_imm_u(se, 0x7FFF);
-        let finite = self.builder.ins().icmp_imm_s(IntCC::NotEqual, exp, 0x7FFF);
-        // 2^63 has biased exponent 16383 + 63.
-        let too_big =
-            self.builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, exp, 16383 + 63);
-        self.builder.ins().band(finite, too_big)
+    /// The finite range check leaves ST(0) untouched. Unsupported
+    /// encodings and infinities instead produce the invalid result.
+    fn fpu_trig_out_of_range(&mut self, m: Value, se: Value) -> Value {
+        let b = &mut self.builder;
+        let exp = b.ins().band_imm_u(se, 0x7fff);
+        let finite = b.ins().icmp_imm_s(IntCC::NotEqual, exp, 0x7fff);
+        let too_big = b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, exp, 16383 + 63);
+        let unsupported = softfloat::unsupported(b, m, se);
+        let inf = softfloat::is_inf(b, m, se);
+        let snan = softfloat::signaling(b, m, se);
+        let invalid = b.ins().bor(inf, snan);
+        let invalid = b.ins().bor(invalid, unsupported);
+        let sub = softfloat::denormal(b, m, se);
+        let ie = round::flag(b, invalid, round::INVALID);
+        let de = round::flag(b, sub, round::DENORMAL);
+        let flags = b.ins().bor(ie, de);
+        let finite = b.ins().band_not(finite, unsupported);
+        let out = b.ins().band(finite, too_big);
+        self.fpu_record(flags);
+        out
     }
 
-    /// Report the trig range check: `C2` is the result; `C1`, `C0` and `C3` are cleared.
-    fn fpu_trig_store_c2(&mut self, out_of_range: Value) {
-        let c2 = self.builder.ins().uextend(types::I32, out_of_range);
-        let cc = self.builder.ins().ishl_imm_u(c2, 10);
-        self.fpu_store_cc(cc);
-    }
-
-    /// One call into the shared sin/cos kernel; `phase` is [`softfloat::TRIG_PHASE_SIN`] or [`softfloat::TRIG_PHASE_COS`].
-    fn f80_trig(&mut self, m: Value, se: Value, phase: i64) -> F80 {
+    fn f80_trig(&mut self, m: Value, se: Value, phase: i64, cw: Value) -> (F80, Value) {
         let phase = self.builder.ins().iconst(types::I32, phase);
-        self.f80_value_kernel(F80Kernel::Trig, &[m, se, phase])
+        self.f80_result(F80Kernel::Trig, &[m, se, phase, cw])
     }
 
-    /// FCOS - `ST(0) = cos(ST(0))`.
-    pub(super) fn handle_fcos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
-        let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
+    pub(super) fn handle_ftrig(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        let (m, se) = self.fpu_read_st(0);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
+        let phase = match instruction.mnemonic() {
+            Mnemonic::Fsin => softfloat::TRIG_PHASE_SIN,
+            Mnemonic::Fcos => softfloat::TRIG_PHASE_COS,
+            _ => unreachable!(),
+        };
+        let cw = self.fpu_control();
+        let ((rm, rse), flags) = self.f80_trig(m, se, phase, cw);
         let nm = self.builder.ins().select(out_of_range, m, rm);
         let nse = self.builder.ins().select(out_of_range, se, rse);
         self.fpu_write_st_raw(0, nm, nse);
-        self.fpu_trig_store_c2(out_of_range);
-        Ok(())
-    }
-
-    /// FSIN - `ST(0) = sin(ST(0))`.
-    pub(super) fn handle_fsin(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
-        let (rm, rse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
-        let nm = self.builder.ins().select(out_of_range, m, rm);
-        let nse = self.builder.ins().select(out_of_range, se, rse);
-        self.fpu_write_st_raw(0, nm, nse);
-        self.fpu_trig_store_c2(out_of_range);
+        let c2 = round::flag(&mut self.builder, out_of_range, SW_C2);
+        let cc = self.builder.ins().bor(c2, flags);
+        self.fpu_store_cc(cc);
         Ok(())
     }
 
     /// FSINCOS - `ST(0) = sin(x)`, then push `cos(x)`, so the cosine ends up in
     /// `ST(0)` and the sine in `ST(1)`.
     pub(super) fn handle_fsincos(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
-        let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
-        let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
-        self.fpu_trig_push_pair(out_of_range, (m, se), (sm, sse), (cm, cse));
-        self.fpu_trig_store_c2(out_of_range);
+        let (m, se) = self.fpu_read_st(0);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
+        let cw = self.fpu_control();
+        let (sin, sf) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN, cw);
+        let (cos, cf) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS, cw);
+        let sf = self.builder.ins().band_imm_u(sf, !SW_C1);
+        let flags = self.builder.ins().bor(sf, cf);
+        self.fpu_trig_push_pair(out_of_range, (m, se), sin, cos, flags);
         Ok(())
     }
 
     /// FPTAN - `ST(0) = tan(x)`, then push `1.0` (the divisor of the implied
     /// ratio, which is what makes `FPTAN`/`FPATAN` compose).
     pub(super) fn handle_fptan(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let (m, se) = self.fpu_read_st_raw(0);
-        let out_of_range = self.fpu_trig_out_of_range(se);
-        let (sm, sse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN);
-        let (cm, cse) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS);
-        // tan = sin/cos via the exact divide kernel, so a tiny cosine near pi/2 blows up correctly.
-        let (tm, tse) = self.f80_value_kernel(F80Kernel::Div, &[sm, sse, cm, cse]);
+        let (m, se) = self.fpu_read_st(0);
+        let out_of_range = self.fpu_trig_out_of_range(m, se);
+        // Only the quotient uses the guest rounding direction.
+        let nearest = self.builder.ins().iconst(types::I32, X87_CW_RESET as i64);
+        let ((sm, sse), sf) = self.f80_trig(m, se, softfloat::TRIG_PHASE_SIN, nearest);
+        let ((cm, cse), _) = self.f80_trig(m, se, softfloat::TRIG_PHASE_COS, nearest);
+        let cw = self.fpu_control();
+        let cw = self.builder.ins().bor_imm_u(cw, round::PC_MASK);
+        let ((tm, tse), flags) = self.f80_result(F80Kernel::Div, &[sm, sse, cm, cse, cw]);
+        let sf = self
+            .builder
+            .ins()
+            .band_imm_u(sf, round::INEXACT | round::UNDERFLOW);
+        let flags = self.builder.ins().bor(flags, sf);
+        let (tm, tse, flags) =
+            softfloat::adjust_tiny_tangent(&mut self.builder, se, cw, tm, tse, flags);
         let one_m = self.builder.ins().iconst(types::I64, F80_INT_BIT);
         let one_se = self.builder.ins().iconst(types::I32, 0x3FFF);
-        self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (one_m, one_se));
-        self.fpu_trig_store_c2(out_of_range);
+        let nan = softfloat::is_nan(&mut self.builder, tm, tse);
+        let upper_m = self.builder.ins().select(nan, tm, one_m);
+        let upper_se = self.builder.ins().select(nan, tse, one_se);
+        self.fpu_trig_push_pair(out_of_range, (m, se), (tm, tse), (upper_m, upper_se), flags);
         Ok(())
     }
 
     /// The stack half of `FSINCOS`/`FPTAN`: replace `ST(0)` with `lower` and push `upper`; out of range, `ST(0)` keeps `orig` and nothing is pushed.
     /// Branchless: out of range `TOP` stays put and both stores hit the original slot with the same value.
-    fn fpu_trig_push_pair(&mut self, out_of_range: Value, orig: F80, lower: F80, upper: F80) {
+    fn fpu_trig_push_pair(
+        &mut self,
+        out_of_range: Value,
+        orig: F80,
+        lower: F80,
+        upper: F80,
+        result_flags: Value,
+    ) {
         let top = self.fpu_load_top();
         let dec = self.builder.ins().iadd_imm_s(top, -1);
         let dec = self.builder.ins().band_imm_u(dec, 7);
         let new_top = self.builder.ins().select(out_of_range, top, dec);
+
+        let occupied = self.fpu_occupied(dec);
+        let overflow = self.builder.ins().band_not(occupied, out_of_range);
+        let lower = self.fpu_indefinite_if(overflow, lower);
+        let upper = self.fpu_indefinite_if(overflow, upper);
+        let fault = self.builder.ins().iconst(types::I32, STACK_FAULT | SW_C1);
+        let flags = self.builder.ins().select(overflow, fault, result_flags);
+        let c2 = self.builder.ins().iconst(types::I32, SW_C2);
+        let cc = self.builder.ins().select(out_of_range, c2, flags);
+        self.fpu_store_cc(cc);
 
         let lo_m = self.builder.ins().select(out_of_range, orig.0, lower.0);
         let lo_se = self.builder.ins().select(out_of_range, orig.1, lower.1);
         let up_m = self.builder.ins().select(out_of_range, orig.0, upper.0);
         let up_se = self.builder.ins().select(out_of_range, orig.1, upper.1);
 
+        self.state.x87 = Default::default();
         // `top` is the argument's slot - ST(1) once the push lands.
         self.fpu_write_phys_raw(top, lo_m, lo_se);
         self.fpu_write_phys_raw(new_top, up_m, up_se);
         self.fpu_store_top(new_top);
+        self.fpu_set_tag_phys(top, true);
         self.fpu_set_tag_phys(new_top, true);
     }
 
-    /// The ordered/equal/unordered predicates for `a <=> b` over raw 80-bit pairs; exact.
-    fn fpu_cmp_predicates(
-        &mut self,
-        a: (Value, Value),
-        b: (Value, Value),
-    ) -> (Value, Value, Value) {
+    fn fpu_cmp_predicates(&mut self, a: F80, b: F80, mnemonic: Mnemonic) -> (Value, Value, Value) {
         let r = self.f80_kernel(F80Kernel::Cmp, &[a.0, a.1, b.0, b.1]);
+        let ir = &mut self.builder;
+        let invalid = if matches!(
+            mnemonic,
+            Mnemonic::Fucom
+                | Mnemonic::Fucomp
+                | Mnemonic::Fucompp
+                | Mnemonic::Fucomi
+                | Mnemonic::Fucomip
+        ) {
+            let raises = |ir: &mut cranelift_frontend::FunctionBuilder, (m, se): F80| {
+                let bad = softfloat::unsupported(ir, m, se);
+                let signaling = softfloat::signaling(ir, m, se);
+                ir.ins().bor(bad, signaling)
+            };
+            let left = raises(ir, a);
+            let right = raises(ir, b);
+            ir.ins().bor(left, right)
+        } else {
+            r[0]
+        };
+        let left = softfloat::denormal(ir, a.0, a.1);
+        let right = softfloat::denormal(ir, b.0, b.1);
+        let sub = ir.ins().bor(left, right);
+        let sub = ir.ins().band_not(sub, r[0]);
+        let ie = round::flag(ir, invalid, round::INVALID);
+        let de = round::flag(ir, sub, round::DENORMAL);
+        let flags = ir.ins().bor(ie, de);
+        self.fpu_record(flags);
         (r[0], r[1], r[2])
     }
 
@@ -949,7 +837,7 @@ impl<'a> Lifter<'a> {
     fn fpu_cmp_src(&mut self, instruction: &Instruction) -> crate::Result<(Value, Value)> {
         if instruction.op_count() == 0 {
             // `fcom`/`fucom` with no operand compare against ST(1).
-            return Ok(self.fpu_read_st_raw(1));
+            return Ok(self.fpu_read_st(1));
         }
         // The source is the last operand.
         let op_index = instruction.op_count() - 1;
@@ -957,7 +845,7 @@ impl<'a> Lifter<'a> {
             OpKind::Memory => self.fpu_load_mem_f80(instruction, op_index),
             OpKind::Register => {
                 let i = self.fpu_st_index(instruction, op_index)?;
-                Ok(self.fpu_read_st_raw(i))
+                Ok(self.fpu_read_st(i))
             }
             other => Err(MicroliftError::UnsupportedInstruction {
                 mnemonic: format!("fpu-cmp-src-{:?}", other),
@@ -965,32 +853,16 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// FCOM/FCOMP/FUCOM/FUCOMP/FTST - compare `ST(0)` and set C0/C2/C3; `pop` selects the popping variant.
-    /// Ordered and unordered forms lift identically; their exception differences are not modelled.
     pub(super) fn handle_fcom(
         &mut self,
         instruction: &Instruction,
-        pop: bool,
+        pops: usize,
     ) -> crate::Result<()> {
-        let a = self.fpu_read_st_raw(0);
         let b = self.fpu_cmp_src(instruction)?;
-        let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
-
-        // C3 = ZF-like (equal or unordered), C2 = unordered, C0 = CF-like
-        // (less-than or unordered); C1 is cleared.
-        let c3 = self.builder.ins().bor(eq, unord);
-        let c0 = self.builder.ins().bor(lt, unord);
-        let c3 = self.builder.ins().uextend(types::I32, c3);
-        let c2 = self.builder.ins().uextend(types::I32, unord);
-        let c0 = self.builder.ins().uextend(types::I32, c0);
-        let c3 = self.builder.ins().ishl_imm_u(c3, 14);
-        let c2 = self.builder.ins().ishl_imm_u(c2, 10);
-        let c0 = self.builder.ins().ishl_imm_u(c0, 8);
-        let cc = self.builder.ins().bor(c3, c2);
-        let cc = self.builder.ins().bor(cc, c0);
-
-        self.fpu_store_cc(cc);
-        if pop {
+        let a = self.fpu_read_st(0);
+        let predicates = self.fpu_cmp_predicates(a, b, instruction.mnemonic());
+        self.fpu_compare_cc(predicates);
+        for _ in 0..pops {
             self.fpu_pop();
         }
         Ok(())
@@ -1002,9 +874,9 @@ impl<'a> Lifter<'a> {
         instruction: &Instruction,
         pop: bool,
     ) -> crate::Result<()> {
-        let a = self.fpu_read_st_raw(0);
         let b = self.fpu_cmp_src(instruction)?;
-        let (unord, eq, lt) = self.fpu_cmp_predicates(a, b);
+        let a = self.fpu_read_st(0);
+        let (unord, eq, lt) = self.fpu_cmp_predicates(a, b, instruction.mnemonic());
 
         let zf = self.builder.ins().bor(eq, unord);
         let cf = self.builder.ins().bor(lt, unord);
@@ -1024,31 +896,64 @@ impl<'a> Lifter<'a> {
 
     /// FTST - compare `ST(0)` with `+0.0`, setting the status-word codes.
     pub(super) fn handle_ftst(&mut self, _instruction: &Instruction) -> crate::Result<()> {
-        let a = self.fpu_read_st_raw(0);
+        let a = self.fpu_read_st(0);
         let zero_mant = self.builder.ins().iconst(types::I64, 0);
         let zero_se = self.builder.ins().iconst(types::I32, 0);
-        let (unord, eq, lt) = self.fpu_cmp_predicates(a, (zero_mant, zero_se));
-        let c3 = self.builder.ins().bor(eq, unord);
-        let c0 = self.builder.ins().bor(lt, unord);
-        let c3 = self.builder.ins().uextend(types::I32, c3);
-        let c2 = self.builder.ins().uextend(types::I32, unord);
-        let c0 = self.builder.ins().uextend(types::I32, c0);
-        let c3 = self.builder.ins().ishl_imm_u(c3, 14);
-        let c2 = self.builder.ins().ishl_imm_u(c2, 10);
-        let c0 = self.builder.ins().ishl_imm_u(c0, 8);
-        let cc = self.builder.ins().bor(c3, c2);
-        let cc = self.builder.ins().bor(cc, c0);
+        let predicates = self.fpu_cmp_predicates(a, (zero_mant, zero_se), Mnemonic::Ftst);
+        self.fpu_compare_cc(predicates);
+        Ok(())
+    }
+
+    fn fpu_compare_cc(&mut self, (unord, eq, lt): (Value, Value, Value)) {
+        let c3 = round::flag(&mut self.builder, eq, SW_C3);
+        let c0 = round::flag(&mut self.builder, lt, SW_C0);
+        let unordered = round::flag(&mut self.builder, unord, SW_C0 | SW_C2 | SW_C3);
+        let cc = self.builder.ins().bor(c3, c0);
+        let cc = self.builder.ins().bor(cc, unordered);
+        self.fpu_store_cc(cc);
+    }
+
+    /// FXAM examines even an empty slot without generating a stack fault.
+    pub(super) fn handle_fxam(&mut self, _: &Instruction) -> crate::Result<()> {
+        let top = self.fpu_load_top();
+        let (m, se) = self.fpu_read_phys(top);
+        let occupied = self.fpu_occupied(top);
+        let b = &mut self.builder;
+        let exp = b.ins().band_imm_u(se, 0x7fff);
+        let low = b.ins().icmp_imm_s(IntCC::Equal, exp, 0);
+        let high = b.ins().icmp_imm_s(IntCC::Equal, exp, 0x7fff);
+        let nz = b.ins().icmp_imm_s(IntCC::NotEqual, m, 0);
+        let sub = round::flag(b, nz, SW_C2);
+        let low_code = b.ins().bor_imm_u(sub, SW_C3);
+        let inf = b.ins().icmp_imm_s(IntCC::Equal, m, F80_INT_BIT);
+        let inf_bit = round::flag(b, inf, SW_C2);
+        let high_code = b.ins().bor_imm_u(inf_bit, SW_C0);
+        let normal = b.ins().iconst(types::I32, SW_C2);
+        let code = b.ins().select(high, high_code, normal);
+        let code = b.ins().select(low, low_code, code);
+        let bad = softfloat::unsupported(b, m, se);
+        let unsupported = b.ins().iconst(types::I32, 0);
+        let code = b.ins().select(bad, unsupported, code);
+        let empty = b.ins().iconst(types::I32, SW_C3 | SW_C0);
+        let code = b.ins().select(occupied, code, empty);
+        let neg = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, se, 0x7fff);
+        let c1 = round::flag(b, neg, SW_C1);
+        let cc = b.ins().bor(code, c1);
         self.fpu_store_cc(cc);
         Ok(())
     }
 
     /// Merge condition-code bits `cc` (`I32`, in status-word positions) into the stored status word.
     fn fpu_store_cc(&mut self, cc: Value) {
+        self.fpu_merge_status(SW_CC_MASK, cc);
+    }
+
+    fn fpu_merge_status(&mut self, mask: i64, cc: Value) {
         let ctx = self.fpu_ctx_ptr();
         let off = std::mem::offset_of!(RegisterContext, fpu_sw) as i32;
         let sw = self.ctx_load(types::I16, ctx, off);
         let sw = self.builder.ins().uextend(types::I32, sw);
-        let cleared = self.builder.ins().band_imm_u(sw, !SW_CC_MASK);
+        let cleared = self.builder.ins().band_imm_u(sw, !mask);
         let merged = self.builder.ins().bor(cleared, cc);
         let merged16 = self.builder.ins().ireduce(types::I16, merged);
         self.ctx_store(merged16, ctx, off);
@@ -1056,10 +961,11 @@ impl<'a> Lifter<'a> {
 
     /// FCMOVcc - copy `ST(i)` into `ST(0)` when `cond` (`I8`) is nonzero.
     fn handle_fcmov_cond(&mut self, instruction: &Instruction, cond: Value) -> crate::Result<()> {
+        self.fpu_clear_c1();
         let op_index = instruction.op_count().saturating_sub(1);
         let i = self.fpu_st_index(instruction, op_index)?;
-        let (cur_mant, cur_se) = self.fpu_read_st_raw(0);
-        let (new_mant, new_se) = self.fpu_read_st_raw(i);
+        let (cur_mant, cur_se) = self.fpu_read_st(0);
+        let (new_mant, new_se) = self.fpu_read_st(i);
         let sel_mant = self.builder.ins().select(cond, new_mant, cur_mant);
         let sel_se = self.builder.ins().select(cond, new_se, cur_se);
         self.fpu_write_st_raw(0, sel_mant, sel_se);
@@ -1174,6 +1080,8 @@ impl<'a> Lifter<'a> {
 
     /// FINCSTP - increment `TOP` without touching the data registers.
     pub(super) fn handle_fincstp(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        self.fpu_slots().rotate_left(1);
+        self.fpu_clear_c1();
         let top = self.fpu_load_top();
         let inc = self.builder.ins().iadd_imm_s(top, 1);
         let new_top = self.builder.ins().band_imm_u(inc, 7);
@@ -1183,6 +1091,8 @@ impl<'a> Lifter<'a> {
 
     /// FDECSTP - decrement `TOP` without touching the data registers.
     pub(super) fn handle_fdecstp(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        self.fpu_slots().rotate_right(1);
+        self.fpu_clear_c1();
         let top = self.fpu_load_top();
         let dec = self.builder.ins().iadd_imm_s(top, -1);
         let new_top = self.builder.ins().band_imm_u(dec, 7);
@@ -1196,12 +1106,14 @@ impl<'a> Lifter<'a> {
         let top = self.fpu_load_top();
         let raw = self.builder.ins().iadd_imm_s(top, i as i64);
         let phys = self.builder.ins().band_imm_u(raw, 7);
+        self.fpu_slots()[i as usize] = Slot::Empty;
         self.fpu_set_tag_phys(phys, false);
         Ok(())
     }
 
     /// EMMS - mark every register empty in the tag word (MMX aliases the x87 stack); `TOP`, status and contents are unchanged.
     pub(super) fn handle_emms(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        self.fpu_slots().fill(Slot::Empty);
         let empty = self.builder.ins().iconst(types::I32, 0);
         self.fpu_store_tag(empty);
         Ok(())
@@ -1350,13 +1262,19 @@ impl<'a> Lifter<'a> {
     pub(super) fn handle_fxsave(&mut self, instruction: &Instruction) -> crate::Result<()> {
         match instruction.memory_size() {
             MemorySize::Fxsave_512Byte | MemorySize::Fxsave64_512Byte => {}
-            other => return Err(MicroliftError::UnsupportedInstruction {
-                mnemonic: format!("fxsave-{:?}", other),
-            }),
+            other => {
+                return Err(MicroliftError::UnsupportedInstruction {
+                    mnemonic: format!("fxsave-{:?}", other),
+                });
+            }
         }
         let ptr = self.get_mem_ptr(instruction, 0)?;
         let ctx = self.fpu_ctx_ptr();
-        let cw = self.ctx_load(types::I16, ctx, std::mem::offset_of!(RegisterContext, fpu_cw) as i32);
+        let cw = self.ctx_load(
+            types::I16,
+            ctx,
+            std::mem::offset_of!(RegisterContext, fpu_cw) as i32,
+        );
         let sw = self.fpu_status_word();
         let tag = self.fpu_load_tag();
         self.builder.ins().store(self.guest_flags, cw, ptr, 0);
@@ -1370,18 +1288,27 @@ impl<'a> Lifter<'a> {
         self.builder.ins().store(self.guest_flags, zero64, ptr, 8);
         self.builder.ins().store(self.guest_flags, zero64, ptr, 16);
         self.publish_fp_status();
-        let mxcsr = self.ctx_load(types::I32, ctx, std::mem::offset_of!(RegisterContext, mxcsr) as i32);
+        let mxcsr = self.ctx_load(
+            types::I32,
+            ctx,
+            std::mem::offset_of!(RegisterContext, mxcsr) as i32,
+        );
         self.builder.ins().store(self.guest_flags, mxcsr, ptr, 24);
         self.builder.ins().store(self.guest_flags, zero32, ptr, 28);
 
         for i in 0..8 {
-            let (mant, se) = self.fpu_read_st_raw(i);
+            let phys = self.fpu_phys_index(i);
+            let (mant, se) = self.fpu_read_phys(phys);
             let off = 32 + i as i32 * 16;
             self.builder.ins().store(self.guest_flags, mant, ptr, off);
             let se = self.builder.ins().ireduce(types::I16, se);
             self.builder.ins().store(self.guest_flags, se, ptr, off + 8);
-            self.builder.ins().store(self.guest_flags, zero32, ptr, off + 10);
-            self.builder.ins().store(self.guest_flags, zero16, ptr, off + 14);
+            self.builder
+                .ins()
+                .store(self.guest_flags, zero32, ptr, off + 10);
+            self.builder
+                .ins()
+                .store(self.guest_flags, zero16, ptr, off + 14);
         }
         for i in 0u8..16 {
             let lo = self.get_xmm_lo(i);
@@ -1402,6 +1329,7 @@ impl<'a> Lifter<'a> {
     /// The control word is verbatim, the tag word collapsed, `TOP` restored from status bits 13-11; pointer/opcode fields are ignored.
     /// Data registers are untouched (`FRSTOR` restores those).
     pub(super) fn handle_fldenv(&mut self, instruction: &Instruction) -> crate::Result<()> {
+        self.state.x87 = Default::default();
         let wide = Self::fpu_env_is_32bit(instruction, "fldenv")?;
         let ptr = self.get_mem_ptr(instruction, 0)?;
         let stride = if wide { 4 } else { 2 };
@@ -1448,6 +1376,7 @@ impl<'a> Lifter<'a> {
 
     /// FNINIT - reset the FPU: control word to [`X87_CW_RESET`], status word (and `TOP`) to zero, every register tagged empty; data is kept.
     pub(super) fn handle_fninit(&mut self, _instruction: &Instruction) -> crate::Result<()> {
+        self.fpu_slots().fill(Slot::Empty);
         let ctx = self.fpu_ctx_ptr();
         let cw = self.builder.ins().iconst(types::I16, X87_CW_RESET as i64);
         let zero = self.builder.ins().iconst(types::I16, 0);

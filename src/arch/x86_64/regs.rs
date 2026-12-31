@@ -178,6 +178,7 @@ pub struct RegisterState {
     pub gs_base: Variable,
     /// What the current flags were computed from, valid only in the block that recorded it.
     pub flag_origin: Option<(Block, FlagOrigin)>,
+    pub(crate) x87: super::semantics::fpu::StackCache,
     /// The flags' encoding across links, when the pinned ABI carries it.
     pub lazy_flags: Option<LazyFlagVars>,
     pub unsettled: Unsettled,
@@ -220,6 +221,7 @@ impl RegisterState {
             fs_base,
             gs_base,
             flag_origin: None,
+            x87: Default::default(),
             lazy_flags: None,
             unsettled: Unsettled::None,
         }

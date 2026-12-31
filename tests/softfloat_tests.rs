@@ -170,7 +170,7 @@ impl Rng {
     }
 }
 
-/// Random normal 80-bit value with full significand and mid-range exponent, so results avoid the flushed under/overflow range.
+/// Random normal 80-bit value with full significand and mid-range exponent.
 fn rand_normal(rng: &mut Rng) -> u128 {
     let mant = rng.next() | (1u64 << 63);
     let sign = (rng.next() & 1) as u16;
@@ -245,10 +245,6 @@ fn test_add_matches_apfloat() {
         let got = jit_binop(Op::Add, a, b);
         let want = af(a).add_r(af(b), Round::NearestTiesToEven).value.to_bits()
             & 0xFFFF_FFFF_FFFF_FFFF_FFFF;
-        // Skip results outside the normal range (kernel flushes, apfloat may not).
-        if is_nan_bits(want) {
-            continue;
-        }
         assert_eq!(
             got, want,
             "add {a:#022x} + {b:#022x}: got {got:#022x} want {want:#022x}"
@@ -265,9 +261,6 @@ fn test_sub_matches_apfloat() {
         let got = jit_binop(Op::Sub, a, b);
         let want = af(a).sub_r(af(b), Round::NearestTiesToEven).value.to_bits()
             & 0xFFFF_FFFF_FFFF_FFFF_FFFF;
-        if is_nan_bits(want) {
-            continue;
-        }
         assert_eq!(
             got, want,
             "sub {a:#022x} - {b:#022x}: got {got:#022x} want {want:#022x}"

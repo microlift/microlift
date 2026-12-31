@@ -139,7 +139,7 @@ These are the rules that miscompile silently when broken.
   `tests/sse_vec_equiv_tests.rs`, memory sources included. Cranelift vector ops do not lower uniformly across
   backends: anything that lowers well on only some targets goes behind a `Spec` in `sse_spec.rs`.
 * x87 is 80-bit softfloat in pure IR (`softfloat.rs`). Transcendentals are outlined helper kernels faithful to about
-  one ulp; `FPATAN` and `FYL2XP1` are unimplemented.
+  one ulp.
 * MXCSR rounding applies to conversions and `ROUND*` only, unless `fp_environment` is native. Then every SSE
   floating-point operation emitted must raise exactly the guest instruction's exceptions, so compute no extra lanes
   and test values on their bits where a compare would raise; and an inline host call goes between `begin_host_call`
