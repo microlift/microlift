@@ -10,8 +10,11 @@
 //! thread that opens a write window (`pthread_jit_write_protect_np`); elsewhere the
 //! chunk is mapped twice, once executable and once writable. Nothing is ever freed:
 //! a translation may run for as long as the process does.
+//!
+//! The double mapping is shared memory, which a `fork` does not copy. A host whose
+//! guests fork must hold the arena across it; see [`CodeArena::hold_for_fork`].
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use super::pages;
 
@@ -28,6 +31,14 @@ struct Chunk {
     used: usize,
 }
 
+impl Chunk {
+    /// Whether a forked child writes to the same memory as its parent.
+    fn is_shared_across_fork(&self) -> bool {
+        // Only shared memory can be mapped twice.
+        self.exec != self.write
+    }
+}
+
 // SAFETY: the pointers name mappings that are never unmapped; allocation is serialised
 // by the arena's lock and each range is written by the one thread it was handed to.
 unsafe impl Send for Chunk {}
@@ -36,6 +47,28 @@ unsafe impl Send for Chunk {}
 pub struct CodeArena {
     code: Mutex<Option<Chunk>>,
     data: Mutex<Option<Chunk>>,
+}
+
+/// A [`CodeArena`]'s locks, held across a `fork`; made by [`CodeArena::hold_for_fork`].
+#[must_use]
+pub struct ForkHold<'a> {
+    code: MutexGuard<'a, Option<Chunk>>,
+    data: MutexGuard<'a, Option<Chunk>>,
+}
+
+impl ForkHold<'_> {
+    /// Lets the arena go, in the parent and in the child alike.
+    ///
+    /// The child leaves the rest of a shared code chunk to its parent, or each would
+    /// write its new code over the other's. Code already there is never rewritten, so
+    /// both keep running it.
+    pub fn release(self, in_child: bool) {
+        let ForkHold { mut code, data } = self;
+        if in_child && code.as_ref().is_some_and(Chunk::is_shared_across_fork) {
+            *code = None;
+        }
+        drop((code, data));
+    }
 }
 
 /// Executable bytes handed out by [`CodeArena::code`], writable through
@@ -70,6 +103,19 @@ impl CodeArena {
     /// `len` zeroed, writable bytes aligned to `align`.
     pub fn data(&self, len: usize, align: usize) -> std::io::Result<*mut u8> {
         Ok(bump(&self.data, len, align, map_data)?.0)
+    }
+
+    /// Takes the arena's locks, for the thread about to `fork`, until both sides
+    /// [`release`](ForkHold::release) them.
+    ///
+    /// Another thread's lock would otherwise stay held in the child for ever. Take it
+    /// after any lock held while compiling. A span handed out but not yet written must
+    /// not be published in the child.
+    pub fn hold_for_fork(&self) -> ForkHold<'_> {
+        ForkHold {
+            code: self.code.lock().unwrap_or_else(|e| e.into_inner()),
+            data: self.data.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     /// Writes `span` with `fill`, then makes what was written visible to instruction
@@ -209,6 +255,42 @@ mod tests {
             let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(span.exec) };
             assert_eq!(f(), 42);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_a_forked_child_writes_stays_out_of_its_parent() {
+        const LEN: usize = 64;
+        const PARENTS: u8 = 0x11;
+        const CHILDS: u8 = 0xcc;
+        let arena = CodeArena::new();
+        let inherited = arena.code(LEN, LEN).unwrap();
+        arena.write(inherited, |bytes| bytes.fill(PARENTS));
+        // SAFETY: the span is readable, and nothing writes it while it is read.
+        let holds = |span: CodeSpan, byte| unsafe {
+            std::slice::from_raw_parts(span.exec, LEN).iter().all(|&b| b == byte)
+        };
+
+        let held = arena.hold_for_fork();
+        // SAFETY: the child uses only this arena, whose locks this thread holds.
+        let child = unsafe { libc::fork() };
+        held.release(child == 0);
+        if child == 0 {
+            let wrote = arena.code(LEN, LEN).is_ok_and(|span| {
+                arena.write(span, |bytes| bytes.fill(CHILDS));
+                holds(span, CHILDS) && holds(inherited, PARENTS)
+            });
+            // SAFETY: ends the child without the test harness's exit handlers.
+            unsafe { libc::_exit(i32::from(!wrote)) };
+        }
+        assert!(child > 0);
+        let mut status = 0;
+        // SAFETY: waits for the child just forked.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
+        let next = arena.code(LEN, LEN).unwrap();
+        assert_eq!(next.exec as usize, inherited.exec as usize + LEN);
+        assert!(holds(next, 0));
     }
 
     #[test]
