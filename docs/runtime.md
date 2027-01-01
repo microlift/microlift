@@ -19,6 +19,7 @@ Both guest contexts implement `LinkContext`. Use `ThreadRuntime::new` for the de
 * Cell writes go through `cache::write_cell`: `code` is stored last with `Release`. Retraction writes only `code`.
 * Invalidation retires a translation; `reclaim` unmaps it, and is only safe when all threads are outside lifted code.
 * JIT code is packed into the shared `CodeArena`, which never frees: a translation may run for as long as the process does. A translation compiled through `Translation::compile` still owns a `CraneliftBackend` module of its own.
+* Except on macOS and Windows, the arena's code is shared memory, which `fork` does not copy. A host whose guests fork takes `CodeArena::hold_for_fork` before the fork and releases it on both sides, so that the child compiles into memory of its own.
 * `Translation::supersede` marks a replaced region so `supersedable` code exits to its replacement.
 
 ## Invalidation keys
