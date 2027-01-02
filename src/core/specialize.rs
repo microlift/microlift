@@ -78,12 +78,16 @@ pub enum Spec {
     /// host rounds as the guest asked.
     /// [`NativeMxcsr`](crate::core::fpenv::FpEnvironment::NativeMxcsr) uses them regardless.
     FpToInt,
-    /// AArch64 guest: Advanced SIMD as whole-register opcodes and shuffles, chosen so that an
-    /// AArch64 host gets the guest's instruction or a short sequence back, instead of lane by lane.
+    /// AArch64 guest: Advanced SIMD as whole-register opcodes and shuffles, chosen so that the
+    /// host gets the guest's instruction or a short sequence back, instead of lane by lane.
     PackedSimd,
     /// AArch64 guest: under [`FpEnvironment::Emulated`](crate::core::fpenv::FpEnvironment::Emulated),
     /// leave choosing and generating NaNs to the host's arithmetic, whose rules are the guest's.
     HostNaN,
+    /// AArch64 guest: under [`FpEnvironment::Emulated`](crate::core::fpenv::FpEnvironment::Emulated),
+    /// choose NaNs with the `arm_*` opcodes, which do so out of line. Needs
+    /// [`IsaFeatures::arm_nan`].
+    ArmNaN,
     /// AArch64 guest: `LDP` and `STP` of X registers as one 128-bit access, which an AArch64 host
     /// makes with the same two single-copy atomic halves.
     LoadStorePair,
@@ -108,6 +112,7 @@ impl Spec {
         Spec::PackedSimd,
         Spec::HostNaN,
         Spec::LoadStorePair,
+        Spec::ArmNaN,
     ];
 
     fn bit(self) -> u32 {
@@ -133,6 +138,7 @@ impl Spec {
             Spec::PackedSimd => "packed-simd",
             Spec::HostNaN => "host-nan",
             Spec::LoadStorePair => "load-store-pair",
+            Spec::ArmNaN => "arm-nan",
         }
     }
 
@@ -153,6 +159,8 @@ impl Spec {
                     | Spec::Aes
                     | Spec::CarrylessMultiply
                     | Spec::Crc32c
+                    | Spec::PackedSimd
+                    | Spec::ArmNaN
             ),
         }
     }
@@ -168,6 +176,7 @@ impl Spec {
                 | Spec::Crc32c
                 | Spec::FpToInt
                 | Spec::HostNaN
+                | Spec::ArmNaN
                 | Spec::LoadStorePair
         )
     }
@@ -185,6 +194,8 @@ pub struct IsaFeatures {
     pub crc32c: bool,
     /// `x86_rint_*` and `x86_trunc_*`.
     pub round_to_int: bool,
+    /// The `arm_*` opcodes.
+    pub arm_nan: bool,
 }
 
 impl IsaFeatures {
@@ -195,6 +206,7 @@ impl IsaFeatures {
             carryless_multiply: isa.has_x86_pclmulqdq_lowering(),
             crc32c: isa.has_x86_crc32_lowering(),
             round_to_int: isa.has_x86_round_to_int_lowering(),
+            arm_nan: isa.has_arm_nan_lowering(),
         }
     }
 
@@ -204,6 +216,7 @@ impl IsaFeatures {
             carryless_multiply: false,
             crc32c: false,
             round_to_int: false,
+            arm_nan: false,
         }
     }
 
@@ -213,6 +226,7 @@ impl IsaFeatures {
             carryless_multiply: true,
             crc32c: true,
             round_to_int: true,
+            arm_nan: true,
         }
     }
 
@@ -222,6 +236,7 @@ impl IsaFeatures {
             Spec::CarrylessMultiply => self.carryless_multiply,
             Spec::Crc32c => self.crc32c,
             Spec::FpToInt => self.round_to_int,
+            Spec::ArmNaN => self.arm_nan,
             _ => true,
         }
     }
@@ -406,7 +421,8 @@ mod tests {
             .without(Spec::Aes)
             .without(Spec::CarrylessMultiply)
             .without(Spec::Crc32c)
-            .without(Spec::FpToInt);
+            .without(Spec::FpToInt)
+            .without(Spec::ArmNaN);
         assert_ne!(key(plain), key(featured));
         assert_eq!(key(plain), key(unused));
         let generic = Specialization::generic();

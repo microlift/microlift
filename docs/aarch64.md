@@ -130,6 +130,10 @@ interpreter callback and enable `interpreter_fallback` or handle the lift error.
   arithmetic, shifts by register, `CLZ`, `CLS`, `RBIT`, `FRINTA`, `FRINTI`, `FRINTX` and the
   reciprocal steps remain lane by lane. On the host's floating-point environment, so does the
   64-bit form of `FDIV`, whose idle lanes would raise exceptions.
+* An x86-64 host gets `PackedSimd` too, and `ArmNaN` if it has AVX and FMA. `ArmNaN` picks NaNs
+  out of line with Cranelift's `arm_*` opcodes outside `FpEnvironment::Native`, and is what lets
+  floating-point vectors run packed there. Conversions between doubles and 64-bit integers
+  remain lane by lane.
 * Integer saturation sets FPSR.QC (bit 27) in both FP modes. Any saturated lane sets
   the bit, and it stays set until explicitly cleared. [Long doubling multiply-add](https://www.scs.stanford.edu/~zyedidia/arm64/sqdmlal_advsimd_vec.html)
   can saturate the product and the sum separately. The [rounded high forms](https://www.scs.stanford.edu/~zyedidia/arm64/sqrdmlsh_advsimd_vec.html)

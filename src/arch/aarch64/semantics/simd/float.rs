@@ -95,6 +95,11 @@ impl Lifter64<'_> {
         self.fp_environment().is_native() || self.config.specialization.allows(Spec::HostNaN)
     }
 
+    /// Whether the `arm_*` opcodes choose the guest's NaNs.
+    fn arm_nans(&self) -> bool {
+        !self.host_nans() && self.config.specialization.allows(Spec::ArmNaN)
+    }
+
     fn float_constant(&mut self, ty: Type, value: f64) -> Value {
         match ty {
             types::F32 => self.builder.ins().f32const(value as f32),
@@ -149,6 +154,11 @@ impl Lifter64<'_> {
     fn fix_nan(&mut self, result: Value, inputs: &[Value], bits: Type) -> Value {
         if self.host_nans() {
             return result;
+        }
+        if self.arm_nans() {
+            let (x, y) = (inputs[0], inputs[inputs.len() - 1]);
+            debug_assert!(inputs.len() <= 2);
+            return self.builder.ins().arm_select_nan(result, x, y);
         }
         let raw = self.v_cast(result, bits);
         let (infinity, quiet) = if bits == types::I32 {
@@ -240,6 +250,15 @@ impl Lifter64<'_> {
 
     /// `x op y`, or its bits.
     fn float_binary(&mut self, op: Opcode, x: Value, y: Value, ty: Type) -> crate::Result<Value> {
+        if self.arm_nans() {
+            match op {
+                FMAX => return Ok(self.builder.ins().arm_fmax(x, y)),
+                FMIN => return Ok(self.builder.ins().arm_fmin(x, y)),
+                FMAXNM => return Ok(self.builder.ins().arm_fmaxnm(x, y)),
+                FMINNM => return Ok(self.builder.ins().arm_fminnm(x, y)),
+                _ => {}
+            }
+        }
         let value = match op {
             FADD => self.builder.ins().fadd(x, y),
             FSUB | FABD => self.builder.ins().fsub(x, y),
@@ -278,6 +297,9 @@ impl Lifter64<'_> {
 
     /// `z + x * y` rounded once, or its bits.
     fn fused(&mut self, x: Value, y: Value, z: Value, ty: Type) -> Value {
+        if self.arm_nans() {
+            return self.builder.ins().arm_fma(x, y, z);
+        }
         let value = self.builder.ins().fma(x, y, z);
         if self.host_nans() {
             return value;

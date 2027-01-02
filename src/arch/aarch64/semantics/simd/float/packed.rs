@@ -1,10 +1,11 @@
-//! Floating-point vectors on whole registers, where the host makes the guest's NaNs.
+//! Floating-point vectors on whole registers, where NaNs need no lane-by-lane choice.
 //!
 //! On the host's floating-point environment an inactive lane may not raise anything, so the
 //! 64-bit forms clear the upper halves of their sources first.
 
 use super::super::packed::full;
 use super::*;
+use crate::core::specialize::SpecTarget;
 
 impl Lifter64<'_> {
     fn float_source(&mut self, op: Operand, ty: Type, half: bool) -> Option<Value> {
@@ -22,7 +23,7 @@ impl Lifter64<'_> {
         let op = instr.inst.opcode;
         let [out, a, b, _] = instr.inst.operands;
         if !self.packs_simd()
-            || !self.host_nans()
+            || !(self.host_nans() || self.arm_nans())
             || dst.lanes == 1
             || !matches!(dst.ty, types::I32 | types::I64)
         {
@@ -53,6 +54,14 @@ impl Lifter64<'_> {
         let half = dst.bits() == full(ty).bits() / 2;
         // Zero divided by zero raises.
         if half && op == FDIV && self.fp_environment().is_native() {
+            return Ok(None);
+        }
+        // AVX2 has no conversions between doubles and 64-bit integers.
+        if ty == types::I64
+            && self.config.specialization.target() == SpecTarget::X86_64
+            && (direction(op).is_some_and(|_| !matches!(op, FRINTN | FRINTP | FRINTM | FRINTZ))
+                || matches!(op, SCVTF | UCVTF))
+        {
             return Ok(None);
         }
         let Some(x) = self.float_source(a, ty, half) else {
@@ -93,7 +102,10 @@ impl Lifter64<'_> {
                 let (direction, _) = direction(op).expect("a rounding instruction");
                 self.round(x, direction)
             }
-            FSQRT => self.builder.ins().sqrt(x),
+            FSQRT => {
+                let v = self.builder.ins().sqrt(x);
+                self.fix_nan(v, &[x], packed)
+            }
             _ => {
                 let Some(y) = self.float_source(b, ty, half) else {
                     return Ok(None);
@@ -108,7 +120,7 @@ impl Lifter64<'_> {
                         } else {
                             x
                         };
-                        self.builder.ins().fma(x, y, z)
+                        self.fused(x, y, z, packed)
                     }
                     FCMEQ | FCMGE | FCMGT | FCMLE | FCMLT | FACGE | FACGT => {
                         self.packed_compare(op, x, y, dst)
@@ -153,6 +165,9 @@ impl Lifter64<'_> {
     /// `FMAXNM` and `FMINNM`: a lone quiet NaN stands for a missing operand.
     fn packed_number(&mut self, op: Opcode, x: Value, y: Value, ty: Type) -> crate::Result<Value> {
         let packed = full(float_type(ty)?);
+        if self.arm_nans() {
+            return self.float_binary(op, x, y, packed);
+        }
         let quiet_nan = self.splat_int(ty, quiet_nan(ty));
         let [x_bits, y_bits] = [x, y].map(|v| self.v_cast(v, full(ty)));
         let [x_missing, y_missing] = [x_bits, y_bits].map(|v| {

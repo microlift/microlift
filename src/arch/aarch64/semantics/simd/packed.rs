@@ -149,6 +149,13 @@ impl Lifter64<'_> {
                 Some(self.broadcast_lane(reg, ty, index))
             }
             Immediate(0) => Some(self.splat_int(ty, 0)),
+            ImmediateDouble(d) if matches!(ty, types::I32 | types::I64) => {
+                let bits = match ty {
+                    types::I32 => i64::from((d as f32).to_bits()),
+                    _ => d.to_bits() as i64,
+                };
+                Some(self.splat_int(ty, bits))
+            }
             _ => None,
         }
     }
