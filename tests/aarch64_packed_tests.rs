@@ -4,10 +4,11 @@
 use microlift::arch::aarch64::{Aarch64, context::Aarch64RegisterContext as Context};
 use microlift::backend::{ArtifactBackend, CraneliftBackend};
 use microlift::core::fpenv::FpEnvironment;
-use microlift::core::{LifterConfig, lift_to_code, specialize::Specialization};
+use microlift::core::{LifterConfig, lift_to_code};
 use microlift::cranelift_codegen::isa::CallConv;
 use microlift::cranelift_codegen::settings;
 use microlift::runtime::{Translation, enter};
+use microlift::target::TargetConfig;
 use microlift::testkit::EXIT_TRAMPOLINE;
 
 const BASE: u64 = 0x1000;
@@ -31,10 +32,10 @@ impl Program {
             fp_environment,
             use_vector_xmm: packed,
             eliminate_dead_flags: true,
-            specialization: if generic {
-                Specialization::generic()
+            target: if generic {
+                TargetConfig::Generic
             } else {
-                Specialization::for_isa(&*isa)
+                TargetConfig::for_isa(&*isa)
             },
             ..Default::default()
         };
@@ -293,7 +294,7 @@ fn packed_forms_lower_on_every_target_with_vectors() {
         for words in words.chunks(64) {
             let config = LifterConfig {
                 use_vector_xmm: true,
-                specialization: Specialization::for_triple(&target),
+                target: TargetConfig::for_triple(&target),
                 ..Default::default()
             };
             let mut code = lift_to_code::<Aarch64>(&bytes(words), BASE, config).unwrap();

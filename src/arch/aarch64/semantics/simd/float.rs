@@ -92,7 +92,7 @@ impl Lifter64<'_> {
 
     /// Whether the host's arithmetic returns the NaNs the guest's would.
     fn host_nans(&self) -> bool {
-        self.fp_environment().is_native() || self.config.specialization.allows(Spec::HostNaN)
+        self.fp_environment().is_native() || self.config.target.allows(Spec::HostNaN)
     }
 
     fn float_constant(&mut self, ty: Type, value: f64) -> Value {

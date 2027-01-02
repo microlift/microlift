@@ -83,7 +83,7 @@ impl Lifter64<'_> {
             && matches!(op, SDOT | UDOT)
             && self
                 .config
-                .specialization
+                .target
                 .allows(crate::core::specialize::Spec::PairwiseMultiplyAdd)
             && let (
                 SIMDRegisterElements(Size::Q, rn, Size::B),

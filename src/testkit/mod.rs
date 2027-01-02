@@ -179,7 +179,7 @@ impl<'a> LiftTest<'a> {
     /// Enables target specialization. The JIT still compiles for the host, so a foreign
     /// target yields IR the host must lower: for equivalence tests, not performance.
     pub fn specialize(mut self, spec: Specialization) -> Self {
-        self.config.specialization = spec;
+        self.config.target = spec.into();
         self
     }
 

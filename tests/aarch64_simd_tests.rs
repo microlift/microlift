@@ -2,9 +2,10 @@
 use microlift::arch::aarch64::{Aarch64, context::Aarch64RegisterContext as Context};
 use microlift::backend::CraneliftBackend;
 use microlift::core::fpenv::FpEnvironment;
-use microlift::core::{LifterConfig, lift_to_code, specialize::Specialization};
+use microlift::core::{LifterConfig, lift_to_code};
 use microlift::cranelift_codegen::settings;
 use microlift::runtime::{Translation, enter};
+use microlift::target::TargetConfig;
 use microlift::testkit::EXIT_TRAMPOLINE;
 
 const QC: u32 = 1 << 27;
@@ -25,10 +26,10 @@ fn run_in(words: &[u32], mut ctx: Context, packed: bool, fp_environment: FpEnvir
         use_vector_xmm: packed,
         eliminate_dead_flags: true,
         // The split lift is the reference, so nothing in it is left to the host.
-        specialization: if packed {
-            Specialization::for_isa(&*isa)
+        target: if packed {
+            TargetConfig::for_isa(&*isa)
         } else {
-            Specialization::generic()
+            TargetConfig::Generic
         },
         ..Default::default()
     };
@@ -770,7 +771,7 @@ fn simd_cases_lower_on_supported_targets() {
             let target: target_lexicon::Triple = triple.parse().unwrap();
             let config = LifterConfig {
                 use_vector_xmm: packed,
-                specialization: Specialization::for_triple(&target),
+                target: TargetConfig::for_triple(&target),
                 ..Default::default()
             };
             // Include post-index and offset transfers alongside the arithmetic cases.

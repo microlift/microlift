@@ -372,7 +372,7 @@ fn agrees_on_float_horizontal_nans() {
 fn ir_len(bytes: &[u8], spec: Specialization, lean: bool) -> usize {
     let config = LifterConfig {
         use_vector_xmm: true,
-        specialization: spec,
+        target: spec.into(),
         eliminate_dead_flags: lean,
         ..Default::default()
     };
@@ -388,7 +388,7 @@ fn ir_len(bytes: &[u8], spec: Specialization, lean: bool) -> usize {
 fn compile_once(bytes: &[u8], spec: Specialization, triple: &str, lean: bool) -> usize {
     let config = LifterConfig {
         use_vector_xmm: true,
-        specialization: spec,
+        target: spec.into(),
         eliminate_dead_flags: lean,
         ..Default::default()
     };
@@ -502,7 +502,7 @@ fn each_target_lowers_its_own_ir() {
         for (target, triple) in pairs {
             let config = LifterConfig {
                 use_vector_xmm: true,
-                specialization: Specialization::for_target(target),
+                target: Specialization::for_target(target).into(),
                 eliminate_dead_flags: lean,
                 ..Default::default()
             };
@@ -523,9 +523,9 @@ fn inert_without_vector_xmm() {
         let lean = case.lean;
         // The target the case is claimed on: a spec can decline for target-specific reasons (sub-word widths on aarch64).
         let target = case.improves[0];
-        let config = |spec| LifterConfig {
+        let config = |spec: Specialization| LifterConfig {
             use_vector_xmm: false,
-            specialization: spec,
+            target: spec.into(),
             eliminate_dead_flags: lean,
             ..Default::default()
         };

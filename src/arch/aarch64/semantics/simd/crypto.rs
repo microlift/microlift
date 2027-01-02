@@ -69,7 +69,7 @@ impl Lifter64<'_> {
         };
         // Arm adds the key before the transform, where AES-NI adds it after.
         let keyed = matches!(op, AESE | AESD);
-        if self.state.v_hi.is_none() && self.config.specialization.allows(Spec::Aes) {
+        if self.state.v_hi.is_none() && self.config.target.allows(Spec::Aes) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             let zero = self.builder.ins().splat(types::I64X2, zero);
             let n = self.packed(rn, types::I64X2);

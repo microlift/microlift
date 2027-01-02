@@ -101,7 +101,7 @@ impl Lifter64<'_> {
     }
 
     fn moves_pairs(&self, element: Type) -> bool {
-        element == types::I64 && self.config.specialization.allows(Spec::LoadStorePair)
+        element == types::I64 && self.config.target.allows(Spec::LoadStorePair)
     }
 
     /// `STP Rt, Rt2, [addr]`: store a pair to consecutive slots; writeback applied once after both.

@@ -14,6 +14,9 @@
 //! and every call are treated as having both kinds pending, since what ran before them
 //! is not visible here, unless the caller promises more ([`Entered`]).
 //!
+//! This is what every weakly ordered target can do. One with something cheaper builds on
+//! it: see [`crate::target::aarch64::tso`].
+//!
 //! An access may carry its own order instead: `load_ordered` comes before everything after
 //! it, and `store_ordered` after everything before it. Only the ordinary accesses around
 //! them need fences.
@@ -49,7 +52,7 @@ impl Pending {
 
 /// How a function whose accesses are ordered is entered and left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entered {
+pub(crate) enum Entered {
     /// From anywhere, with any access before it still pending.
     Anywhere,
     /// Only from code that leaves no load pending: another function ordered this way, or a
@@ -181,15 +184,17 @@ fn entry_states(
 /// Insert the fences TSO needs around every access to `guest` in `func`.
 pub fn insert_fences(func: &mut Function, guest: Option<AliasRegion>) {
     let Some(guest) = guest else { return };
-    order_accesses(func, guest, Entered::Anywhere, &EntitySet::new());
+    let cfg = ControlFlowGraph::with_function(func);
+    order_accesses(func, &cfg, guest, Entered::Anywhere, &EntitySet::new());
 }
 
 /// As [`insert_fences`], for a function some of whose accesses are ordered already.
 ///
 /// `string_stores` need no order among themselves: each is one of the stores of a guest
 /// string instruction, and any other such instruction is a fence away.
-pub fn order_accesses(
+pub(crate) fn order_accesses(
     func: &mut Function,
+    cfg: &ControlFlowGraph,
     guest: AliasRegion,
     entered: Entered,
     string_stores: &EntitySet<Inst>,
@@ -199,8 +204,7 @@ pub fn order_accesses(
         entered,
         string_stores,
     };
-    let cfg = ControlFlowGraph::with_function(func);
-    let entry = entry_states(func, &cfg, &rules);
+    let entry = entry_states(func, cfg, &rules);
     let mut cursor = FuncCursor::new(func);
     while let Some(block) = cursor.next_block() {
         let mut pending = entry[block];
@@ -209,90 +213,5 @@ pub fn order_accesses(
                 cursor.ins().fence();
             }
         }
-    }
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    order_vector_copies(func, &cfg, guest);
-}
-
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn order_vector_copies(func: &mut Function, cfg: &ControlFlowGraph, guest: AliasRegion) {
-    use cranelift_codegen::ir::types;
-
-    let quiet = |block: Block| {
-        let mut insts = func.layout.block_insts(block);
-        insts.all(|i| func.dfg.insts[i].alias_region(&func.dfg) != Some(guest))
-    };
-    let mut stores = Vec::new();
-    for block in func.layout.blocks() {
-        // The way back may pass a block that carries arguments and a check at the loop's head.
-        let loops = cfg.succ_iter(block).any(|succ| {
-            succ == block
-                || quiet(succ)
-                    && cfg.succ_iter(succ).any(|next| {
-                        next == block || quiet(next) && cfg.succ_iter(next).any(|b| b == block)
-                    })
-        });
-        if !loops {
-            continue;
-        }
-        let mut load = None;
-        for inst in func.layout.block_insts(block) {
-            let data = &func.dfg.insts[inst];
-            if data.alias_region(&func.dfg) != Some(guest) {
-                continue;
-            }
-            if data.opcode() == Opcode::Load {
-                load = Some(inst);
-            } else if data.opcode() == Opcode::Store
-                && let Some(src) = load.take()
-            {
-                let value = func.dfg.inst_args(inst)[0];
-                // Leave a single instruction's internal loop (REP MOVS) alone.
-                if value == func.dfg.first_result(src)
-                    && func.dfg.value_type(value) == types::I64X2
-                    && func.srcloc(inst) != func.srcloc(src)
-                {
-                    stores.push(inst);
-                }
-            } else {
-                load = None;
-            }
-        }
-    }
-
-    // An aligned general-register STP is single-copy atomic under LSE2, as x86
-    // makes aligned 16-byte stores when it reports AVX. Not an exclusive or an
-    // atomic: Apple silicon faults on those in non-cacheable memory, such as a
-    // write-combined GPU buffer. Keep every fence.
-    let mut c = FuncCursor::new(func);
-    for inst in stores.into_iter().rev() {
-        c.goto_inst(inst);
-        c.use_srcloc(inst);
-        let dfg = &c.func.dfg;
-        let flags = dfg.insts[inst].memflags_data(dfg).unwrap();
-        let offset = dfg.insts[inst].load_store_offset().unwrap();
-        let value = dfg.inst_args(inst)[0];
-        let base = dfg.inst_args(inst)[1];
-        let fast = c.func.dfg.make_block();
-        let slow = c.func.dfg.make_block();
-        let join = c.func.dfg.make_block();
-        let addr = if offset == 0 {
-            base
-        } else {
-            c.ins().iadd_imm_s(base, i64::from(offset))
-        };
-        let low = c.ins().band_imm_u(addr, i64::from(types::I128.bytes() - 1));
-        c.ins().brif(low, slow, &[], fast, &[]);
-        c.insert_block(fast);
-        let lo = c.ins().extractlane(value, 0);
-        let hi = c.ins().extractlane(value, 1);
-        let wide = c.ins().iconcat(lo, hi);
-        c.ins().store(flags, wide, addr, 0);
-        c.ins().jump(join, &[]);
-        c.insert_block(slow);
-        c.func.layout.set_cold(slow);
-        c.next_inst();
-        c.ins().jump(join, &[]);
-        c.insert_block(join);
     }
 }

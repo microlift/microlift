@@ -9,7 +9,7 @@ use iced_x86::Instruction;
 impl<'a> Lifter<'a> {
     /// Whether `spec` may apply here: the target implements it, the caller enabled it, and vector specs need vector-backed XMM.
     pub(super) fn specialized(&self, spec: Spec) -> bool {
-        (self.vec_mode() || !spec.requires_vector_xmm()) && self.config.specialization.allows(spec)
+        (self.vec_mode() || !spec.requires_vector_xmm()) && self.config.target.allows(spec)
     }
 
     /// Gather even and odd lanes of `(a, b)` into two vectors; for `HADDPS` the pair is `([d0,d2,s0,s2], [d1,d3,s1,s3])`.
@@ -96,7 +96,7 @@ impl<'a> Lifter<'a> {
         let bits = width.bits();
 
         let gathers = op != HorizOp::Add;
-        if gathers && bits < 32 && self.config.specialization.target() == SpecTarget::X86_64 {
+        if gathers && bits < 32 && self.config.target.family() == SpecTarget::X86_64 {
             return Ok(false);
         }
 

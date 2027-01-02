@@ -25,7 +25,7 @@ impl Shape {
 
 impl Lifter64<'_> {
     pub(super) fn packs_simd(&self) -> bool {
-        self.state.v_hi.is_none() && self.config.specialization.allows(Spec::PackedSimd)
+        self.state.v_hi.is_none() && self.config.target.allows(Spec::PackedSimd)
     }
 
     /// Permute the lanes of `a` and `b`, which number on from those of `a`.

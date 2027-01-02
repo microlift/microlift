@@ -514,7 +514,7 @@ fn an_invalid_lr_cannot_return_through_an_empty_side_stack_pair() {
 #[test]
 fn a_partial_flag_write_invalidates_the_fused_compare() {
     let config = LifterConfig {
-        specialization: microlift::core::specialize::Specialization::host(),
+        target: microlift::target::TargetConfig::host(),
         ..config(true)
     };
     // cmp x0,x1; cset x4,lt; cfinv; cset x5,cs; ret x9

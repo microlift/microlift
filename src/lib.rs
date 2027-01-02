@@ -22,6 +22,7 @@ pub mod lifter;
 pub mod os;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+pub mod target;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod vsa;

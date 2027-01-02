@@ -40,7 +40,7 @@ impl<'a> Lifter<'a> {
     /// Whether the target has flag-setting arithmetic at this width.
     /// aarch64 `ADDS`/`SUBS` exist only at 32/64 bits; elsewhere synthesized (+60 bytes per 32-instruction snippet).
     fn native_overflow_width_ok(&self, lhs: Value) -> bool {
-        if self.config.specialization.target() != SpecTarget::Aarch64 {
+        if self.config.target.family() != SpecTarget::Aarch64 {
             return true;
         }
         self.builder.func.dfg.value_type(lhs).bits() >= 32
@@ -164,7 +164,7 @@ impl<'a> Lifter<'a> {
         let Some(want) = self.overflow_flags_wanted(lhs) else {
             return Ok(None);
         };
-        if want.none() || self.config.specialization.target() != SpecTarget::Aarch64 {
+        if want.none() || self.config.target.family() != SpecTarget::Aarch64 {
             return Ok(None);
         }
 

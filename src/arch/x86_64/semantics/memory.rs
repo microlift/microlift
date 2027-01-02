@@ -404,11 +404,22 @@ impl<'a> Lifter<'a> {
             .ins()
             .brif(more, body_block, &[], done_block, &[]);
         self.builder.seal_block(body_block);
+        // MOVS and STOS are the ones with a bulk form.
+        if bulk.is_some() {
+            self.note_rep_stores(instruction, body_block);
+        }
 
         self.builder.switch_to_block(done_block);
         self.builder.seal_block(done_block);
         self.block_terminated = false;
         Ok(())
+    }
+
+    fn note_rep_stores(&mut self, instruction: &Instruction, block: Block) {
+        // The SDM relaxes their order under REP; nothing defines REPNE here.
+        if instruction.has_rep_prefix() {
+            self.note_string_stores(block);
+        }
     }
 
     /// The ZF that keeps a repeated `CMPS`/`SCAS` going: set for `REPE`, clear for `REPNE`. Other string
@@ -519,6 +530,7 @@ impl<'a> Lifter<'a> {
 
         self.builder.seal_block(check_block);
         self.builder.seal_block(bulk_block);
+        self.note_rep_stores(instruction, bulk_block);
         self.builder.seal_block(exit_block);
         self.builder.switch_to_block(exit_block);
         Ok(())

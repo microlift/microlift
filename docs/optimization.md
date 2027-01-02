@@ -30,9 +30,21 @@ The lazy-sync contract: a fast import must not touch the `RegisterContext`. Use 
 
 `use_vector_xmm` keeps XMM registers as native `I64X2` variables instead of scalar lo/hi pairs. It is a large performance switch and should be on for any SIMD-capable target. SSE fast paths in `sse_vec.rs` sit over the scalar expansion, which stays authoritative and is checked by `sse_vec_equiv_tests.rs`.
 
+## Target settings
+
+`LifterConfig` holds what every target shares. `LifterConfig::target` is a `TargetConfig` (`src/target/`) with what only one host architecture has:
+
+| `TargetConfig` | Settings |
+| --- | --- |
+| `Generic` (default) | None: portable code. |
+| `X86_64(X86_64Config)` | `specialization` |
+| `Aarch64(Aarch64Config)` | `specialization`, and `tso`: how [`total_store_order`](#memory-ordering) is kept |
+
+`TargetConfig::for_isa()` turns on everything an ISA is known to support, `::for_triple()` and `::host()` all that needs no ISA flag. A `Specialization` converts into the target it is for, with that target's other settings at their defaults.
+
 ## Target specialization
 
-A `Specialization` is a `SpecTarget` plus a set of `Spec`s. Build it target-first with `Specialization::host()` or `::for_triple()`. The target gate is authoritative: unsupported specs stay inert.
+A `Specialization` is a `SpecTarget` plus a set of `Spec`s. It is part of [`LifterConfig::target`](#target-settings). Build it target-first with `Specialization::host()` or `::for_triple()`. The target gate is authoritative: unsupported specs stay inert.
 
 * Vector specs need `use_vector_xmm`.
 * `IntegerOverflowFlags` needs `eliminate_dead_flags`.
@@ -53,7 +65,15 @@ A specialization may not change a single result bit. `specialize_tests` and the 
 
 ## Memory ordering
 
-`total_store_order` (off by default) fences guest memory accesses so a weakly ordered host keeps x86 total store order (`core/tso.rs`). A fence goes before an access whenever an earlier one since the last fence forms a pair x86 keeps ordered (load-load, load-store, store-store); a load after only stores gets none. Only accesses in the guest-memory alias region count. Multithreaded guests need it on AArch64; an x86-64 host is already TSO and would only pay for the fences.
+`total_store_order` (off by default) orders guest memory accesses so a weakly ordered host keeps x86 total store order (`core/tso.rs`). A fence goes before an access whenever an earlier one since the last fence forms a pair x86 keeps ordered (load-load, load-store, store-store); a load after only stores gets none. Only accesses in the guest-memory alias region count. Multithreaded guests need it on AArch64; an x86-64 host is already TSO and would only pay for the fences.
+
+Fences alone are what every target gets. `Aarch64Config::tso` adds cheaper forms (`target/aarch64/tso.rs`), all off in `TsoConfig::default()`:
+
+| `TsoConfig` | Effect |
+| --- | --- |
+| `ordered_accesses` | Load-acquire and store-release where they cost less than barriers. Little-endian only. |
+| `atomic_pairs` | Loops that copy 16-byte vectors store them with an `STP` when aligned, which FEAT_LSE2 makes single-copy atomic. |
+| `host_orders_loads` | Pinned regions assume that no load is pending and leave none. **The host must run `DMB ISHLD` before every entry**; `for_isa()` never sets this. |
 
 ## NaN generation
 

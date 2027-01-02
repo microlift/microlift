@@ -48,16 +48,17 @@ use crate::core::hostframe::{HostFrameConfig, HostFrameOffsets};
 use crate::core::link::{BlockLinkConfig, BlockLinkOffsets};
 use crate::core::optimize::Optimizations;
 use crate::core::pin::{PinnedAbi, PinnedReg};
-use crate::core::specialize::Specialization;
 use crate::core::srcloc::SourceLocMap;
 use crate::core::symbol::{
     DataImport, DataTarget, HostImport, HostSymbol, ImportDecision, RUNTIME_PROVIDER,
 };
 use crate::function_traits::{DynamicSymbol, FunctionArgumentType};
 use crate::os::get_host_calling_conv;
+use crate::target::TargetConfig;
 use cranelift::prelude::*;
+use cranelift_codegen::entity::EntitySet;
 use cranelift_codegen::ir::{
-    BlockArg, ExtFuncData, ExternalName, FuncRef, Function, Inst, SigRef, SourceLoc,
+    BlockArg, ExtFuncData, ExternalName, FuncRef, Function, Inst, Opcode, SigRef, SourceLoc,
     UserExternalName, UserExternalNameRef, UserFuncName,
 };
 use cranelift_codegen::isa::CallConv;
@@ -1261,13 +1262,13 @@ pub struct LifterConfig {
     ///
     /// Off because AOT targets without SIMD (e.g. RISC-V) can't lower vectors.
     pub use_vector_xmm: bool,
-    /// Target-specific lowerings. Never changes results, only speed.
-    pub specialization: Specialization,
+    /// Settings of the architecture the code is compiled for. See [`crate::target`].
+    pub target: TargetConfig,
     /// How 128-bit compare-and-swap is lowered. See [`Atomic128Mode`].
     pub atomic128: Atomic128Mode,
-    /// Fence guest memory accesses so a weakly ordered host keeps x86's total store
+    /// Order guest memory accesses so a weakly ordered host keeps x86's total store
     /// order. Multithreaded guests need it on AArch64; an x86 host is already TSO and
-    /// would only pay for the fences. See [`tso`].
+    /// would only pay for the fences. [`target`](Self::target) says how; see [`tso`].
     pub total_store_order: bool,
     /// Bit pattern of SSE-generated NaNs. See [`GeneratedNan`].
     pub generated_nan: GeneratedNan,
@@ -1381,7 +1382,7 @@ impl Default for LifterConfig {
             import_registry: None,
             indirect_call_bridge: None,
             use_vector_xmm: false,
-            specialization: Specialization::generic(),
+            target: TargetConfig::Generic,
             atomic128: Atomic128Mode::default(),
             total_store_order: false,
             generated_nan: GeneratedNan::default(),
@@ -1594,6 +1595,8 @@ pub struct LiftEngine<'a, A: GuestArch = crate::arch::x86_64::X86_64> {
     pub block_terminated: bool,
     /// Condition-flag values before dead-code removal; seeds the candidate graph.
     flag_values: Vec<Value>,
+    /// See [`Self::note_string_stores`].
+    string_stores: EntitySet<Inst>,
     callback_sigs: FxHashMap<usize, SigRef>,
     /// Fast-call data for supported imports by VA, filled lazily.
     pub fast_calls: FxHashMap<u64, FastCall>,
@@ -1817,6 +1820,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             pending_leaders: BTreeSet::new(),
             block_terminated: false,
             flag_values: Vec::new(),
+            string_stores: EntitySet::new(),
             callback_sigs: FxHashMap::default(),
             fast_calls,
             host_func_refs: FxHashMap::default(),
@@ -4631,6 +4635,18 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.finalize_data_indices();
     }
 
+    /// Record that `block` is the loop of one repeated string instruction, whose guest
+    /// stores the guest architecture leaves unordered among themselves.
+    pub(crate) fn note_string_stores(&mut self, block: Block) {
+        let func = &*self.builder.func;
+        let guest = self.guest_flags.alias_region();
+        let stores = func.layout.block_insts(block).filter(|&inst| {
+            let data = &func.dfg.insts[inst];
+            data.opcode() == Opcode::Store && data.alias_region(&func.dfg) == guest
+        });
+        self.string_stores.extend(stores);
+    }
+
     /// Fill created-but-unvisited blocks: VM exits to addresses outside the region.
     pub fn finish(&mut self) -> crate::Result<()> {
         // Before the stubs: shared by every site, so no one guest address is theirs.
@@ -4682,10 +4698,15 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         if self.config.eliminate_dead_flags {
             flags::eliminate(self.builder.func, &self.flag_values, native_fp);
         }
-        if self.config.total_store_order {
-            tso::insert_fences(self.builder.func, self.guest_flags.alias_region());
-        }
         edges::split_argument_edges(self.builder.func);
+        if self.config.total_store_order {
+            self.config.target.order_guest_memory(
+                self.builder.func,
+                self.guest_flags.alias_region(),
+                pinned_abi_for::<A>(&self.config).is_some(),
+                &self.string_stores,
+            );
+        }
         self.finalize_helper_indices();
         self.finalize_data_indices();
         // Last: the labels name values no later pass may replace.

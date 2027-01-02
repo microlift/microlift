@@ -393,9 +393,9 @@ mod tests {
 
     #[test]
     fn features_change_the_fingerprint_only_when_they_enable_a_spec() {
-        let key = |specialization| {
+        let key = |specialization: Specialization| {
             crate::core::LifterConfig {
-                specialization,
+                target: specialization.into(),
                 ..Default::default()
             }
             .codegen_fingerprint()
@@ -459,9 +459,8 @@ mod tests {
     #[test]
     fn series_unsupported_specializations_do_not_invalidate_images() {
         let mut config = crate::core::LifterConfig::default();
-        config.specialization = Specialization::generic();
         let saved_key = config.codegen_fingerprint();
-        config.specialization = config.specialization.with(Spec::PackedFpRound);
+        config.target = Specialization::generic().with(Spec::PackedFpRound).into();
         assert_eq!(config.codegen_fingerprint(), saved_key);
     }
 

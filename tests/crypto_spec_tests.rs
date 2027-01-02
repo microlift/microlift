@@ -138,7 +138,7 @@ fn host_specialization() -> Specialization {
 fn lift(bytes: &[u8], vector_xmm: bool, specialization: Specialization) -> LiftedCode {
     let config = LifterConfig {
         use_vector_xmm: vector_xmm,
-        specialization,
+        target: specialization.into(),
         ..Default::default()
     };
     lift_to_code::<X86_64>(bytes, 0x1000, config).expect("lift")

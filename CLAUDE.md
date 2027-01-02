@@ -76,6 +76,9 @@ changing one:
 * **`arch/x86_64/`, `arch/aarch64/`** — each implements `GuestArch`: decoding, `ControlFlow` classification, the SSA
   register file, context offsets, and the lift of each instruction. x86-64 semantics live in `semantics/` by
   category.
+* **`target/`** — `TargetConfig`, the part of `LifterConfig` only one host architecture has: its specialization and,
+  for AArch64, how total store order is kept (`target/aarch64/tso.rs`). What every target shares stays in
+  `LifterConfig` itself.
 * **`backend.rs`** — `CraneliftBackend` (JIT) and `ArtifactBackend` (AOT, any triple). Use the `compile_lifted*`
   variants; each expects a fresh module.
 * **`image/`** — position-independent compiled regions: every host reference goes through a GOT entry, so the JIT
@@ -117,7 +120,8 @@ These are the rules that miscompile silently when broken.
 * **A specialization may not change a single result bit** (`core/specialize.rs`, `semantics/sse_spec.rs`). The
   target gate is authoritative; vector specs need `use_vector_xmm`, `IntegerOverflowFlags` needs
   `eliminate_dead_flags`. Exactness may only be traded through `Optimizations` opt-ins named `Unsafe*`.
-* **`total_store_order`** fences guest memory accesses so an AArch64 host keeps x86 TSO (`core/tso.rs`).
+* **`total_store_order`** orders guest memory accesses so an AArch64 host keeps x86 TSO: with fences (`core/tso.rs`),
+  or cheaper as `target` allows (`target/aarch64/tso.rs`).
   Multithreaded guests need it there; a change to memory emission must keep the guest-memory alias region accurate,
   since only accesses in it are fenced.
 

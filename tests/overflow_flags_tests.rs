@@ -16,7 +16,7 @@ const OVERFLOW_OPS: &[Opcode] = &[
 
 fn config(spec: Specialization, lean: bool) -> LifterConfig {
     LifterConfig {
-        specialization: spec,
+        target: spec.into(),
         eliminate_dead_flags: lean,
         ..Default::default()
     }

@@ -3,6 +3,7 @@
 use std::hash::{Hash, Hasher};
 
 use crate::core::LifterConfig;
+use crate::target::TargetConfig;
 
 /// FNV-1a over exactly the bytes written: unlike `DefaultHasher`, its output is fixed
 /// across Rust releases, so a fingerprint can be stored.
@@ -88,7 +89,7 @@ impl LifterConfig {
             import_registry: _,
             indirect_call_bridge,
             use_vector_xmm,
-            specialization,
+            target,
             atomic128,
             total_store_order,
             generated_nan,
@@ -129,9 +130,12 @@ impl LifterConfig {
         }
         indirect_call_bridge.is_some().hash(&mut hasher);
         use_vector_xmm.hash(&mut hasher);
-        specialization.canonical().hash(&mut hasher);
+        target.specialization().canonical().hash(&mut hasher);
         atomic128.hash(&mut hasher);
         total_store_order.hash(&mut hasher);
+        if let (true, TargetConfig::Aarch64(config)) = (total_store_order, target) {
+            config.tso.hash(&mut hasher);
+        }
         live_immediates.hash(&mut hasher);
         generated_nan.hash(&mut hasher);
         fp_environment.hash(&mut hasher);
@@ -164,6 +168,7 @@ mod tests {
     use super::*;
     use crate::core::link::BlockLinkConfig;
     use crate::core::{AddressMode, Atomic128Mode};
+    use crate::target::aarch64::{Aarch64Config, TsoConfig};
 
     #[test]
     fn codegen_settings_change_the_fingerprint() {
@@ -202,6 +207,27 @@ mod tests {
         for config in changed {
             assert_ne!(config.codegen_fingerprint(), fingerprint, "{config:?}");
         }
+    }
+
+    #[test]
+    fn how_a_target_keeps_store_order_matters_only_if_it_does() {
+        let key = |total_store_order, ordered_accesses| {
+            let tso = TsoConfig {
+                ordered_accesses,
+                ..TsoConfig::default()
+            };
+            LifterConfig {
+                total_store_order,
+                target: TargetConfig::Aarch64(Aarch64Config {
+                    tso,
+                    ..Aarch64Config::default()
+                }),
+                ..LifterConfig::default()
+            }
+            .codegen_fingerprint()
+        };
+        assert_ne!(key(true, false), key(true, true));
+        assert_eq!(key(false, false), key(false, true));
     }
 
     #[test]

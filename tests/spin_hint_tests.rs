@@ -15,7 +15,7 @@ const AARCH64_YIELD: &[u8] = &[0x3F, 0x20, 0x03, 0xD5];
 
 fn compile_for(bytes: &[u8], spec: Specialization, triple: &str) -> Vec<u8> {
     let config = LifterConfig {
-        specialization: spec,
+        target: spec.into(),
         ..Default::default()
     };
     let mut code = lift_to_code::<X86_64>(bytes, 0x1000, config).expect("lift");
@@ -34,7 +34,7 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 /// Emitted IR instruction count over every block.
 fn ir_len(bytes: &[u8], spec: Specialization) -> usize {
     let config = LifterConfig {
-        specialization: spec,
+        target: spec.into(),
         ..Default::default()
     };
     let code = lift_to_code::<X86_64>(bytes, 0x1000, config).expect("lift");
@@ -127,9 +127,9 @@ fn fires_where_claimed() {
 fn does_not_need_vector_xmm() {
     assert!(!Spec::SpinLoopHint.requires_vector_xmm());
 
-    let config = |spec| LifterConfig {
+    let config = |spec: Specialization| LifterConfig {
         use_vector_xmm: false,
-        specialization: spec,
+        target: spec.into(),
         ..Default::default()
     };
     let count = |spec| -> usize {

@@ -313,7 +313,7 @@ impl<'a> Lifter64<'a> {
             Opcode::HINT if (op0, op1) == (Operand::ControlReg(0), Operand::Immediate(1)) => {
                 if self
                     .config
-                    .specialization
+                    .target
                     .allows(crate::core::specialize::Spec::SpinLoopHint)
                 {
                     self.builder.ins().spin_hint();
