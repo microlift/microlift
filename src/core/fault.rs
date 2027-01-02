@@ -13,15 +13,13 @@
 
 use std::ops::Range;
 
-use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
     Block, Endianness, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef, ValueLabel,
     ValueLabelAssignments, ValueLabelStart,
 };
-use cranelift_codegen::{
-    CompiledCode, FxHashMap, FxHashSet, LabelValueLoc, RegClass, ValueLabelsRanges,
-};
+use cranelift_codegen::{CompiledCode, FxHashMap, LabelValueLoc, RegClass, ValueLabelsRanges};
 
+use crate::core::ctxsync::{ByteField, Calls, EntryValues, Fields};
 use crate::core::srcloc::GuestCodeMap;
 
 /// A context field: its byte offset and width.
@@ -33,9 +31,8 @@ pub struct Field {
 }
 
 impl Field {
-    fn range(self) -> Range<i64> {
-        let start = i64::from(self.offset);
-        start..start + i64::from(self.bytes)
+    fn in_context(self) -> ByteField {
+        (self.offset as i32, i32::from(self.bytes))
     }
 }
 
@@ -232,7 +229,7 @@ impl Recorder {
     }
 
     /// Label what the points need in `func`, which no IR pass changes after this.
-    pub fn finish(self, func: &mut Function) -> FaultPoints {
+    pub(crate) fn finish(self, func: &mut Function, entry: &EntryValues) -> FaultPoints {
         if self.points.is_empty() {
             return FaultPoints::default();
         }
@@ -243,10 +240,16 @@ impl Recorder {
         let mut recipes = FxHashMap::default();
         let mut labelled = Vec::new();
         let width = self.fields.len();
-        let context = ContextFields::new(func, ctx, &self.fields, &self.places);
+        let ranges = self.fields.iter().map(|field| field.in_context()).collect();
+        let context = Fields::new(func, ranges, entry, Calls::AreReloadedAfter)
+            .expect("registers have fields of their own");
         let mut origins: Vec<Origin> = Vec::with_capacity(self.values.len());
         for (index, &value) in self.values.iter().enumerate() {
-            let (place, field) = (self.places[index / width], index % width);
+            let place = self.places[index / width];
+            let recorded = self.fields[index % width];
+            let field = context
+                .index(recorded.in_context())
+                .expect("it was asked for");
             // Most fields hold what they did at the point before.
             if let Some(before) = index.checked_sub(width)
                 && self.values[before] == value
@@ -256,10 +259,13 @@ impl Recorder {
                 continue;
             }
             let value = func.dfg.resolve_aliases(value);
-            let mut origin = origin(func, ctx, self.fields[field], value);
-            if matches!(origin, Origin::Context) && !context.holds(field, value, place) {
-                origin = Origin::Value(value);
-            }
+            let held = || context.holds(field, value, place.block, |inst| place.is_after(inst));
+            let origin = match origin(func, ctx, recorded, value) {
+                Origin::Context if !context.varies(field) => Origin::Context,
+                _ if held() => Origin::Context,
+                Origin::Context => Origin::Value(value),
+                origin => origin,
+            };
             if let Origin::Value(value) = origin {
                 collect(func, value, 0, &mut recipes, &mut labelled);
             }
@@ -286,156 +292,6 @@ fn origin(func: &Function, ctx: Option<Value>, field: Field, value: Value) -> Or
         }
         _ => Origin::Value(value),
     }
-}
-
-/// What the context fields hold at each point, as far as loads and stores of them say.
-///
-/// A register can hold what was loaded from its field while the field holds something else: a
-/// bridge call stores registers in between, and the guest can move the loaded value back.
-struct ContextFields {
-    /// By field, each block's loads and stores of it in order, with the value the field then
-    /// holds; `None` where that is no one value. Left out for a field that holds one value.
-    accesses: Vec<FxHashMap<Block, Vec<(Inst, Option<Value>)>>>,
-    /// By field, what it holds where each block starts.
-    entering: Vec<FxHashMap<Block, Option<Value>>>,
-}
-
-impl ContextFields {
-    fn new(func: &Function, ctx: Option<Value>, fields: &[Field], places: &[Place]) -> Self {
-        let cfg = ControlFlowGraph::with_function(func);
-        let mut last = FxHashMap::default();
-        for &place in places {
-            last.insert(place.block, place);
-        }
-        // An exit stores every register, but what no point comes after does not matter.
-        let mut leads_to_point = FxHashSet::default();
-        let mut work: Vec<Block> = last.keys().copied().collect();
-        while let Some(block) = work.pop() {
-            work.extend(
-                (cfg.pred_iter(block).map(|pred| pred.block))
-                    .filter(|&pred| leads_to_point.insert(pred)),
-            );
-        }
-
-        let mut accesses = vec![FxHashMap::<_, Vec<_>>::default(); fields.len()];
-        let mut by_offset: Vec<(Range<i64>, usize)> = fields
-            .iter()
-            .enumerate()
-            .map(|(index, field)| (field.range(), index))
-            .collect();
-        by_offset.sort_unstable_by_key(|(range, _)| range.start);
-        for block in func.layout.blocks() {
-            let onward = leads_to_point.contains(&block);
-            let last = last.get(&block);
-            if !onward && last.is_none() {
-                continue;
-            }
-            for inst in func.layout.block_insts(block) {
-                if !onward && last.is_some_and(|last| !last.is_after(inst)) {
-                    break;
-                }
-                let Some((range, value)) = context_access(func, ctx, inst) else {
-                    continue;
-                };
-                let first = by_offset.partition_point(|(field, _)| field.end <= range.start);
-                for (field, index) in &by_offset[first..] {
-                    if range.end <= field.start {
-                        break;
-                    }
-                    let held = (*field == range).then_some(value);
-                    accesses[*index]
-                        .entry(block)
-                        .or_default()
-                        .push((inst, held));
-                }
-            }
-        }
-
-        let entry = func.layout.entry_block();
-        let entering = accesses
-            .iter_mut()
-            .map(|accesses| {
-                let mut held = accesses.values().flatten().map(|&(_, held)| held);
-                let first = held.next().flatten();
-                if first.is_some() && held.all(|held| held == first) {
-                    accesses.clear();
-                }
-                match accesses.is_empty() {
-                    true => FxHashMap::default(),
-                    false => entering(&cfg, entry, accesses),
-                }
-            })
-            .collect();
-        Self { accesses, entering }
-    }
-
-    /// Whether `field` may hold different values at different points.
-    fn varies(&self, field: usize) -> bool {
-        !self.accesses[field].is_empty()
-    }
-
-    /// Whether `field` holds `value`, which was loaded from it, at `place`.
-    fn holds(&self, field: usize, value: Value, place: Place) -> bool {
-        if !self.varies(field) {
-            return true;
-        }
-        let before = self.accesses[field]
-            .get(&place.block)
-            .and_then(|accesses| (accesses.iter().rev()).find(|&&(inst, _)| place.is_after(inst)));
-        let held = match before {
-            Some(&(_, held)) => held,
-            None => self.entering[field].get(&place.block).copied().flatten(),
-        };
-        held == Some(value)
-    }
-}
-
-/// What a field holds where each block starts, or `None` where paths disagree.
-fn entering(
-    cfg: &ControlFlowGraph,
-    entry: Option<Block>,
-    accesses: &FxHashMap<Block, Vec<(Inst, Option<Value>)>>,
-) -> FxHashMap<Block, Option<Value>> {
-    let mut entering = FxHashMap::<Block, Option<Value>>::default();
-    let mut work: Vec<(Block, Option<Value>)> =
-        entry.map(|entry| (entry, None)).into_iter().collect();
-    while let Some((block, held)) = work.pop() {
-        let held = match entering.get(&block) {
-            Some(&before) if before == held || before.is_none() => continue,
-            Some(_) => None,
-            None => held,
-        };
-        entering.insert(block, held);
-        let leaving = (accesses.get(&block).and_then(|accesses| accesses.last()))
-            .map_or(held, |&(_, held)| held);
-        work.extend(cfg.succ_iter(block).map(|next| (next, leaving)));
-    }
-    entering
-}
-
-/// The bytes of the context `inst` loads or stores, and the value they then hold.
-fn context_access(func: &Function, ctx: Option<Value>, inst: Inst) -> Option<(Range<i64>, Value)> {
-    let (base, offset, value) = match func.dfg.insts[inst] {
-        InstructionData::Load {
-            opcode: Opcode::Load,
-            arg,
-            offset,
-            ..
-        } => (arg, offset, func.dfg.first_result(inst)),
-        InstructionData::Store {
-            opcode: Opcode::Store,
-            args: [value, base],
-            offset,
-            ..
-        } => (base, offset, func.dfg.resolve_aliases(value)),
-        _ => return None,
-    };
-    if Some(func.dfg.resolve_aliases(base)) != ctx {
-        return None;
-    }
-    let start = i64::from(i32::from(offset));
-    let bytes = i64::from(func.dfg.value_type(value).bytes());
-    Some((start..start + bytes, value))
 }
 
 /// A load of `field` itself.

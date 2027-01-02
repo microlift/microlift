@@ -11,6 +11,7 @@ pub(crate) mod bridge_emit;
 pub mod callback;
 pub mod callret;
 pub mod crypto;
+mod ctxsync;
 pub mod dce;
 pub mod edges;
 pub mod exit;
@@ -1154,10 +1155,10 @@ pub enum ExecutionMode {
     RuntimeAssisted,
 }
 
-/// How lifted code materializes lift-time guest VAs (RIP-relative operands, exit
 /// What every guest slide is a multiple of: the smallest page, which `ADRP` computes with.
 pub const SLIDE_ALIGNMENT: u64 = 4096;
 
+/// How lifted code materializes lift-time guest VAs (RIP-relative operands, exit
 /// PCs, return addresses, dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AddressMode {
@@ -1936,7 +1937,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
     }
 
     /// Drop the context traffic the region turned out not to need.
-    fn prune_untouched_sync(&mut self) {
+    fn prune_untouched_sync(&mut self, entry: &ctxsync::EntryValues) {
         if !self.lazy_register_sync() || self.sync_prune_disabled {
             return;
         }
@@ -1951,7 +1952,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
             }
         }
 
-        dce::remove_dead_params_and_loads(self.builder.func, &loads);
+        ctxsync::minimize(self.builder.func, &loads, entry);
     }
 
     fn ctx_field_flags(&self, offset: i32) -> MemFlagsData {
@@ -4681,7 +4682,8 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         let optional = std::mem::take(&mut self.optional_flag_reads);
         flags::settle_optional_reads(self.builder.func, &optional, native_fp);
         // After sealing: the use scan reads the finished layout.
-        self.prune_untouched_sync();
+        let entry = ctxsync::entry_values(self.builder.func);
+        self.prune_untouched_sync(&entry);
         if self.config.eliminate_dead_flags {
             flags::eliminate(self.builder.func, &self.flag_values, native_fp);
         }
@@ -4693,7 +4695,7 @@ impl<'a, A: GuestArch> LiftEngine<'a, A> {
         self.finalize_data_indices();
         // Last: the labels name values no later pass may replace.
         let recorder = std::mem::take(&mut self.fault_recorder);
-        self.fault_points = recorder.finish(self.builder.func);
+        self.fault_points = recorder.finish(self.builder.func, &entry);
         Ok(())
     }
 }

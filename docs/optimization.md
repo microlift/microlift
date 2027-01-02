@@ -22,7 +22,7 @@ These need no configuration and change no architectural result.
 Regions load and store the whole register file at entry and exits. Two independent mechanisms cut that:
 
 * **Alias regions.** Each context field gets its own alias region so Cranelift's alias analysis can forward exit stores to entry loads. Only active at `opt_level >= speed`.
-* **Lazy register sync** (`lazy_register_sync`, on). A register never written in the region gets no sync stores and no entry load.
+* **Lazy register sync** (`lazy_register_sync`, on). A register never written in the region gets no sync stores and no entry load. A register that is written is stored only on the paths that changed it, and loaded where it is first needed (`core/ctxsync.rs`).
 
 The lazy-sync contract: a fast import must not touch the `RegisterContext`. Use a bridge or slow import for that. `BridgeEffects { reads, writes }` narrows the sync around a bridge and is unrelated to the prune.
 
