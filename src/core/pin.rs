@@ -190,11 +190,12 @@ impl RegisterBudget {
                 vector: 16,
                 total: 38,
             }),
-            // r11 and r15 are reserved as scratch.
+            // All but the stack and frame pointers, what a tail call keeps for itself (r10 and
+            // r11), and r15.
             Architecture::X86_64 => Some(Self {
-                gpr: 8,
+                gpr: 11,
                 vector: 8,
-                total: 16,
+                total: 19,
             }),
             _ => None,
         }
