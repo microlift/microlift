@@ -4,7 +4,9 @@
 //! handlers call [`Lifter::vec_mode`] and emit a native `I64X2` sequence instead.
 //! [`Lifter::vec_shuffle`] is the key primitive: most shuffles/unpacks are a lift-time constant permutation of two inputs.
 
-use super::sse::{F32_INDEFINITE, F64_INDEFINITE, Rounding, round_before_conversion};
+use super::sse::{
+    F32_INDEFINITE, F64_INDEFINITE, Rounding, approximate_reciprocal, round_before_conversion,
+};
 use crate::core::GeneratedNan;
 use crate::core::shuffle::lane_shuffle_mask;
 use crate::lifter::Lifter;
@@ -295,13 +297,7 @@ impl<'a> Lifter<'a> {
                 self.set_xmm_vec(dst_idx, r);
                 return Ok(true);
             }
-            PackedFpOp::Rcp { sqrt } => {
-                // Through `vec_fp_sqrt_x86`: a negative lane must give x86's sign-set indefinite.
-                let y = if sqrt { self.vec_fp_sqrt_x86(b) } else { b };
-                let one = self.builder.ins().f32const(1.0);
-                let one = self.builder.ins().splat(fty, one);
-                self.builder.ins().fdiv(one, y)
-            }
+            PackedFpOp::Rcp { sqrt } => approximate_reciprocal(&mut self.builder, b, sqrt),
         };
 
         let r = self.vec_bitcast(r, types::I64X2);

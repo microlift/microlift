@@ -40,6 +40,109 @@ pub(super) fn fp_sqrt_x86(nan: GeneratedNan, b: &mut FunctionBuilder, x: Value) 
     b.ins().select(negative, indefinite, r)
 }
 
+/// Bits of the `F32` values [`approximate_reciprocal`] tells apart by their magnitude.
+const F32_SIGN: u32 = 0x8000_0000;
+const F32_INFINITY: u32 = 0x7F80_0000;
+const F32_MIN_NORMAL: u32 = 0x0080_0000;
+const F32_QUIET: u32 = 0x0040_0000;
+/// `2^126`, from which on the reciprocal is subnormal and hardware returns zero.
+const F32_RECIPROCAL_UNDERFLOW: u32 = 0x7E80_0000;
+
+/// Mantissa bits that do not select an `RCP` (`RSQRT`) table entry.
+const RCP_INDEX_SHIFT: u32 = 12;
+const RSQRT_INDEX_SHIFT: u32 = 13;
+/// Mantissa bits below the 12 a table entry holds.
+const RECIPROCAL_UNUSED_BITS: u32 = 11;
+const F32_MANTISSA: u32 = 0x007F_FFFF;
+/// Mantissa of the middle of the one `RCP` interval whose reciprocal is just below a halfway point
+/// between two entries, by less than an `F32` quotient can show.
+const RCP_BELOW_HALFWAY: u32 = 0x007C_0800;
+
+/// `RCP*`/`RSQRT*` of an `F32` or `F32X4`, with the lookup tables Rosetta 2 and Bochs give Intel processors.
+/// The architecture only bounds the error, and AMD's tables differ.
+///
+/// An entry is the reciprocal (square root) of the middle of its input interval, rounded to 12 mantissa bits.
+/// Everything outside the division is on integers, so neither the rounding mode nor DAZ/FTZ changes a result.
+pub(super) fn approximate_reciprocal(b: &mut FunctionBuilder, x: Value, sqrt: bool) -> Value {
+    let fty = b.func.dfg.value_type(x);
+    let ity = fty.as_int();
+    let flags = MemFlagsData::new().with_endianness(codegen::ir::Endianness::Little);
+    let int = |b: &mut FunctionBuilder, bits: u32| {
+        let c = b.ins().iconst(types::I32, i64::from(bits));
+        if ity.is_vector() {
+            b.ins().splat(ity, c)
+        } else {
+            c
+        }
+    };
+    let choose = |b: &mut FunctionBuilder, c: Value, x: Value, y: Value| {
+        if ity.is_vector() {
+            b.ins().bitselect(c, x, y)
+        } else {
+            b.ins().select(c, x, y)
+        }
+    };
+
+    let bits = b.ins().bitcast(ity, flags, x);
+    let sign_mask = int(b, F32_SIGN);
+    let sign = b.ins().band(bits, sign_mask);
+    let magnitude = b.ins().bxor(bits, sign);
+    let infinity = int(b, F32_INFINITY);
+
+    let index_shift = if sqrt { RSQRT_INDEX_SHIFT } else { RCP_INDEX_SHIFT };
+    let index_mask = int(b, !0 << index_shift);
+    let middle = int(b, 1 << (index_shift - 1));
+    let interval = b.ins().band(bits, index_mask);
+    let interval = b.ins().bor(interval, middle);
+    let half = int(b, 1 << (RECIPROCAL_UNUSED_BITS - 1));
+    let half = if sqrt {
+        half
+    } else {
+        let mantissa_mask = int(b, F32_MANTISSA);
+        let mantissa = b.ins().band(interval, mantissa_mask);
+        let exception = int(b, RCP_BELOW_HALFWAY);
+        let below_halfway = b.ins().icmp(IntCC::Equal, mantissa, exception);
+        let under_half = int(b, (1 << (RECIPROCAL_UNUSED_BITS - 1)) - 1);
+        choose(b, below_halfway, under_half, half)
+    };
+    let interval = b.ins().bitcast(fty, flags, interval);
+    let divisor = if sqrt { b.ins().sqrt(interval) } else { interval };
+    let one = b.ins().f32const(1.0);
+    let one = if fty.is_vector() { b.ins().splat(fty, one) } else { one };
+    let quotient = b.ins().fdiv(one, divisor);
+    let quotient = b.ins().bitcast(ity, flags, quotient);
+    let entry_mask = int(b, !0 << RECIPROCAL_UNUSED_BITS);
+    let entry = b.ins().iadd(quotient, half);
+    let entry = b.ins().band(entry, entry_mask);
+
+    // Magnitudes are below 2^31, so signed compares order them.
+    let result = if sqrt {
+        let zero = int(b, 0);
+        let indefinite = int(b, F32_INDEFINITE.bits());
+        let infinite = b.ins().icmp(IntCC::Equal, magnitude, infinity);
+        let r = choose(b, infinite, zero, entry);
+        let negative = b.ins().icmp(IntCC::SignedLessThan, bits, zero);
+        choose(b, negative, indefinite, r)
+    } else {
+        let limit = int(b, F32_RECIPROCAL_UNDERFLOW);
+        let underflows = b
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, magnitude, limit);
+        choose(b, underflows, sign, entry)
+    };
+
+    let min_normal = int(b, F32_MIN_NORMAL);
+    let tiny = b.ins().icmp(IntCC::SignedLessThan, magnitude, min_normal);
+    let signed_infinity = b.ins().bor(sign, infinity);
+    let result = choose(b, tiny, signed_infinity, result);
+
+    let quiet = int(b, F32_QUIET);
+    let quieted = b.ins().bor(bits, quiet);
+    let is_nan = b.ins().icmp(IntCC::SignedGreaterThan, magnitude, infinity);
+    let result = choose(b, is_nan, quieted, result);
+    b.ins().bitcast(fty, flags, result)
+}
+
 /// One `F32`/`F64` arithmetic lane with x86's *generated*-NaN bits (binary companion of [`fp_sqrt_x86`]).
 /// A NaN result neither operand supplied is the invalid case (`inf - inf`, `0 * inf`, `0 / 0`, ...) and must be the sign-set indefinite;
 /// NaN operands propagate on the host. [`GeneratedNan::HostDefault`] opts out.
@@ -3524,20 +3627,6 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    /// The `RCP*`/`RSQRT*` lane op, applied to the *source* lane `y` (the destination lane `x` is ignored).
-    /// Hardware's approximation has relative error up to `1.5 * 2^-12`; the exact quotient here is within that but not bit-identical.
-    /// The square root goes through [`fp_sqrt_x86`]: a negative lane *generates* the sign-set indefinite.
-    fn fp_reciprocal(
-        nan: GeneratedNan,
-        sqrt: bool,
-    ) -> impl Fn(&mut FunctionBuilder<'a>, Value, Value) -> Value {
-        move |b, _x, y| {
-            let y = if sqrt { fp_sqrt_x86(nan, b, y) } else { y };
-            let one = b.ins().f32const(1.0);
-            b.ins().fdiv(one, y)
-        }
-    }
-
     /// RCPPS / RSQRTPS - packed approximate reciprocal (of the square root) of
     /// all four single-precision lanes of the source.
     pub(super) fn handle_rcpps(
@@ -3550,8 +3639,9 @@ impl<'a> Lifter<'a> {
             if this.try_packed_fp_vec(instruction, who, true, PackedFpOp::Rcp { sqrt })? {
                 return Ok(());
             }
-            let nan = this.generated_nan();
-            this.packed_single_arith(instruction, who, Self::fp_reciprocal(nan, sqrt))
+            this.packed_single_arith(instruction, who, |b, _dst, src| {
+                approximate_reciprocal(b, src, sqrt)
+            })
         })
     }
 
@@ -3579,9 +3669,10 @@ impl<'a> Lifter<'a> {
         sqrt: bool,
     ) -> crate::Result<()> {
         let who = if sqrt { "rsqrtss" } else { "rcpss" };
-        let nan = self.generated_nan();
         self.without_exceptions(|this| {
-            this.scalar_single_arith(instruction, who, Self::fp_reciprocal(nan, sqrt))
+            this.scalar_single_arith(instruction, who, |b, _dst, src| {
+                approximate_reciprocal(b, src, sqrt)
+            })
         })
     }
 

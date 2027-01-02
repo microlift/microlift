@@ -479,10 +479,11 @@ fn cross_check_unicorn(bytes: &[u8], ip: u64, init: &oracle::CpuState, outcome: 
         unknown_control,
         reads_undefined_flags,
         has_vex,
+        has_estimate,
         uses_selector,
     } = analyze_from(bytes, ip, outcome.harness.initial_pc);
 
-    if has_syscall || unknown_control || reads_undefined_flags || has_vex || uses_selector {
+    if has_syscall || unknown_control || reads_undefined_flags || has_vex || has_estimate || uses_selector {
         return;
     }
 
@@ -533,6 +534,8 @@ struct ProgramFacts {
     uses_selector: bool,
     /// Unicorn's QEMU core predates AVX: it runs a VEX encoding as its legacy form, ignoring `VEX.vvvv`.
     has_vex: bool,
+    /// Unicorn answers `RCP*`/`RSQRT*` with the exact quotient, not a table entry.
+    has_estimate: bool,
 }
 
 /// Decode reachable instructions from `ip` to derive [`ProgramFacts`].
@@ -579,6 +582,7 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
     let mut unknown_control = false;
     let mut reads_undefined_flags = false;
     let mut has_vex = false;
+    let mut has_estimate = false;
     let mut uses_selector = false;
 
     // A call can return to any reachable continuation. Track a union there so no
@@ -624,6 +628,10 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
             insn.op_kind(op) == iced_x86::OpKind::Register && insn.op_register(op).is_segment_register()
         );
         has_vex |= insn.encoding() != EncodingKind::Legacy;
+        has_estimate |= matches!(
+            insn.mnemonic(),
+            Mnemonic::Rcpps | Mnemonic::Rcpss | Mnemonic::Rsqrtps | Mnemonic::Rsqrtss
+        );
 
         let info = factory.info(&insn);
         for m in info.used_memory() {
@@ -649,6 +657,7 @@ fn analyze_from(bytes: &[u8], ip: u64, entry: u64) -> ProgramFacts {
         unknown_control,
         reads_undefined_flags,
         has_vex,
+        has_estimate,
         uses_selector,
     }
 }

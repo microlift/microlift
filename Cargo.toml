@@ -154,6 +154,10 @@ name = "basic_lift"
 required-features = ["testkit"]
 
 [[test]]
+name = "reciprocal_estimate_tests"
+required-features = ["testkit"]
+
+[[test]]
 name = "sse_tests"
 required-features = ["testkit"]
 
