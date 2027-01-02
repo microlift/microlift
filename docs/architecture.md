@@ -45,7 +45,7 @@ The stored PC is ASLR-relative: `pc = image_base + (current_ip - lift_base)`.
 ## Address modes
 
 * `ImageBaseRelative` (default): `image_base + (va - lift_base)`, with `image_base` read from the context.
-* `Relocated`: the run-time lift base comes from a GOT entry patched once at definition or load; JIT definitions take `LifterConfig::guest_slide`.
+* `Relocated`: the run-time lift base comes from a GOT entry patched once at definition or load; JIT definitions take `LifterConfig::guest_slide`. The slide is a multiple of `SLIDE_ALIGNMENT`, so `ADRP` needs no mask.
 * `Direct`: virtual addresses are baked in, for JITs that re-lift each run. `image_base` is ignored and exit PCs are plain lift-time VAs.
 
 Never form a guest address by hand. Use `runtime_addr` and `to_lift_va`.

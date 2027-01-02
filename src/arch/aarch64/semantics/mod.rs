@@ -15,6 +15,7 @@ use crate::arch::aarch64::regs::{FLAG_ORDER, FlagGuard, FlagOrigin, FlagSource, 
 use crate::arch::aarch64::sync::SP_SLOT;
 use crate::arch::aarch64::context::{FP_ENVIRONMENT, TPIDRRO_OFFSET};
 use crate::arch::aarch64::Lifter64;
+use crate::core::AddressMode;
 use crate::core::exit::{ExitReason, TransferKind};
 use crate::core::regsync::RegSlot;
 use cranelift::prelude::*;
@@ -37,6 +38,9 @@ fn size_ty(sz: SizeCode) -> Type {
         SizeCode::W => types::I32,
     }
 }
+
+/// The page `ADRP` computes with, whatever the translation granule.
+const ADRP_PAGE: u64 = 4096;
 
 const FPCR: u16 = 0x5a20;
 const FPSR: u16 = 0x5a21;
@@ -1103,9 +1107,15 @@ impl<'a> Lifter64<'a> {
     fn handle_adrp(&mut self, instr: &A64Instr, op0: Operand) -> crate::Result<()> {
         let (d, _, _) = decode_reg(op0).ok_or_else(|| Self::bad_operand("adrp", op0))?;
         let off = self.branch_target_offset(instr)?;
-        let runtime_pc = self.runtime_addr(instr.ip);
-        let page = self.builder.ins().band_imm_u(runtime_pc, !0xFFFi64);
-        let result = self.builder.ins().iadd_imm_s(page, off);
+        let in_page = ADRP_PAGE - 1;
+        let result = if self.config.address_mode == AddressMode::Relocated {
+            // The slide is whole pages.
+            self.runtime_addr((instr.ip & !in_page).wrapping_add_signed(off))
+        } else {
+            let runtime_pc = self.runtime_addr(instr.ip);
+            let page = self.builder.ins().band_imm_u(runtime_pc, !in_page as i64);
+            self.builder.ins().iadd_imm_s(page, off)
+        };
         self.write_reg_val(d, false, types::I64, result);
         Ok(())
     }

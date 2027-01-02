@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::CompiledRegion;
+use crate::core::SLIDE_ALIGNMENT;
 use crate::core::link::{BlockLinkEntry, LinkSite};
 use crate::core::srcloc::{GuestCodeMap, GuestCodeRange};
 use crate::core::symbol::{HostSymbol, ImportDecision};
@@ -247,6 +248,12 @@ impl MappedImage {
     /// the regions that load it.
     pub fn bind(&mut self, resolver: &dyn SymbolResolver) -> crate::Result<()> {
         self.slide = resolver.guest_slide();
+        if !self.slide.is_multiple_of(SLIDE_ALIGNMENT) {
+            return Err(crate::MicroliftError::CraneliftError(format!(
+                "the guest slide {:#x} is not whole pages",
+                self.slide
+            )));
+        }
         let shared = self.view().shared()?;
         let got = self.mapping.reservation.cast::<u64>();
         self.resolved = Vec::with_capacity(shared.len());

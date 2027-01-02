@@ -4,12 +4,12 @@ use cranelift::prelude::*;
 use cranelift_codegen::ir::{Function, UserFuncName};
 use cranelift_codegen::settings;
 use microlift::arch::ControlFlowKind;
-use microlift::arch::aarch64::Lifter64;
+use microlift::arch::aarch64::{Aarch64, Lifter64};
 use microlift::arch::aarch64::context::Aarch64RegisterContext;
 use microlift::arch::aarch64::decode::{control_flow, decode_region};
 use microlift::backend::CraneliftBackend;
 use microlift::context::ExitReason;
-use microlift::core::LifterConfig;
+use microlift::core::{AddressMode, LifterConfig, lift_to_code};
 use microlift::os::get_host_calling_conv;
 
 const BASE: u64 = 0x1000;
@@ -273,6 +273,29 @@ fn adrp_forms_page_address() {
         Aarch64RegisterContext::default(),
     );
     assert_eq!(ctx.x[0], 0x2000);
+}
+
+#[test]
+fn adrp_follows_the_slide_of_relocated_code() {
+    const SLIDE: u64 = 0x7000_0000_0000;
+    // Not at the start of its page, which the result leaves out.
+    let bytes = program(&[MOVZ_X1_3, ADRP_X0_1, RET]);
+    let config = LifterConfig {
+        address_mode: AddressMode::Relocated,
+        guest_slide: SLIDE,
+        ..Default::default()
+    };
+    let code = lift_to_code::<Aarch64>(&bytes, BASE, config).expect("lift");
+    let mut backend = CraneliftBackend::new().expect("backend");
+    let entry = backend.compile_lifted(code).expect("compile");
+    let mut ctx = Aarch64RegisterContext::default();
+    ctx.pc = SLIDE + BASE;
+    // SAFETY: a region takes its context, and nothing in this one leaves it.
+    unsafe {
+        let run: extern "C" fn(*mut Aarch64RegisterContext) = std::mem::transmute(entry);
+        run(&mut ctx);
+    }
+    assert_eq!(ctx.x[0], SLIDE + BASE + 0x1000);
 }
 
 #[test]

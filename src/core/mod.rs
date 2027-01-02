@@ -1155,6 +1155,9 @@ pub enum ExecutionMode {
 }
 
 /// How lifted code materializes lift-time guest VAs (RIP-relative operands, exit
+/// What every guest slide is a multiple of: the smallest page, which `ADRP` computes with.
+pub const SLIDE_ALIGNMENT: u64 = 4096;
+
 /// PCs, return addresses, dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AddressMode {
@@ -1163,7 +1166,7 @@ pub enum AddressMode {
     ImageBaseRelative,
     /// `slide + va`: the run-time lift base, from a [`DataTarget::GuestAddress`] entry
     /// patched once at definition or load, plus `va - lift_base`. JIT definitions take
-    /// [`LifterConfig::guest_slide`].
+    /// [`LifterConfig::guest_slide`]. The slide is a multiple of [`SLIDE_ALIGNMENT`].
     Relocated,
     /// Baked-in `iconst` VAs, valid only at the lift base; for JITs that re-lift each run.
     /// `RegisterContext::image_base` is ignored and exit PCs are plain lift-time VAs.
